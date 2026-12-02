@@ -1,6 +1,6 @@
 ---
 name: sentry-mcp-usage
-description: How to call the Sentry MCP tools without argument, query-syntax or routing errors. Use this skill whenever you are about to query Sentry for issues, events, errors, traces or releases, look up a Sentry URL, or call search_events, search_sentry_tools or execute_sentry_tool, and whenever a Sentry call fails with an input validation error, a 400/403/404, "Unauthorized", or "tool is not available in this session".
+description: How to call the Sentry MCP tools without argument, query-syntax or routing errors. Use this skill whenever you are about to query Sentry for issues, events, errors, traces or releases, look up a Sentry URL, triage slow queries or database spans from the Queries dashboard, determine whether the Sentry MCP is actually authenticated, or call search_events, search_sentry_tools or execute_sentry_tool, and whenever a Sentry call fails with an input validation error, a 400/403/404, "Unauthorized", or "tool is not available in this session".
 ---
 
 # Sentry MCP: get the call right the first time
@@ -97,6 +97,55 @@ have been rejected, and what to do instead:
 When a search is rejected, change the query once, deliberately, based on the error
 text. If it is still rejected, report the error to the user rather than cycling
 through variants.
+
+## Slow-query triage (Queries dashboard)
+
+Reproduce the dashboard's ranking with one live aggregate, then explain each
+offender instead of optimizing it blindly:
+
+1. **Rank live.** Aggregate `span.op:db` over the same window as the dashboard
+   (typically 7d), sorted by average duration — that is what the Queries view
+   shows.
+2. **Exclude non-user-facing spans first.** Cron, import, and other offline
+   jobs are allowed to be slow; confirm each span's origin before treating it
+   as an offender.
+3. **Calibrate the floor before believing any duration.** Span duration
+   includes network round trip and driver overhead. Aggregate zero-work spans
+   (transaction `begin`/`commit`) over the same window: their average is the
+   fixed floor every db span pays. An offender close to the floor is a
+   topology problem, not a query problem — do not optimize the SQL.
+4. **For genuine outliers above the floor:** pull a sample slow span for the
+   exact SQL, run `EXPLAIN ANALYZE` against representative data, and check
+   payload width — `SELECT *` on a wide table is a common invisible cost;
+   compare bytes returned versus columns actually used.
+5. **Attribute before fixing.** Tie each offender to its source file in the
+   repo before proposing a change; a dashboard name is not a location.
+
+## Auth state: verify before you declare it
+
+Never report "Sentry is not authenticated" from tool absence alone. Three
+different states look identical from inside a call: the server is not
+configured; it is configured but not authorized; and it is authorized but its
+tools were never attached to this session. Tool attachment happens at session
+start — completing OAuth mid-session does not retroactively mount tools into a
+running session, so a correctly-authenticated server can still show you nothing.
+
+Verify in order, and report the distinction precisely:
+
+1. **Probe the registry, not your memory.** Try the discovery call
+   (`search_sentry_tools`). If the discovery tool itself is absent from the
+   session, that is an attachment problem, not an auth problem — say so.
+2. **Ask the user to check `/mcp`** for the server's connection state; do not
+   guess it from your side.
+3. **Toggle or restart.** If `/mcp` shows connected but tools are missing, have
+   the user toggle the connection or start a fresh session — attachment happens
+   at start.
+4. **Fall back to the CLI.** A `sentry` CLI (check `node_modules/.bin/sentry`
+   and PATH) authenticated via `SENTRY_AUTH_TOKEN` works regardless of MCP
+   attachment. Try it before declaring the task blocked.
+
+A genuine `Unauthorized` from a tool that IS mounted is different: that is real
+auth/access failure — stop and report which org/project you were reaching.
 
 ## Errors that retrying will not fix
 
