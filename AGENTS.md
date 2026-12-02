@@ -50,6 +50,8 @@ keep (a field, log line, disclosure, branch) is a failure, not a fix.
 
 - Use search tools before asking clarifying questions. The orchestrator is
   exempt: it delegates searching rather than doing it.
+- Verify a path exists before grep/glob/read against it; guessed paths are a
+  recurring error source.
 - Do not summarize what you just did, repeat back files you read, or quote code
   before modifying it — show the result.
 - When referencing prior context, use minimal identification, not full quotes.
@@ -135,6 +137,9 @@ its content is copied verbatim into the PR description under
   `git -C <path> ...` for ordinary work.
 - Avoid `gh api graphql` unless explicitly requested; prefer purpose-built `gh`
   subcommands.
+- GitHub work goes through the `gh` CLI — load the `github-gh` skill for review
+  threads, API fallbacks, and gists. Never webfetch api.github.com or
+  raw.githubusercontent.com.
 - Keep large or user-facing payloads out of shell arguments and heredocs; pass
   them over stdin or a temporary file. For clipboard writes, start `pbcopy` with
   no embedded text and send content over stdin.
@@ -152,6 +157,7 @@ report — do not pick a winner.
 
 **Scope:** `query`, `context`, and `impact` are available to any agent that looks
 up code. `detect_changes` and index refresh are for the orchestrator only.
+Always pass `repo`; several repositories are indexed and calls without it fail.
 
 Use GitNexus only at decision points:
 
