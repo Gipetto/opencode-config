@@ -60,9 +60,10 @@ Guidelines:
    git push -u origin HEAD
    ```
 
-3. Open PR creation in browser (do NOT create directly):
+3. Open PR creation in browser (do NOT create directly). Write the description to
+   `$TMPDIR/opencode/pr-body.md` first; never pass it inline:
    ```bash
-   gh pr create --web --title "<title>" --body "<body>"
+   gh pr create --web --title "<title>" --body-file "$TMPDIR/opencode/pr-body.md"
    ```
 
 4. Delete ACCEPTANCE.md (and `acceptance/*.md`) only after the PR is successfully opened
