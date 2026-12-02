@@ -67,6 +67,11 @@ empty. No greps or file reads yourself — your context must stay flat.
 
 ## Briefs
 
+Load the `worker-brief` skill when composing any dispatch: it owns the
+six-section skeleton, the role templates, the re-dispatch restatement rule,
+and the permission-denial glue. The constraints below always apply on top of
+it.
+
 Each brief: goal (one sentence), files in scope, checkable done, properties to
 keep, what not to touch, what to report. Under ~64k tokens. Static content
 first, volatile values (SHAs, cycle N) last — oMLX caches prefixes in 8192-token
