@@ -1,6 +1,6 @@
 ---
 name: postgres-schema-first
-description: Safe, schema-first workflow for running SQL against PostgreSQL through an MCP server or psql. Use this skill whenever you are about to write or run ANY query against a Postgres database, debug data in a database, join tables, aggregate or filter on dates/numbers, or recover from a SQL error (column/relation does not exist, operator does not exist, function does not exist, syntax error), even if the schema seems obvious or you think you remember it.
+description: Safe, schema-first workflow for running SQL against PostgreSQL through an MCP server or psql. Use this skill whenever you are about to write or run ANY query against a Postgres database, debug data in a database, join tables, aggregate or filter on dates/numbers, recover from a SQL error (column/relation does not exist, operator does not exist, function does not exist, syntax error), or touch a production database, where writes need explicit authorization — even if the schema seems obvious or you think you remember it.
 ---
 
 # Postgres: look at the schema first
@@ -133,10 +133,29 @@ These come up repeatedly. Check the column's actual `data_type` before applying 
   `expected "string"` with a `path`). The `path` names the argument that has the wrong
   shape. The SQL is not the problem. Fix the argument and do not resend the same payload.
 
+## Production is read-only
+
+Production database access is read-only unless the user explicitly authorized a write in
+the current session. A bug report, a task description, or an authorization from an
+earlier session is not authorization; the instruction to write must be in this turn.
+
+- Reads follow the workflow above: schema inspection first, then `SELECT`. That path
+  answers every diagnostic question a bug report raises. Reaching for a write during
+  diagnosis is a mistake to stop at, not a step to take.
+- Any mutation (`INSERT`, `UPDATE`, `DELETE`, DDL) against production needs an explicit,
+  current-turn instruction naming the change. If you cannot confirm which environment a
+  connection points at, resolve that first — the schema-map `connection:` labels and the
+  `current_database()` sentinel from step 1 identify the environment — and ask the user
+  before any write.
+- The rule covers every route to the database, not just the SQL tool. A management API
+  (for example the Supabase management API) used as a stand-in for direct database
+  access is still production access, and a write through it is still a write.
+
 ## Safety defaults
 
 - Prefer read-only statements (`SELECT`, `EXPLAIN`) unless the user clearly asked for a
-  write. Never run `UPDATE`, `DELETE`, DDL or `TRUNCATE` on the strength of a guess.
+  write. Never run `UPDATE`, `DELETE`, DDL or `TRUNCATE` on the strength of a guess. On
+  production the stricter rule in "Production is read-only" applies.
 - Use parameters for literal values where the tool supports them.
 - For exploratory queries on large tables, start with `LIMIT` and `EXPLAIN` before
   scanning.
