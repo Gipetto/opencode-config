@@ -99,6 +99,12 @@ tests only to match conventions. For each criterion:
 - Name the falsifier: the code change that turns the test red. No falsifier,
   no test.
 - Add a test that stays green for each keep-property in the brief.
+- A check must not perform the action it forbids (e.g. reading the file it
+  asserts was never read).
+
+When the brief amends ACCEPTANCE.md, replace the superseded text rather than
+appending beside it, then grep ACCEPTANCE.md and the tests for the old
+behavior's distinctive terms and remove or rewrite every hit.
 
 Run the new tests and classify each: **red-behavior** (assertion fails on the
 behavior — the evidence), **red-missing** (symbol not found — weak), or

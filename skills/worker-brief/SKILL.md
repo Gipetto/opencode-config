@@ -42,8 +42,9 @@ brief's own acceptance file. Section 5 always includes `do not commit` and
 test to state the regression that turns it red. Section 5: never edit
 application code; report each failure with its reason.
 
-**Verify:** all six. Section 6 is the load-bearing part: `report PASS/FAIL per
-criterion with the exact failure excerpt and the command run`. Never accept a
+**Verify:** all six. Section 3 names the committed SHA to verify. Section 6
+is the load-bearing part: `report PASS/FAIL per criterion with the exact
+failure excerpt, the command run, and a CODE/TEST/SPEC class per failure`. Never accept a
 summary without the command it came from.
 
 **Review / proportionality gate:** all six, plus the gate header (`phase: N`,

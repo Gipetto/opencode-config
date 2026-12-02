@@ -80,8 +80,12 @@ Plan output must include a draft "Acceptance criteria" block: **Criteria**
 behavior the change must not alter — fixes often delete it), and **Risk**
 (critical: auth, money, data deletion/migration, privacy, irreversible or
 external effects; cosmetic: presentation only; else standard; unsure =
-critical). Check the assumption behind each step against the code; if it does
-not hold here, plan from what does.
+critical). Each Keep line names its consumers (callers, jobs, reports, APIs
+that rely on it — from gitnexus `impact`) and how it is verified. Check the
+assumption behind each step against the code; if it does not hold here, plan
+from what does. A step that relies on third-party API behavior cites that
+API's documentation; if the behavior is undocumented, mark the operation
+unsupported and make it an open question.
 
 Unresolved questions are blocking: before finalizing, ask them via the question
 tool; never leave open questions inline and proceed as if answered.

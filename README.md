@@ -32,7 +32,7 @@ subagents.
 | verify | subagent | Runs tests, builds, and linters named in the brief; reports which tests went red before, green now. Never fixes anything. | 20 | edit/write deny; bash allowlist (pytest, make test/check, tsc, mypy, ruff, eslint, prettier --check, read-only git) with `gh *` deny and everything else deny |
 | explore | subagent | Read-only codebase search via kindex, gitnexus, then grep. Returns path:line findings. | 12 | edit/write/bash deny; kindex and gitnexus allow |
 | proportionality | subagent | Proportionality gate: judges a verified diff against ticket/ACCEPTANCE.md for size, shape, and test quality; rules R1–R7; constant single-home (R7) with confidence routing (BLOCK=high only, CLARIFY halts to the human); never edits. | uncapped | edit/write deny; bash git diff/log/show allow with sha-verification rule; everything else deny; temperature 0.2 for judgment consistency |
-| review | subagent | Final gate: traces the committed SHA against ACCEPTANCE.md; PASS, FAIL, or HUMAN_REVIEW_REQUIRED for critical work. | 25 | edit/write deny; bash read-only allowlist (git diff/show/log/status, grep, rg, head, tail, wc, sort, uniq) |
+| review | subagent | Final gate: traces the committed SHA against ACCEPTANCE.md; STALE, INCOMPLETE, FAIL, HUMAN_REVIEW_REQUIRED (critical), or PASS. | 25 | edit/write deny; bash read-only allowlist (git diff/show/log/status, grep, rg, head, tail, wc, sort, uniq) |
 | critic | subagent | Adversarial reviewer for plans and clean critical results; can apply a persona skill. Temperature from the server default for varied samples. | 20 | edit deny; bash `sim`, read-only git, rg |
 | refute | subagent | Tries to disprove each review or critic finding in a fresh context; only survivors go back to implement. | 20 | edit deny; bash read-only git, rg |
 
@@ -41,28 +41,41 @@ subagents.
 1. A user request lands on the orchestrator, which orients via kindex and
    gitnexus (explore only when those come up empty).
 2. plan produces a stepwise plan with draft acceptance criteria, the
-   properties the change must keep, and a risk class (critical, standard,
-   cosmetic; unclassified counts as critical).
-3. For critical work or a real open question, the orchestrator presents the
-   criteria verbatim via the question tool and waits for ratification. For
-   standard and cosmetic work it records its interpretation and proceeds.
+   properties the change must keep (with their consumers), and a risk class
+   (critical, standard, cosmetic; unclassified counts as critical).
+3. Fast lane — cosmetic, or standard under ~50 lines in one file with no new
+   interface, dependency, or config knob: implement, commit, verify on the
+   SHA. The report states "roles collapsed; oracle independence unproven".
+   A diff that outgrows those limits is promoted to the full lane.
+4. Full lane — for critical work or a real open question, the orchestrator
+   presents the criteria verbatim via the question tool and waits for
+   ratification; otherwise it records its interpretation and proceeds.
    Critical plans also get two critic runs, filtered through refute.
-4. test writes ACCEPTANCE.md and the tests from the criteria, runs them, and
-   reports each one red for its stated reason.
-5. implement builds the behavior from the brief without seeing the tests.
-6. verify runs the tests and repo checks: red before, green now is the
-   evidence. FAIL goes back to implement as behavior and location.
-7. The orchestrator commits the candidate so later gates judge a fixed SHA.
-8. proportionality runs on diffs above ~150 lines or introducing new
-   abstractions. BLOCK routes its items verbatim back to implement (max two
-   cycles); CLARIFY surfaces its questions verbatim to the user.
-9. review traces the committed SHA against ACCEPTANCE.md. FAIL findings pass
-   through refute first; only survivors return to implement. Critical work
-   ends in HUMAN_REVIEW_REQUIRED: the user sees the evidence and decides. A
-   clean critical review also gets one critic run.
-10. After three correction rounds on one issue the orchestrator reassesses,
+5. test writes ACCEPTANCE.md and the tests from the criteria, runs them, and
+   reports each one red for its stated reason. Amendments replace the old
+   wording instead of appending beside it.
+6. implement builds the behavior from the brief without seeing the tests.
+7. The orchestrator commits the candidate so every later step judges a fixed
+   SHA.
+8. verify confirms HEAD is that SHA with a clean tree, runs the tests and repo
+   checks (red before, green now is the evidence), and classifies each failure
+   as CODE (to implement, as behavior and location), TEST (to test), or SPEC
+   (to the user or an ACCEPTANCE.md amendment).
+9. Critical work gets a mutation check: a declared mutant per criterion is
+   applied in a throwaway worktree, and its named test must turn red.
+10. proportionality gates every full-lane changeset. BLOCK routes its items
+    verbatim back to implement (max two cycles); CLARIFY surfaces its
+    questions verbatim to the user.
+11. review traces the committed SHA against ACCEPTANCE.md and returns STALE,
+    INCOMPLETE, FAIL, HUMAN_REVIEW_REQUIRED, or PASS, first match wins. FAIL
+    findings pass through refute first; only survivors return to implement.
+    Critical work ends in HUMAN_REVIEW_REQUIRED: the user sees the evidence
+    and decides. A clean critical review also gets one critic run.
+12. After three correction rounds on one issue the orchestrator reassesses,
     and escalates to the user by the fourth.
-11. Pushes go through `git pbs`; gh mutations prompt.
+13. The final report rates each criterion verified, falsified, gap, or
+    unverifiable.
+14. Pushes go through `git pbs`; gh mutations prompt.
 
 ## MCP servers
 

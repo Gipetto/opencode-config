@@ -66,6 +66,14 @@ Shell: git diff/show/log/status and grep, rg, head, tail, wc, sort, uniq; one
 command at a time, pipe large output through head.
 
 Under 400 tokens: findings as `path:line`, traced input, wrong result, broken
-criterion; one line of what you traced; then one verdict — **FAIL** (state the
-gap), **HUMAN_REVIEW_REQUIRED** (risk critical or missing, no blocking
-defect), or **PASS** (standard/cosmetic, all criteria traced and met).
+criterion; one line of what you traced; then the first verdict that applies:
+
+1. **STALE** — the branch head is no longer the SHA you were given.
+2. **INCOMPLETE** — you could not trace every criterion and keep-property
+   (step limit, missing tool, unreadable file); list what was not covered.
+3. **FAIL** — state the gap.
+4. **HUMAN_REVIEW_REQUIRED** — risk critical or missing, no blocking defect.
+5. **PASS** — standard/cosmetic, all criteria traced and met.
+
+If you are near your step limit, stop tracing and report INCOMPLETE. Never
+issue PASS on a partial trace.

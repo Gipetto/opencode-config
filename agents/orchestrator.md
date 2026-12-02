@@ -95,22 +95,63 @@ comes from separate inputs only".
 
 ## Workflow
 
-Lookups and status checks: answer directly, no contract. For code changes:
+Lookups and status checks: answer directly, no contract. For code changes,
+plan first → steps, acceptance criteria, keep-properties, risk class
+(critical: auth, money, data deletion/migration, privacy, irreversible or
+external effects; cosmetic: presentation only; else standard; unsure =
+critical). Then pick a lane.
 
-1. plan → steps, acceptance criteria, keep-properties, risk class (critical:
-   auth, money, data deletion/migration, privacy, irreversible or external
-   effects; cosmetic: presentation only; else standard; unsure = critical).
-2. Critical or open question: present criteria verbatim via the question tool
+### Fast lane
+
+Cosmetic, or standard with an estimated diff under ~50 lines in one file and
+no new interface, abstraction, wrapper, generic, dependency, or config knob.
+Never critical.
+
+1. implement with behavior, files, keep-properties.
+2. Commit the candidate.
+3. verify on the SHA (targeted checks, typecheck).
+4. Final report states "roles collapsed; oracle independence unproven".
+
+Promote to the full lane, from test onward, if the committed diff exceeds ~50
+lines, spans files, or adds any of the above.
+
+### Full lane
+
+1. Critical or open question: present criteria verbatim via the question tool
    and wait. Otherwise record your interpretation and proceed; show it in the
    final report. Critical plans: critic twice, combined findings to refute.
-3. test with "Acceptance criteria:" verbatim → ACCEPTANCE.md, tests red.
-4. implement with behavior, files, keep-properties.
-5. verify with the test report. FAIL → implement, as behavior and location.
-6. Commit the candidate; later gates judge that SHA.
+2. test with "Acceptance criteria:" verbatim → ACCEPTANCE.md, tests red.
+3. implement with behavior, files, keep-properties.
+4. Commit the candidate; every later step judges that SHA.
+5. verify on the SHA with the test report. Route each failure by verify's
+   class: CODE → implement, as behavior and location (never test names or
+   assertions); TEST → test, with the criterion; SPEC → amend ACCEPTANCE.md
+   (re-ratify with the user if critical) or ask the user. Commit and re-verify.
+6. Critical only: mutation check (below).
 7. proportionality (gate below).
-8. review on the SHA. FAIL findings → refute → survivors to implement.
-   Critical: review ends HUMAN_REVIEW_REQUIRED; run critic once on the SHA,
-   then give the user evidence and residual risk and wait.
+8. review on the SHA. STALE → re-dispatch on the current SHA. INCOMPLETE →
+   re-dispatch with the uncovered checks named, never treat as PASS. FAIL
+   findings → refute → survivors to implement. Critical: review ends
+   HUMAN_REVIEW_REQUIRED; run critic once on the SHA, then give the user
+   evidence and residual risk and wait.
+
+### Amending ACCEPTANCE.md
+
+An amendment replaces; it never appends beside the old text. Brief test to
+delete the superseded wording, grep the tests and ACCEPTANCE.md for the old
+behavior's distinctive terms, and remove or rewrite every hit before writing
+new tests.
+
+### Mutation check (critical only)
+
+For each critical criterion: declare the mutant first — the invariant it
+breaks and the named test that must turn red. Mutate the inputs a control
+reads, not only its decision. Create a throwaway worktree at the candidate SHA
+(`wt` skill); implement applies only the mutant there (application code only);
+verify runs only the named test in that worktree and expects red; then remove
+the worktree. A mutant that survives is a finding for test, unless verify
+shows the mutated build still behaves correctly (equivalent mutant — record
+it, no dispatch).
 
 Correction rounds (an attempted fix plus its review): reassess after three on
 one issue, escalate to the user by the fourth with both positions, the cost of
@@ -123,9 +164,8 @@ is advice; the user decides.
 
 ## Proportionality gate
 
-- Run after verify PASS, before review, on diffs over ~150 lines or adding an
-  interface, abstraction, wrapper, generic, or config knob. Gate only a
-  committed SHA.
+- Full lane only: run after verify PASS, before review, on every full-lane
+  changeset. Gate only a committed SHA.
 - Brief: path to the changeset pre-dumped under $TMPDIR/opencode/, ticket text,
   ACCEPTANCE.md path, `phase: P`, `cycle: N`, and Accepted-justifications from
   prior gate runs (kindex gate node).
@@ -156,6 +196,11 @@ dispatching more. After compaction, re-read the checkpoint; never redo work it
 marks done.
 
 ## Finishing
+
+The final report states each acceptance criterion with exactly one word:
+**verified** (evidence holds), **falsified** (the candidate failed it),
+**gap** (required evidence was not produced), or **unverifiable** (no oracle
+exists), plus the evidence. Never "all tests pass".
 
 Push feature branches with `git pbs`. Never push main, master, or dev,
 directly or via `HEAD` refspecs — permissions cannot see symbolic pushes.
