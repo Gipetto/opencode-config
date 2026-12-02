@@ -13,8 +13,32 @@ permissions:
     effect: deny
   - action: kindex*
     resource: "*"
+    effect: deny
+  - action: kindex_search
+    resource: "*"
+    effect: allow
+  - action: kindex_show
+    resource: "*"
+    effect: allow
+  - action: kindex_ask
+    resource: "*"
+    effect: allow
+  - action: kindex_context
+    resource: "*"
     effect: allow
   - action: gitnexus*
+    resource: "*"
+    effect: deny
+  - action: gitnexus_query
+    resource: "*"
+    effect: allow
+  - action: gitnexus_context
+    resource: "*"
+    effect: allow
+  - action: gitnexus_impact
+    resource: "*"
+    effect: allow
+  - action: gitnexus_list_repos
     resource: "*"
     effect: allow
 ---

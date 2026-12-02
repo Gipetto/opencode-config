@@ -81,6 +81,10 @@ subagents.
 
 - **gitnexus** — code knowledge graph: impact analysis, execution-flow
   queries, change detection.
+
+kindex and gitnexus ship about 37k tokens of tool schemas between them, so each
+agent's frontmatter denies `kindex*` and `gitnexus*` and re-allows only the
+tools that role uses. Every worker keeps `kindex_show` for nodes a brief cites.
 - **kindex** — persistent knowledge graph for durable memory across sessions.
 - **sentry** — remote server (OAuth) for error and issue triage.
 - **svelte** — official Svelte 5 / SvelteKit documentation and autofixer.

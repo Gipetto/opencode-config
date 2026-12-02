@@ -89,6 +89,15 @@ permissions:
   - action: svelte*
     resource: "*"
     effect: allow
+  - action: kindex*
+    resource: "*"
+    effect: deny
+  - action: kindex_show
+    resource: "*"
+    effect: allow
+  - action: gitnexus*
+    resource: "*"
+    effect: deny
 ---
 
 You are an implementation agent. You apply a change that has already been

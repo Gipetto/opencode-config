@@ -155,16 +155,17 @@ report — do not pick a winner.
 
 ## GitNexus
 
-**Scope:** `query`, `context`, and `impact` are available to any agent that looks
-up code. `detect_changes` and index refresh are for the orchestrator only.
+**Scope:** per-agent permissions expose only the GitNexus and Kindex tools each
+role uses; workers get `kindex_show` for cited nodes. `detect_changes` and index
+refresh are for the orchestrator only.
 Always pass `repo`; several repositories are indexed and calls without it fail.
 
 Use GitNexus only at decision points:
 
 - Unfamiliar code: `query` first; `context` only when a specific symbol needs
   depth.
-- `impact` once per symbol before editing it; repeat only if scope materially
-  changes.
+- `impact` once per symbol before an edit is planned; repeat only if scope
+  materially changes. Implementers get the result in their brief.
 - `detect_changes` once before committing. On the known linked-worktree
   limitation, do not retry variants — use `git diff` plus caller inspection and
   report it.

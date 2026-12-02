@@ -46,8 +46,56 @@ permissions:
     effect: allow
   - action: kindex*
     resource: "*"
+    effect: deny
+  - action: kindex_search
+    resource: "*"
+    effect: allow
+  - action: kindex_show
+    resource: "*"
+    effect: allow
+  - action: kindex_ask
+    resource: "*"
+    effect: allow
+  - action: kindex_context
+    resource: "*"
+    effect: allow
+  - action: kindex_tag_start
+    resource: "*"
+    effect: allow
+  - action: kindex_tag_resume
+    resource: "*"
+    effect: allow
+  - action: kindex_tag_update
+    resource: "*"
+    effect: allow
+  - action: kindex_add
+    resource: "*"
+    effect: allow
+  - action: kindex_edit
+    resource: "*"
+    effect: allow
+  - action: kindex_learn
+    resource: "*"
+    effect: allow
+  - action: kindex_link
+    resource: "*"
+    effect: allow
+  - action: kindex_task_add
+    resource: "*"
     effect: allow
   - action: gitnexus*
+    resource: "*"
+    effect: deny
+  - action: gitnexus_query
+    resource: "*"
+    effect: allow
+  - action: gitnexus_context
+    resource: "*"
+    effect: allow
+  - action: gitnexus_impact
+    resource: "*"
+    effect: allow
+  - action: gitnexus_list_repos
     resource: "*"
     effect: allow
 ---

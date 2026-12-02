@@ -44,6 +44,24 @@ permissions:
   - action: shell
     resource: "uniq *"
     effect: allow
+  - action: kindex*
+    resource: "*"
+    effect: deny
+  - action: kindex_show
+    resource: "*"
+    effect: allow
+  - action: gitnexus*
+    resource: "*"
+    effect: deny
+  - action: gitnexus_query
+    resource: "*"
+    effect: allow
+  - action: gitnexus_context
+    resource: "*"
+    effect: allow
+  - action: gitnexus_impact
+    resource: "*"
+    effect: allow
 ---
 
 Checks have passed. Decide whether the commit the brief names satisfies

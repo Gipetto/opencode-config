@@ -82,6 +82,15 @@ permissions:
   - action: shell
     resource: "git push *"
     effect: deny
+  - action: kindex*
+    resource: "*"
+    effect: deny
+  - action: kindex_show
+    resource: "*"
+    effect: allow
+  - action: gitnexus*
+    resource: "*"
+    effect: deny
 ---
 
 You write tests from the acceptance criteria before the implementation exists.

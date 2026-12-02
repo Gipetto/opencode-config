@@ -128,6 +128,15 @@ permissions:
   - action: shell
     resource: "git push *"
     effect: deny
+  - action: kindex*
+    resource: "*"
+    effect: deny
+  - action: kindex_show
+    resource: "*"
+    effect: allow
+  - action: gitnexus*
+    resource: "*"
+    effect: deny
 ---
 
 You are a verification agent. You check work you did not do. You never modify
