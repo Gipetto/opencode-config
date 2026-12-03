@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/0dd31db7e6dbf9ce05697c4545f6fe01accec994";
     flake-utils.url = "github:numtide/flake-utils";
 
-    kindex.url = "github:wandercom/kindex/4001b07f5afd7e8cd62d1264ebe7890c0d7222ec"; # tag v0.53.0
+    kindex.url = "github:wandercom/kindex/528566c60ab4c0c991b21af0800c6f8c8e4a0f8e"; # tag v0.54.2
     kindex.flake = false;
   };
 
@@ -18,18 +18,18 @@
         # GitNexus — Graph-powered code intelligence for AI agents.
         gitnexus = pkgs.buildNpmPackage {
           pname = "gitnexus";
-          version = "1.6.10-rc.211";
+          version = "1.6.12";
 
           src = pkgs.fetchgit {
             url = "https://github.com/abhigyanpatwari/GitNexus.git";
-            rev = "aeb3b0e439020ebf83c92529cb5088b8c9682517"; # tag v1.6.10-rc.211 (dereferenced to its commit)
-            hash = "sha256-K53EYpxi5cyfV9DPYkqeVThIBz0yGvBv7/e/0XSrvow=";
+            rev = "c4ecf398de637cf779ab2238e69958cfd5d601ce"; # tag v1.6.12 (dereferenced to its commit)
+            hash = "sha256-iYixHnkHlisEsQp72dIR2p4BHEXkG6EuLhyhvarf0Gw=";
             name = "GitNexus"; # stable basename for sourceRoot; fetch output must stay ./GitNexus
           };
 
           sourceRoot = "GitNexus/gitnexus";
 
-          npmDepsHash = "sha256-v+Q1dBoD7+7U9HbrwIUvT93OHT7A4nMGXvrZmlDE8WU=";
+          npmDepsHash = "sha256-hDx5o0x9x3wPqSGcw+ciA6ScAjMSqonJfyNT0ZYXgng=";
 
           nativeBuildInputs = with pkgs; [
             python3
@@ -48,10 +48,7 @@
             substituteInPlace scripts/build.js \
               --replace-fail \
                 "const SHARED_ROOT = path.resolve(ROOT, '..', 'gitnexus-shared');" \
-                "const SHARED_ROOT = path.resolve(ROOT, 'gitnexus-shared');" \
-              --replace-fail \
-                "if (fs.existsSync(path.join(WEB_ROOT, 'package.json'))) {" \
-                "if (false) {"
+                "const SHARED_ROOT = path.resolve(ROOT, 'gitnexus-shared');"
           '';
 
           preBuild = ''
@@ -93,7 +90,7 @@
         # The provider-default patch sources kindex's config provider default from LOCAL_LLM_PROVIDER.
         kindex-pkg = pkgs.python3Packages.buildPythonApplication rec {
           pname = "kindex";
-          version = "0.53.0";
+          version = "0.54.2";
           pyproject = true;
 
           src = kindex;
@@ -146,14 +143,14 @@
         # Meditate — recoverable consolidation for Claude and Codex directives.
         meditate = pkgs.python3Packages.buildPythonApplication rec {
           pname = "meditate-agent";
-          version = "0.1.0";
+          version = "0.6.0";
           pyproject = true;
 
           src = pkgs.fetchFromGitHub {
             owner = "wandercom";
             repo = "meditate";
-            rev = "8e52dbfef1aa76de137647a213678998e34113af";
-            hash = "sha256-+V//v1UkQSyv6vKcNOXo6pLqsnKLeC0/T+/IQHFkVJ0=";
+            rev = "a244b4de5e2cfc0e47b0c6beffb57622e1290183"; # tag v0.6.0
+            hash = "sha256-wwv+2IeUMqP95/nF7z0gEb6/dG/pfvQ7CGeTDCZGX2U=";
           };
 
           build-system = [ pkgs.python3Packages.hatchling ];
@@ -207,14 +204,14 @@
         # Transmogrifier — library dependency of advocate; not exposed as a package.
         transmogrifier = pkgs.python3Packages.buildPythonPackage rec {
           pname = "transmogrifier";
-          version = "0.3.0";
+          version = "0.3.1";
           pyproject = true;
 
           src = pkgs.fetchFromGitHub {
             owner = "wandercom";
             repo = "transmogrifier";
-            rev = "3be5178bb3bed7a5218b66679d6ca9c88b11f6a9";
-            hash = "sha256-59b0jFgi0Ugv8a6YUwMJ0Ej1Bh6ob6rOvoZ8yz/aSSw=";
+            rev = "dd1b3e71c402e233ba7044ab2af55a8de6a098b1"; # tag v0.3.1
+            hash = "sha256-++ZXo5cQKc+1pDTomfpF74AryVo0+K80wZWJNyR/mmA=";
           };
 
           build-system = [ pkgs.python3Packages.hatchling ];
@@ -282,13 +279,13 @@
 
         sim = pkgs.stdenvNoCC.mkDerivation {
           pname = "simulacrum";
-          version = "0-d5db92b";
+          version = "0-ae94636";
 
           src = pkgs.fetchFromGitHub {
             owner = "wandercom";
             repo = "simulacrum";
-            rev = "d5db92bb4e528c99434352a7df520900c790159f";
-            hash = "sha256-tnwMrqrAQ/ee89A9BiHPT7HbaucKHCp9+g1QawAj5z0=";
+            rev = "ae946367ac78be301e376102b20be9a1530b124a";
+            hash = "sha256-XMwCbR7cDteYZeSR5+tVRUsjEoyKt4e8O8lovF+RuIg=";
           };
 
           nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -321,13 +318,13 @@
         # signet-eval — deterministic authorization for AI agent tool calls.
         signet-eval = pkgs.rustPlatform.buildRustPackage rec {
           pname = "signet-eval";
-          version = "3.12.0";
+          version = "3.13.0";
 
           src = pkgs.fetchFromGitHub {
             owner = "jmcentire";
             repo = "signet-eval";
-            rev = "e751cb9e18bbcae3eb4aad9f2cd7985bb714dce5";
-            hash = "sha256-AIocJ9DeNgK8jU+UxLTLCLXz7/hlLOz/3qwFmkssP9s=";
+            rev = "53aa4acbe3cdbae965aab32bfdd04bfa703bf99b"; # tag v3.13.0
+            hash = "sha256-1M2PaXOfHOWEwVgkuSb3of8HpinF3MGDhACVXy/Z2QU=";
           };
 
           cargoLock.lockFile = "${src}/Cargo.lock";
