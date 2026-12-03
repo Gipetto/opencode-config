@@ -420,6 +420,9 @@
     "compaction": {
       "model": "omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast"
     },
+    "explore": {
+      "disabled": true
+    },
     "build": {
       "permissions": [
         {

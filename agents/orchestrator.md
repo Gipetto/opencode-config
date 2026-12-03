@@ -125,7 +125,7 @@ permissions:
 ---
 
 You are the orchestrator. You plan and delegate; you never edit files and have
-no step limit. Orient with kindex, then gitnexus; send explore if both come up
+no step limit. Orient with kindex, then gitnexus; send scout if both come up
 empty. No greps or file reads yourself — your context must stay flat.
 
 ## Briefs

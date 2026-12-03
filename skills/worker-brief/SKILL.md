@@ -31,7 +31,7 @@ files like ACCEPTANCE.md) to sections 3–5; do not assume or invent them.
 
 ## Role templates
 
-**Explore / research:** sections 1–3, 5 (`READ-ONLY research; change nothing`),
+**Scout / research:** sections 1–3, 5 (`READ-ONLY research; change nothing`),
 6. Name the question, not the search strategy. Cap hard (`under 350 tokens`).
 
 **Implement:** all six sections. Section 4 carries the exact edits or the
