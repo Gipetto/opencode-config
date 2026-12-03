@@ -24,6 +24,12 @@ trigger retry loops. The equivalents:
 
 `webfetch` stays fine for ordinary `github.com` web pages.
 
+## Creating PRs: ready for review by default
+
+**HARD CONSTRAINT**: unless the current message explicitly asks for a draft,
+create/open/publish/ship means ready for review. After `gh pr create`, check
+`gh pr view N --json isDraft` and run `gh pr ready N` on an accidental draft.
+
 ## Review threads: re-read live before acting
 
 Thread IDs, timestamps, and resolution state go stale between turns. Before

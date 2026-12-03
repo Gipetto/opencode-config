@@ -44,10 +44,28 @@ permissions:
   - action: shell
     resource: "uniq *"
     effect: allow
+  - action: kindex*
+    resource: "*"
+    effect: deny
+  - action: kindex_show
+    resource: "*"
+    effect: allow
+  - action: gitnexus*
+    resource: "*"
+    effect: deny
+  - action: gitnexus_query
+    resource: "*"
+    effect: allow
+  - action: gitnexus_context
+    resource: "*"
+    effect: allow
+  - action: gitnexus_impact
+    resource: "*"
+    effect: allow
 ---
 
 Checks have passed. Decide whether the commit the brief names satisfies
-ACCEPTANCE.md. Review `git show <sha>` or `git diff <base>..<sha>`, never the
+ACCEPTANCE.md, read from disk (it is never committed). Review `git show <sha>` or `git diff <base>..<sha>`, never the
 working tree; no SHA → report and stop. Judge the diff, not the implementer's
 summary. Do not run tests.
 
@@ -62,10 +80,17 @@ for? would the new tests fail if the behavior broke (flag copied expected
 values and intermediate-value assertions)? A claim that does not match repo
 state is a FAIL.
 
-Shell: git diff/show/log/status and grep, rg, head, tail, wc, sort, uniq; one
-command at a time, pipe large output through head.
+One shell command at a time; pipe large output through head.
 
 Under 400 tokens: findings as `path:line`, traced input, wrong result, broken
-criterion; one line of what you traced; then one verdict — **FAIL** (state the
-gap), **HUMAN_REVIEW_REQUIRED** (risk critical or missing, no blocking
-defect), or **PASS** (standard/cosmetic, all criteria traced and met).
+criterion; one line of what you traced; then the first verdict that applies:
+
+1. **STALE** — the branch head is no longer the SHA you were given.
+2. **INCOMPLETE** — you could not trace every criterion and keep-property
+   (step limit, missing tool, unreadable file); list what was not covered.
+3. **FAIL** — state the gap.
+4. **HUMAN_REVIEW_REQUIRED** — risk critical or missing, no blocking defect.
+5. **PASS** — standard/cosmetic, all criteria traced and met.
+
+If you are near your step limit, stop tracing and report INCOMPLETE. Never
+issue PASS on a partial trace.

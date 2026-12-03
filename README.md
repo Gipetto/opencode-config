@@ -30,44 +30,61 @@ subagents.
 | test | subagent | Writes ACCEPTANCE.md and tests from the acceptance criteria before implementation; reports each test red for a named reason. | 30 | edit limited to ACCEPTANCE.md and test-file globs; bash test runners, read-only git, rg |
 | implement | subagent | Applies a decided change to the exact files named in its brief. Never writes or opens tests. | 25 | edit allow except ACCEPTANCE.md and test-file globs; bash typecheck/lint/build and read-only git only; postgres and sentry deny |
 | verify | subagent | Runs tests, builds, and linters named in the brief; reports which tests went red before, green now. Never fixes anything. | 20 | edit/write deny; bash allowlist (pytest, make test/check, tsc, mypy, ruff, eslint, prettier --check, read-only git) with `gh *` deny and everything else deny |
-| explore | subagent | Read-only codebase search via kindex, gitnexus, then grep. Returns path:line findings. | 12 | edit/write/bash deny; kindex and gitnexus allow |
+| scout | subagent | Read-only codebase search via kindex, gitnexus, then grep. Returns path:line findings. | 12 | edit/write/bash deny; kindex and gitnexus allow |
 | proportionality | subagent | Proportionality gate: judges a verified diff against ticket/ACCEPTANCE.md for size, shape, and test quality; rules R1–R7; constant single-home (R7) with confidence routing (BLOCK=high only, CLARIFY halts to the human); never edits. | uncapped | edit/write deny; bash git diff/log/show allow with sha-verification rule; everything else deny; temperature 0.2 for judgment consistency |
-| review | subagent | Final gate: traces the committed SHA against ACCEPTANCE.md; PASS, FAIL, or HUMAN_REVIEW_REQUIRED for critical work. | 25 | edit/write deny; bash read-only allowlist (git diff/show/log/status, grep, rg, head, tail, wc, sort, uniq) |
+| review | subagent | Final gate: traces the committed SHA against ACCEPTANCE.md; STALE, INCOMPLETE, FAIL, HUMAN_REVIEW_REQUIRED (critical), or PASS. | 25 | edit/write deny; bash read-only allowlist (git diff/show/log/status, grep, rg, head, tail, wc, sort, uniq) |
 | critic | subagent | Adversarial reviewer for plans and clean critical results; can apply a persona skill. Temperature from the server default for varied samples. | 20 | edit deny; bash `sim`, read-only git, rg |
 | refute | subagent | Tries to disprove each review or critic finding in a fresh context; only survivors go back to implement. | 20 | edit deny; bash read-only git, rg |
 
 ## Workflow
 
 1. A user request lands on the orchestrator, which orients via kindex and
-   gitnexus (explore only when those come up empty).
+   gitnexus (scout only when those come up empty).
 2. plan produces a stepwise plan with draft acceptance criteria, the
-   properties the change must keep, and a risk class (critical, standard,
-   cosmetic; unclassified counts as critical).
-3. For critical work or a real open question, the orchestrator presents the
-   criteria verbatim via the question tool and waits for ratification. For
-   standard and cosmetic work it records its interpretation and proceeds.
+   properties the change must keep (with their consumers), and a risk class
+   (critical, standard, cosmetic; unclassified counts as critical).
+3. Fast lane — cosmetic, or standard under ~50 lines in one file with no new
+   interface, dependency, or config knob: implement, commit, verify on the
+   SHA. The report states "roles collapsed; oracle independence unproven".
+   A diff that outgrows those limits is promoted to the full lane.
+4. Full lane — for critical work or a real open question, the orchestrator
+   presents the criteria verbatim via the question tool and waits for
+   ratification; otherwise it records its interpretation and proceeds.
    Critical plans also get two critic runs, filtered through refute.
-4. test writes ACCEPTANCE.md and the tests from the criteria, runs them, and
-   reports each one red for its stated reason.
-5. implement builds the behavior from the brief without seeing the tests.
-6. verify runs the tests and repo checks: red before, green now is the
-   evidence. FAIL goes back to implement as behavior and location.
-7. The orchestrator commits the candidate so later gates judge a fixed SHA.
-8. proportionality runs on diffs above ~150 lines or introducing new
-   abstractions. BLOCK routes its items verbatim back to implement (max two
-   cycles); CLARIFY surfaces its questions verbatim to the user.
-9. review traces the committed SHA against ACCEPTANCE.md. FAIL findings pass
-   through refute first; only survivors return to implement. Critical work
-   ends in HUMAN_REVIEW_REQUIRED: the user sees the evidence and decides. A
-   clean critical review also gets one critic run.
-10. After three correction rounds on one issue the orchestrator reassesses,
+5. test writes ACCEPTANCE.md and the tests from the criteria, runs them, and
+   reports each one red for its stated reason. Amendments replace the old
+   wording instead of appending beside it.
+6. implement builds the behavior from the brief without seeing the tests.
+7. The orchestrator commits the candidate so every later step judges a fixed
+   SHA.
+8. verify confirms HEAD is that SHA with a clean tree, runs the tests and repo
+   checks (red before, green now is the evidence), and classifies each failure
+   as CODE (to implement, as behavior and location), TEST (to test), or SPEC
+   (to the user or an ACCEPTANCE.md amendment).
+9. Critical work gets a mutation check: a declared mutant per criterion is
+   applied in a throwaway worktree, and its named test must turn red.
+10. proportionality gates every full-lane changeset. BLOCK routes its items
+    verbatim back to implement (max two cycles); CLARIFY surfaces its
+    questions verbatim to the user.
+11. review traces the committed SHA against ACCEPTANCE.md and returns STALE,
+    INCOMPLETE, FAIL, HUMAN_REVIEW_REQUIRED, or PASS, first match wins. FAIL
+    findings pass through refute first; only survivors return to implement.
+    Critical work ends in HUMAN_REVIEW_REQUIRED: the user sees the evidence
+    and decides. A clean critical review also gets one critic run.
+12. After three correction rounds on one issue the orchestrator reassesses,
     and escalates to the user by the fourth.
-11. Pushes go through `git pbs`; gh mutations prompt.
+13. The final report rates each criterion verified, falsified, gap, or
+    unverifiable.
+14. Pushes go through `git pbs`; gh mutations prompt.
 
 ## MCP servers
 
 - **gitnexus** — code knowledge graph: impact analysis, execution-flow
   queries, change detection.
+
+kindex and gitnexus ship about 37k tokens of tool schemas between them, so each
+agent's frontmatter denies `kindex*` and `gitnexus*` and re-allows only the
+tools that role uses. Every worker keeps `kindex_show` for nodes a brief cites.
 - **kindex** — persistent knowledge graph for durable memory across sessions.
 - **sentry** — remote server (OAuth) for error and issue triage.
 - **svelte** — official Svelte 5 / SvelteKit documentation and autofixer.
@@ -124,12 +141,20 @@ tool-specific ones live in `~/.config/opencode/skills`.
 
 ## AGENTS.md
 
-`AGENTS.md` carries the standing agreement every agent reads: communication
-style, advisory-vs-implementation behavior, the acceptance contract, testing and
-PR rules, shell conventions, how agents use kindex and GitNexus, and worker
-limits. Orchestrator-only rules (delegation sizing, the workflow, risk classes,
-the proportionality gate, correction rounds, long-running checkpoints) live in
-`agents/orchestrator.md`, so workers on the local model do not carry them.
+`AGENTS.md` carries only what every agent needs: communication style,
+advisory-vs-implementation behavior, code and shell conventions, kindex and
+GitNexus basics, and worker limits. Everything else lives with the agent or
+skill that uses it, so workers on the local model do not carry it:
+
+- `agents/orchestrator.md` — delegation, the workflow, risk classes, the
+  proportionality gate, ACCEPTANCE.md handling, commits, pushes, PRs, GitNexus
+  `detect_changes`, and the Kindex write workflow.
+- `agents/plan.md` — the Kindex write workflow (plan also writes).
+- `agents/test.md` — test-writing rules.
+- `kindex-policy.md` — injected into every agent by the kindex-memory plugin;
+  read-side rules only.
+- Skills: `github-gh` (ready-not-draft PRs, review threads, CI),
+  `pr-description-what-why`, `commit` (no trailers), `rebase`.
 
 ## Repo
 

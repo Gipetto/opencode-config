@@ -9,6 +9,9 @@ allowed-tools: Read, Bash, Glob, Grep
 
 Rebase the current branch.
 
+Rebase only when it matters, not merely to update a branch with no shared-file
+risk.
+
 Arguments: $ARGUMENTS
 
 Behavior:
