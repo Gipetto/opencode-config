@@ -141,12 +141,20 @@ tool-specific ones live in `~/.config/opencode/skills`.
 
 ## AGENTS.md
 
-`AGENTS.md` carries the standing agreement every agent reads: communication
-style, advisory-vs-implementation behavior, the acceptance contract, testing and
-PR rules, shell conventions, how agents use kindex and GitNexus, and worker
-limits. Orchestrator-only rules (delegation sizing, the workflow, risk classes,
-the proportionality gate, correction rounds, long-running checkpoints) live in
-`agents/orchestrator.md`, so workers on the local model do not carry them.
+`AGENTS.md` carries only what every agent needs: communication style,
+advisory-vs-implementation behavior, code and shell conventions, kindex and
+GitNexus basics, and worker limits. Everything else lives with the agent or
+skill that uses it, so workers on the local model do not carry it:
+
+- `agents/orchestrator.md` — delegation, the workflow, risk classes, the
+  proportionality gate, ACCEPTANCE.md handling, commits, pushes, PRs, GitNexus
+  `detect_changes`, and the Kindex write workflow.
+- `agents/plan.md` — the Kindex write workflow (plan also writes).
+- `agents/test.md` — test-writing rules.
+- `kindex-policy.md` — injected into every agent by the kindex-memory plugin;
+  read-side rules only.
+- Skills: `github-gh` (ready-not-draft PRs, review threads, CI),
+  `pr-description-what-why`, `commit` (no trailers), `rebase`.
 
 ## Repo
 

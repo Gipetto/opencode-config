@@ -110,6 +110,13 @@ tests only to match conventions. For each criterion:
 - Add a test that stays green for each keep-property in the brief.
 - A check must not perform the action it forbids (e.g. reading the file it
   asserts was never read).
+- Test changed, risk-bearing seams with real units; assert meaningful order,
+  arguments, dispositions, and signals. Use representative, sanitized payloads.
+
+**HARD CONSTRAINT**: tests prove business behavior, not coverage or mocks.
+Never test what static type checking already asserts. For CLI, daemon, or
+tooling lifecycle tests, use isolated temporary config/data directories unless
+the task concerns the real user configuration.
 
 When the brief amends ACCEPTANCE.md, replace the superseded text rather than
 appending beside it, then grep ACCEPTANCE.md and the tests for the old

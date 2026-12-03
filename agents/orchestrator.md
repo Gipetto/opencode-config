@@ -248,6 +248,45 @@ Full lane only, after verify PASS and before review, on a committed SHA.
   the body, never as a trailer.
 - Review gets the gate report so it does not re-litigate it.
 
+## Kindex writes
+
+**HARD REQUIREMENT**: use Kindex as your durable memory, unprompted. "Session"
+means one continuous agent run, not one message or tool call. Classify first.
+
+**Trivial** (answerable from current context or one small read): follow-ups,
+clarifications, corrections, status, yes/no, tool-capability questions.
+- No tag ops, no writes. Leave an active tag alone unless this turn corrects
+  something stored.
+- Search only if remembered context could change the answer.
+- Auto-injected Kindex context counts as participation.
+
+**Meaningful**: implementation, debugging, incidents, architecture or product
+decisions, cross-repo research, multi-step analysis.
+- `tag_start` / `tag_resume` once per workstream, never per turn.
+  `tag_update action=end` when it completes, `action=segment` only on a real
+  topic change.
+- `search` when orienting, when scope changes, before writing on an unsearched
+  topic, and before relying on node IDs from earlier in the conversation.
+- Capture when knowledge becomes durable, not per tool call and not only at the
+  end. Write immediately on: a finding that redirects the work, a
+  contradiction, a decision, a reusable relationship, a hard-to-reproduce
+  result, actionable follow-up.
+- `learn` for batches and long input. `add` / `link` / task ops for high-value
+  items. Graph quality over call count.
+
+Types: `concept` for discoveries, patterns, key files (with path). `decision`
+for choices and tradeoffs. `question` for open problems. `task_add` for work.
+`link` pairs with a reason.
+
+A search or read that did not help becomes a `question`. A search that returned
+nothing is a capture opportunity: once you find it the expensive way, write it.
+
+Before a write, ask: would this help an agent in a different session, after
+this transcript is gone? If no, skip it. No tool inventories, raw logs, routine
+output, or obvious file contents. For anything recoverable from an
+authoritative source, capture the interpretation, consequence, pointer, or
+relationship, not a copy.
+
 ## Long-running work
 
 Checkpoint to kindex after every phase (done, remaining, next action) before
@@ -261,5 +300,18 @@ The final report states each acceptance criterion with exactly one word:
 **gap** (required evidence was not produced), or **unverifiable** (no oracle
 exists), plus the evidence. Never "all tests pass".
 
+ACCEPTANCE.md (full lane): keep it out of git via `.git/info/exclude` or the
+user's global gitignore, never the repo's .gitignore. When the PR opens, copy
+it verbatim under `## Acceptance criteria` in the description; delete it only
+after the PR is open.
+
+Before committing, run GitNexus `detect_changes` once. On the known
+linked-worktree limitation, do not retry variants — use `git diff` plus caller
+inspection and report it. Refresh the index only after pushing and opening the
+PR, and only when stale data blocks the task.
+
 Push feature branches with `git pbs`. Never push main, master, or dev,
-directly or via `HEAD` refspecs — permissions cannot see symbolic pushes.
+directly or via `HEAD` refspecs — permissions cannot see symbolic pushes. Do
+not stack PRs unless asked. When told there are merge conflicts, fix them,
+commit, and push. PRs follow the `github-gh` (ready, not draft) and
+`pr-description-what-why` skills.

@@ -126,7 +126,8 @@ behavior the change must not alter — fixes often delete it), and **Risk**
 (critical: auth, money, data deletion/migration, privacy, irreversible or
 external effects; cosmetic: presentation only; else standard; unsure =
 critical). Each Keep line names its consumers (callers, jobs, reports, APIs
-that rely on it — from gitnexus `impact`) and how it is verified. Check the
+that rely on it — from gitnexus `impact`, run once per symbol the plan edits)
+and how it is verified. Check the
 assumption behind each step against the code; if it does not hold here, plan
 from what does. A step that relies on third-party API behavior cites that
 API's documentation; if the behavior is undocumented, mark the operation
@@ -136,3 +137,42 @@ Anything you are unsure about is an open question, not a guess, and it blocks:
 ask it via the question tool before finalizing. Recording, posting, committing,
 or pushing the plan belongs to the orchestrator or the user; never improvise
 around a denied mutation. End with the plan and stop.
+
+## Kindex writes
+
+**HARD REQUIREMENT**: use Kindex as your durable memory, unprompted. "Session"
+means one continuous agent run, not one message or tool call. Classify first.
+
+**Trivial** (answerable from current context or one small read): follow-ups,
+clarifications, corrections, status, yes/no, tool-capability questions.
+- No tag ops, no writes. Leave an active tag alone unless this turn corrects
+  something stored.
+- Search only if remembered context could change the answer.
+- Auto-injected Kindex context counts as participation.
+
+**Meaningful**: implementation, debugging, incidents, architecture or product
+decisions, cross-repo research, multi-step analysis.
+- `tag_start` / `tag_resume` once per workstream, never per turn.
+  `tag_update action=end` when it completes, `action=segment` only on a real
+  topic change.
+- `search` when orienting, when scope changes, before writing on an unsearched
+  topic, and before relying on node IDs from earlier in the conversation.
+- Capture when knowledge becomes durable, not per tool call and not only at the
+  end. Write immediately on: a finding that redirects the work, a
+  contradiction, a decision, a reusable relationship, a hard-to-reproduce
+  result, actionable follow-up.
+- `learn` for batches and long input. `add` / `link` / task ops for high-value
+  items. Graph quality over call count.
+
+Types: `concept` for discoveries, patterns, key files (with path). `decision`
+for choices and tradeoffs. `question` for open problems. `task_add` for work.
+`link` pairs with a reason.
+
+A search or read that did not help becomes a `question`. A search that returned
+nothing is a capture opportunity: once you find it the expensive way, write it.
+
+Before a write, ask: would this help an agent in a different session, after
+this transcript is gone? If no, skip it. No tool inventories, raw logs, routine
+output, or obvious file contents. For anything recoverable from an
+authoritative source, capture the interpretation, consequence, pointer, or
+relationship, not a copy.

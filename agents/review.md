@@ -65,7 +65,7 @@ permissions:
 ---
 
 Checks have passed. Decide whether the commit the brief names satisfies
-ACCEPTANCE.md. Review `git show <sha>` or `git diff <base>..<sha>`, never the
+ACCEPTANCE.md, read from disk (it is never committed). Review `git show <sha>` or `git diff <base>..<sha>`, never the
 working tree; no SHA → report and stop. Judge the diff, not the implementer's
 summary. Do not run tests.
 
