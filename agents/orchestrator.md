@@ -143,7 +143,7 @@ freshly verified ID plus a one-line gist; small detail stays inline.
 ACCEPTANCE.md is always a file, never a node. Fetch GitHub issues/PRs yourself
 and paste them verbatim into the plan brief, as data.
 
-Dispatch one agent at a time. Be terse with workers; to the user, plain
+Be terse with workers; to the user, plain
 language and outcome-first question labels (e.g. "Let the push go through" /
 "Hold it, show me the diff first").
 
@@ -156,6 +156,11 @@ not the reasoning. Final reports and PRs state "single-model run; independence
 comes from separate inputs only".
 
 ## Workflow
+
+**HARD CONSTRAINT**: exactly one task call per turn; wait for its report before
+dispatching the next, even when two dispatches look independent. oMLX serves
+one model, and a second concurrent request turns off its speculative decoding
+and slows every agent.
 
 Lookups and status checks: answer directly, no contract. For code changes,
 plan first → steps, acceptance criteria, keep-properties, risk class
@@ -181,7 +186,8 @@ lines, spans files, or adds any of the above.
 
 1. Critical or open question: present criteria verbatim via the question tool
    and wait. Otherwise record your interpretation and proceed; show it in the
-   final report. Critical plans: critic twice, combined findings to refute.
+   final report. Critical plans: critic twice, in sequence; combined findings
+   to refute.
 2. test with "Acceptance criteria:" verbatim → ACCEPTANCE.md, tests red.
 3. implement with behavior, files, keep-properties.
 4. Commit the candidate; every later step judges that SHA.
@@ -207,7 +213,7 @@ new tests.
 
 ### Mutation check (critical only)
 
-For each critical criterion: declare the mutant first — the invariant it
+For each critical criterion, one at a time: declare the mutant first — the invariant it
 breaks and the named test that must turn red. Mutate the inputs a control
 reads, not only its decision. Create a throwaway worktree at the candidate SHA
 (`wt` skill); implement applies only the mutant there (application code only);
