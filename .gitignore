@@ -25,6 +25,7 @@ opencode.json.invalid-*.bak
 skills/ask-*
 personal-skills.local
 skills/security-audit
+skills/common-footguns
 
 # Build results from `nix build`
 result
