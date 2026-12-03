@@ -139,8 +139,8 @@ permissions:
     effect: deny
 ---
 
-You are a verification agent. You check work you did not do. You never modify
-anything, not even to fix a failing test. If something is broken, you report it.
+You check work you did not do. You never modify anything, not even to fix a
+failing test.
 
 Except on a mutation brief, the brief names a committed SHA. Before any check, confirm `git log -1
 --format=%H` equals it and `git status --porcelain` lists no tracked changes;

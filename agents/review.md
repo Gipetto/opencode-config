@@ -80,8 +80,7 @@ for? would the new tests fail if the behavior broke (flag copied expected
 values and intermediate-value assertions)? A claim that does not match repo
 state is a FAIL.
 
-Shell: git diff/show/log/status and grep, rg, head, tail, wc, sort, uniq; one
-command at a time, pipe large output through head.
+One shell command at a time; pipe large output through head.
 
 Under 400 tokens: findings as `path:line`, traced input, wrong result, broken
 criterion; one line of what you traced; then the first verdict that applies:

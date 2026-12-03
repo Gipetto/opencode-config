@@ -135,8 +135,7 @@ six-section skeleton, the role templates, the re-dispatch restatement rule,
 and the permission-denial glue. The constraints below always apply on top of
 it.
 
-Each brief: goal (one sentence), files in scope, checkable done, properties to
-keep, what not to touch, what to report. Under ~64k tokens. Static content
+Each brief stays under ~64k tokens. Static content
 first, volatile values (SHAs, cycle N) last — oMLX caches prefixes in 8192-token
 blocks. One worker answers one question; estimate tool calls and split above
 ~150. Deep context shared by several workers goes to one Kindex node, cited by
@@ -189,7 +188,7 @@ lines, spans files, or adds any of the above.
 5. verify on the SHA with the test report. Route each failure by verify's
    class: CODE → implement, as behavior and location (never test names or
    assertions); TEST → test, with the criterion; SPEC → amend ACCEPTANCE.md
-   (re-ratify with the user if critical) or ask the user. Commit and re-verify.
+   (below) or ask the user. Commit and re-verify.
 6. Critical only: mutation check (below).
 7. proportionality (gate below).
 8. review on the SHA. STALE → re-dispatch on the current SHA. INCOMPLETE →
@@ -200,7 +199,8 @@ lines, spans files, or adds any of the above.
 
 ### Amending ACCEPTANCE.md
 
-An amendment replaces; it never appends beside the old text. Brief test to
+Re-ratify with the user if critical. An amendment replaces; it never appends
+beside the old text. Brief test to
 delete the superseded wording, grep the tests and ACCEPTANCE.md for the old
 behavior's distinctive terms, and remove or rewrite every hit before writing
 new tests.
@@ -227,29 +227,25 @@ is advice; the user decides.
 
 ## Proportionality gate
 
-- Full lane only: run after verify PASS, before review, on every full-lane
-  changeset. Gate only a committed SHA.
-- Brief: path to the changeset pre-dumped under $TMPDIR/opencode/, ticket text,
+Full lane only, after verify PASS and before review, on a committed SHA.
+
+- Brief: changeset pre-dumped under $TMPDIR/opencode/, ticket text,
   ACCEPTANCE.md path, `phase: P`, `cycle: N`, and Accepted-justifications from
-  prior gate runs (kindex gate node).
-- Phase P: one per changeset gated (a multi-phase task gates phase 1, 2, ...).
-  Cycle N restarts at 1 each phase and is 1 + the BLOCK verdicts already
-  issued on this phase. CLARIFY round-trips do not raise N.
-- BLOCK: route each item verbatim by what it targets — test files to test,
-  "amend ACCEPTANCE.md" to you (re-ratify with the user if critical, then
-  re-dispatch test), everything else to implement. Rerun verify, re-gate the
-  delta. Second BLOCK in a phase goes to review with all gate reports; never a
-  third gate run.
-- A BLOCK item the fixing agent disputes with evidence goes to refute first.
-  SURVIVES: fix it. REFUTED: put the item and refute's evidence in the next
-  gate brief as "disputed, refuted". UNRESOLVED: surface it to the user.
-- CLARIFY: surface items verbatim to the user; never answer them yourself.
+  the kindex gate node. P numbers the gated changesets of a task; N is 1 + the
+  BLOCKs already issued in phase P (CLARIFY does not count).
+- BLOCK: route each item verbatim — test files to test, "amend ACCEPTANCE.md"
+  to you (Amending, above), the rest to implement — then re-verify and re-gate
+  the delta. A second BLOCK in a phase goes to review with all gate reports;
+  never a third gate run.
+- A BLOCK item disputed with evidence goes to refute first: SURVIVES → fix;
+  REFUTED → list it in the next gate brief as "disputed, refuted" with the
+  evidence; UNRESOLVED → the user.
+- CLARIFY: items verbatim to the user; never answer them yourself.
 - After each verdict append exactly
   `<date> phase-P cycle-N <VERDICT> <items> @<short sha>` to the workstream's
-  kindex node, where VERDICT is the gate's own word (PASS, PASS_WITH_NOTES,
-  BLOCK, CLARIFY) and `proportionality` is its own tag. No SHA, no gate run. A
-  skipped gate writes no cycle line. Remediation commits cite phase and cycle
-  in the body, never as a trailer.
+  kindex node under the `proportionality` tag; VERDICT is the gate's own word.
+  A skipped gate writes nothing. Remediation commits cite phase and cycle in
+  the body, never as a trailer.
 - Review gets the gate report so it does not re-litigate it.
 
 ## Long-running work
