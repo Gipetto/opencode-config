@@ -15,7 +15,10 @@ Registered in opencode.json with options:
     "ANTHROPIC_BASE_URL": "http://localhost:8000",
     "OMLX_KEY": "{file:secrets/omlx-key}"
   },
-  "debug": true
+  "debug": true,
+  "compactChunkTimeoutMs": 90000,
+  "captureOnIdle": false,
+  "maxFlushChunks": 8
 }]
 ```
 
@@ -25,6 +28,14 @@ Registered in opencode.json with options:
 - `env` is merged into every `kin` subprocess environment (on top of the
   parent environment).
 - `debug: true` logs `[kindex]` lines to stderr.
+- `captureOnIdle: false` and `maxFlushChunks: 8`: capture runs only at
+  compaction and session deletion, never while agents are working. kin calls
+  the second oMLX model, and running it during a session competes with the
+  agents for the one server and evicts the main model's prefix cache. Each
+  compaction sends up to 8 chunks and waits for them (roughly 20-40s each)
+  before compacting; chunks over the limit stay pending for the next
+  compaction, and session deletion drains the rest. Subagent sessions rarely
+  compact, so their transcripts are mostly not captured.
 
 ## When it fires
 
