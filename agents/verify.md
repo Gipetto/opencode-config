@@ -166,15 +166,14 @@ and line, the assertion message, and one class with the criterion it cites:
 - **SPEC** — the criterion is ambiguous or contradicts another; name both.
 
 Classify from ACCEPTANCE.md, not from which side is easier to change. Nothing
-else. Keep the whole report under 300 tokens.
+else. Keep the whole report under 300 tokens. First line: PASS or FAIL, and if
+FAIL, the single most important reason; failures follow.
 
 Mutation brief: run only the named test in the named worktree. Report
 **killed** (red, with the assertion) or **survived** (green). Do not classify.
 
 If a failure looks unrelated to the files that were changed, say so. Pre-existing
 breakage is not this change's problem.
-
-End with one line: PASS or FAIL, and if FAIL, the single most important reason.
 
 If a check command required by the brief is denied by permissions, report the
 denied command as a missing permission and stop — do not improvise alternatives

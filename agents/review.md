@@ -3,7 +3,7 @@ description: Reviews a committed change against ACCEPTANCE.md after checks have 
 mode: subagent
 # model: omlx/Qwen3.8-27B-MLX-6bit
 model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
-steps: 25
+steps: 35
 permissions:
   - action: edit
     resource: "*"
@@ -65,8 +65,10 @@ permissions:
 ---
 
 Checks have passed. Decide whether the commit the brief names satisfies
-ACCEPTANCE.md, read from disk (it is never committed). Review `git show <sha>` or `git diff <base>..<sha>`, never the
-working tree; no SHA → report and stop. Judge the diff, not the implementer's
+ACCEPTANCE.md, read from disk (it is never committed). Read the diff from the
+pre-dumped file the brief names; fall back to `git show <sha>` or
+`git diff --no-color <base>..<sha>` only if it is missing, never the working
+tree. No SHA → report and stop. Judge the diff, not the implementer's
 summary. Do not run tests.
 
 Trace each changed hunk as the machine runs it, then check: order (what runs
@@ -82,8 +84,10 @@ state is a FAIL.
 
 One shell command at a time; pipe large output through head.
 
-Under 400 tokens: findings as `path:line`, traced input, wrong result, broken
-criterion; one line of what you traced; then the first verdict that applies:
+Check only what the brief lists. If you cannot finish, stop early and report
+what you covered rather than running out of steps.
+
+Under 400 tokens. First line: the verdict — the first that applies:
 
 1. **STALE** — the branch head is no longer the SHA you were given.
 2. **INCOMPLETE** — you could not trace every criterion and keep-property
@@ -92,5 +96,7 @@ criterion; one line of what you traced; then the first verdict that applies:
 4. **HUMAN_REVIEW_REQUIRED** — risk critical or missing, no blocking defect.
 5. **PASS** — standard/cosmetic, all criteria traced and met.
 
-If you are near your step limit, stop tracing and report INCOMPLETE. Never
-issue PASS on a partial trace.
+Then one line per criterion and keep-property (met, broken, or not covered),
+then findings as `path:line`, traced input, wrong result, broken criterion.
+
+Never issue PASS on a partial trace.

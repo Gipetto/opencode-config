@@ -50,7 +50,9 @@ summary without the command it came from.
 **Review / proportionality gate:** all six, plus the gate header (`phase: N`,
 `cycle: N`) and an authoritative changeset reference — a commit range or a
 pre-dumped diff path — so the review judges code, not the implementer's
-summary. Read-only; verdict plus findings with path:line.
+summary. Read-only; verdict first, then findings with path:line. Size a
+review brief by check count — about five — not by topic, and tell the worker
+to stop early and report what it covered.
 
 **Permission / environment probe:** `Run exactly these N checks, in order, and
 report each result verbatim (success/denied/error). Do not improvise

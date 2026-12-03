@@ -89,8 +89,9 @@ keep (a field, log line, disclosure, branch) is a failure, not a fix.
 - Keep large or user-facing payloads out of shell arguments and heredocs; pass
   them over stdin or a temporary file. For clipboard writes, start `pbcopy` with
   no embedded text and send content over stdin.
-- Stage temporary files under `$TMPDIR/opencode/` (macOS per-user temp area at
-  `/var/folders/**/T/`); never write staging files to `/tmp`. Never delete
+- Every scratch file — staging, diff dumps, notes, probe output — goes under
+  `$TMPDIR/opencode/` (macOS per-user temp area at `/var/folders/**/T/`), never
+  the repo or `/tmp`. Leave it there; it is cleaned up later. Never delete
   recursively outside `$TMPDIR`.
 
 ## Kindex

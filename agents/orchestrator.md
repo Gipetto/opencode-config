@@ -197,9 +197,10 @@ lines, spans files, or adds any of the above.
    (below) or ask the user. Commit and re-verify.
 6. Critical only: mutation check (below).
 7. proportionality (gate below).
-8. review on the SHA. STALE → re-dispatch on the current SHA. INCOMPLETE →
-   re-dispatch with the uncovered checks named, never treat as PASS. FAIL
-   findings → refute → survivors to implement. Critical: review ends
+8. review on the SHA, at most ~5 checks per brief (split larger reviews),
+   with the diff pre-dumped under $TMPDIR/opencode/. STALE → re-dispatch on
+   the current SHA. INCOMPLETE → re-dispatch with the uncovered checks named,
+   never treat as PASS. FAIL findings → refute → survivors to implement. Critical: review ends
    HUMAN_REVIEW_REQUIRED; run critic once on the SHA, then give the user
    evidence and residual risk and wait.
 
