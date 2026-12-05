@@ -11,6 +11,21 @@ permissions:
   - action: shell
     resource: "*"
     effect: deny
+  - action: shell
+    resource: "rg *"
+    effect: allow
+  - action: shell
+    resource: "jq *"
+    effect: allow
+  - action: shell
+    resource: "xmllint --xpath *"
+    effect: allow
+  - action: shell
+    resource: "xmllint * --output*"
+    effect: deny
+  - action: shell
+    resource: "xmllint * --shell*"
+    effect: deny
   - action: webfetch
     resource: "*"
     effect: deny

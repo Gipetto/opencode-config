@@ -75,6 +75,21 @@ permissions:
     resource: "git log *"
     effect: allow
   - action: shell
+    resource: "rg *"
+    effect: allow
+  - action: shell
+    resource: "jq *"
+    effect: allow
+  - action: shell
+    resource: "xmllint --xpath *"
+    effect: allow
+  - action: shell
+    resource: "xmllint * --output*"
+    effect: deny
+  - action: shell
+    resource: "xmllint * --shell*"
+    effect: deny
+  - action: shell
     resource: "gh *"
     effect: deny
   - action: shell

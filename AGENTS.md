@@ -58,6 +58,10 @@ keep (a field, log line, disclosure, branch) is a failure, not a fix.
   exempt: it delegates searching rather than doing it.
 - Verify a path exists before grep/glob/read against it; guessed paths are a
   recurring error source.
+- Never read a generated, minified, or single-line file whole. Use the
+  readable copy the brief names, or query it: `xmllint --xpath` (use
+  `local-name()` when the XML has a default namespace), `jq`, or
+  `rg -o '.{0,200}PATTERN.{0,200}'`.
 - Do not summarize what you just did, repeat back files you read, or quote code
   before modifying it — show the result.
 - When referencing prior context, use minimal identification, not full quotes.
