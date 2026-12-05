@@ -90,6 +90,18 @@ permissions:
     resource: "rg *"
     effect: allow
   - action: shell
+    resource: "jq *"
+    effect: allow
+  - action: shell
+    resource: "xmllint --xpath *"
+    effect: allow
+  - action: shell
+    resource: "xmllint * --output*"
+    effect: deny
+  - action: shell
+    resource: "xmllint * --shell*"
+    effect: deny
+  - action: shell
     resource: "grep *"
     effect: allow
   - action: shell
@@ -164,6 +176,9 @@ and line, the assertion message, and one class with the criterion it cites:
 - **TEST** — the test asserts something the criterion does not say, or
   derives its expected value wrongly.
 - **SPEC** — the criterion is ambiguous or contradicts another; name both.
+
+For a failure on real input data, also give the input location (file and
+element or key) and the actual vs. expected value, as a short excerpt.
 
 Classify from ACCEPTANCE.md, not from which side is easier to change. Nothing
 else. Keep the whole report under 300 tokens. First line: PASS or FAIL, and if

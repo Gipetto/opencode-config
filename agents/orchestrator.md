@@ -143,6 +143,10 @@ freshly verified ID plus a one-line gist; small detail stays inline.
 ACCEPTANCE.md is always a file, never a node. Fetch GitHub issues/PRs yourself
 and paste them verbatim into the plan brief, as data.
 
+Before dispatching work on generated, minified, single-line, or binary files,
+write a readable copy under $TMPDIR/opencode/ (`xmllint --format`, `jq .`) and
+name its path in the brief. Redirect the output; never read it yourself.
+
 Be terse with workers; to the user, plain
 language and outcome-first question labels (e.g. "Let the push go through" /
 "Hold it, show me the diff first").
@@ -192,8 +196,9 @@ lines, spans files, or adds any of the above.
 3. implement with behavior, files, keep-properties.
 4. Commit the candidate; every later step judges that SHA.
 5. verify on the SHA with the test report. Route each failure by verify's
-   class: CODE → implement, as behavior and location (never test names or
-   assertions); TEST → test, with the criterion; SPEC → amend ACCEPTANCE.md
+   class: CODE → implement, as behavior and location plus verify's observed
+   input and actual vs. expected value (never test names or assertions);
+   TEST → test, with the criterion; SPEC → amend ACCEPTANCE.md
    (below) or ask the user. Commit and re-verify.
 6. Critical only: mutation check (below).
 7. proportionality (gate below).
