@@ -960,21 +960,13 @@ test("a success without a staged line leaves the chunk unparseable", async () =>
   // hand-built runKin result.
   const projectDirectory = join(root, "unparseable-stdout-proj")
   const store = createJournalStore(sharedStateHome, projectDirectory)
-  await mkdir(store.dir, { recursive: true, mode: 0o700 })
   const text = `session\n\n${"payload kin accepts with unparseable stdout"}`
-  await writeFile(
-    join(store.dir, `${createHash("sha256").update("unparseable-stdout-session").digest("hex")}.json`),
-    JSON.stringify({
-      version: 1,
-      messages: [{
-        key: messageKey({ id: "u1" }, text), id: "u1", source: text, topic: "session",
-        // Pending and due, and the gate runs with minCaptureChars 0: the idle gate opens
-        // on the due retry, so kin actually runs for this chunk.
-        chunks: [{ body: text, state: "pending", attempts: 0, nextAttemptAt: 0 }],
-      }],
-      session: "unparseable-stdout-session",
-    }),
-  )
+  await seedJournal(store, "unparseable-stdout-session", [{
+    key: messageKey({ id: "u1" }, text), id: "u1", source: text, topic: "session",
+    // Pending and due, and the gate runs with minCaptureChars 0: the idle gate opens
+    // on the due retry, so kin actually runs for this chunk.
+    chunks: [{ body: text, state: "pending", attempts: 0, nextAttemptAt: 0 }],
+  }])
 
   const spawned = spawnRecorder("hook output without the staged line", 0)
   const feed = eventFeed()
@@ -1922,23 +1914,11 @@ test("the debug note for a kin attempt reports the new state names", async () =>
   // two success shapes.
   const projectDirectory = join(root, "debug-note-proj")
   const store = createJournalStore(sharedStateHome, projectDirectory)
-  await mkdir(store.dir, { recursive: true, mode: 0o700 })
-  const seedPending = async (targetStore, sessionID, body) => {
-    const text = `session\n\n${body}`
-    await mkdir(targetStore.dir, { recursive: true, mode: 0o700 })
-    await writeFile(
-      join(targetStore.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`),
-      JSON.stringify({
-        version: 1,
-        messages: [{
-          key: messageKey({ id: "u1" }, text), id: "u1", source: text, topic: "session",
-          chunks: [{ body, state: "pending", attempts: 0, nextAttemptAt: 0 }],
-        }],
-        session: sessionID,
-      }),
-    )
-  }
-  await seedPending(store, "debug-note-staged", "payload staged for the debug note")
+  const firstText = "session\n\npayload staged for the debug note"
+  await seedJournal(store, "debug-note-staged", [{
+    key: messageKey({ id: "u1" }, firstText), id: "u1", source: firstText, topic: "session",
+    chunks: [{ body: firstText, state: "pending", attempts: 0, nextAttemptAt: 0 }],
+  }])
 
   const spawned = []
   let stdoutForNext = "# Kindex: staged 2"
@@ -1984,7 +1964,11 @@ test("the debug note for a kin attempt reports the new state names", async () =>
     // opens because the seeded chunk is pending and due.
     const secondDirectory = join(root, "debug-note-proj-second")
     const secondStore = createJournalStore(sharedStateHome, secondDirectory)
-    await seedPending(secondStore, "debug-note-unparseable", "payload unparseable for the debug note")
+    const secondText = "session\n\npayload unparseable for the debug note"
+    await seedJournal(secondStore, "debug-note-unparseable", [{
+      key: messageKey({ id: "u1" }, secondText), id: "u1", source: secondText, topic: "session",
+      chunks: [{ body: secondText, state: "pending", attempts: 0, nextAttemptAt: 0 }],
+    }])
     const secondCleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup({
       ...ctx,
       location: { directory: secondDirectory, workspaceID: "ws-debug-note", project: { directory: secondDirectory } },

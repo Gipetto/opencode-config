@@ -114,7 +114,9 @@ leaves no line to parse and lands in `unparseable`, not a zero-staged success.
 Journals written before this rename recorded both success shapes under the old
 names: `unknown` meant what `staged` means now, and `empty` meant what
 `unparseable` means now. They are not rewritten on load; `unknown` is treated
-exactly like `staged` everywhere states are consulted.
+exactly like `staged` everywhere states are consulted. Legacy `empty` chunks
+keep their old behavior instead: they are terminal but retain their payload
+bodies, because the retention cap still keys on that name.
 
 Only messages after the latest completed compaction boundary re-enter capture
 consideration; older entries shrink to their dedup key. The file itself is
