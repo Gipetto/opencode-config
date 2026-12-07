@@ -350,6 +350,13 @@
             "output": 4096
           }
         },
+        "Qwen4-35B-A3B-oQ4e-mtp": {
+          "name": "Qwen4 35B A3B MoE MTP (omlx)",
+          "limit": {
+            "context": 150000,
+            "output": 4096
+          }
+        },
         "Qwen3.8-Flash-Next-oQ4e-mtp": {
           "name": "Qwen3.8 Flash Next oQ4e MTP (omlx)",
           "limit": {
