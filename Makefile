@@ -24,6 +24,6 @@ personal-skills:           # link private skill dirs listed in personal-skills.l
 	  ln -sfn "$$src" "$$dest" && echo "$$dest -> $$src"; \
 	done
 
-render:                    # write opencode.profile.local.json from profiles.yaml (PROFILE=single|split), reload the server
+render:                    # write opencode.profile.local.json from profiles.yaml (PROFILE=single|split|qwen4), reload the server
 	PROFILE=$(PROFILE) ./bin/render-profile
 	-./bin/oc reload

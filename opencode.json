@@ -464,6 +464,57 @@
             "reasoningField": "reasoning_content",
             "requireReasoning": false
           }
+        },
+        "mlx-community/Qwen4-35B-A3B-oQ8e-mtp": {
+          "name": "Qwen4 35B A3B oQ8e MTP (omlx)",
+          "limit": {
+            "context": 160000,
+            "output": 16384
+          },
+          "variants": [
+            {
+              "id": "fast",
+              "body": {
+                "temperature": 0.3,
+                "chat_template_kwargs": {
+                  "enable_thinking": false
+                }
+              }
+            },
+            {
+              "id": "think",
+              "body": {
+                "chat_template_kwargs": {
+                  "reasoning_effort": "xhigh",
+                  "thinking_budget": 16384
+                }
+              }
+            },
+            {
+              "id": "gate",
+              "body": {
+                "temperature": 0.2,
+                "chat_template_kwargs": {
+                  "reasoning_effort": "xhigh",
+                  "thinking_budget": 16384
+                }
+              }
+            },
+            {
+              "id": "lead",
+              "body": {
+                "temperature": 0.4,
+                "chat_template_kwargs": {
+                  "reasoning_effort": "xhigh",
+                  "thinking_budget": 16384
+                }
+              }
+            }
+          ],
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "requireReasoning": false
+          }
         }
       }
     }

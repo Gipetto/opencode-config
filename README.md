@@ -25,7 +25,9 @@ subagents.
 writes the gitignored `opencode.profile.local.json` and reloads the server;
 `bin/opencoded` points `OPENCODE_CONFIG` at that file. Its entries override
 the `model:` line in each agent's frontmatter. Without the file, the
-frontmatter models apply, which match the `single` profile.
+frontmatter models apply, which match the `single` profile. A profile can also
+set the default `model` and built-in agents such as `compaction`; `qwen4`
+moves all of them to Qwen4 35B.
 
 ## Agent roster
 
