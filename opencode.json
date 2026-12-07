@@ -278,9 +278,12 @@
           "OMLX_KEY": "{file:secrets/omlx-key}"
         },
         "debug": true,
-        "compactChunkTimeoutMs": 90000,
-        "captureOnIdle": false,
-        "maxFlushChunks": 8
+        "compactChunkTimeoutMs": 240000,
+        "chunkTimeoutMs": 240000,
+        "captureOnIdle": true,
+        "maxFlushChunks": 8,
+        "maxChunks": 64,
+        "abandonAfterChunks": 2000
       }
     ],
     "./plugins/kindex-memory",
