@@ -4,6 +4,8 @@ import { join } from "node:path"
 
 import { Plugin } from "@opencode/plugin"
 
+import { kinLockDirFor, tryKinFileLock } from "../kindex-compaction/index.js"
+
 // ---------------------------------------------------------------- tunables
 
 const POLICY_PATH =
@@ -12,6 +14,11 @@ const POLICY_PATH =
 
 const MAX_ORIENTATION_CHARS = 4000
 const KIN_TIMEOUT_MS = 5000
+const stateRootFor = (options) =>
+  options?.stateRoot ||
+  process.env.KINDEX_STATE_ROOT ||
+  process.env.XDG_STATE_HOME ||
+  join(globalThis.process.env.HOME || homedir(), ".local", "state")
 
 // ----------------------------------------------------------------- policy
 
@@ -109,8 +116,10 @@ export default Plugin.define({
 
         if (!(await ensureKin())) return
 
+        // Skip rather than queue: orientation is opportunistic, and a second kin stream
+        // would slow the capture that already holds the lock.
         const orientation = truncate(
-          await safeRun(["kin", "context"], cwd, KIN_TIMEOUT_MS),
+          (await tryKinFileLock(kinLockDirFor(stateRootFor(ctx.options)), () => safeRun(["kin", "context"], cwd, KIN_TIMEOUT_MS))) ?? "",
           MAX_ORIENTATION_CHARS,
         )
 

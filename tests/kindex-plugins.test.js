@@ -12,6 +12,9 @@ const tempRoot = join(process.env.TMPDIR || tmpdir(), "opencode")
 await mkdir(tempRoot, { recursive: true })
 const root = await mkdtemp(join(tempRoot, "kindex-plugin-tests-"))
 process.env.XDG_STATE_HOME = join(root, "state")
+// Pinned: several tests reassign XDG_STATE_HOME for their own plugin instance, and a
+// test that read the env var later would seed its journal into another test's store.
+const sharedStateHome = join(root, "state")
 process.env.KINDEX_POLICY_PATH = join(root, "policy.md")
 await writeFile(process.env.KINDEX_POLICY_PATH, "policy one")
 
@@ -93,7 +96,7 @@ test("serializes v2 user, assistant, completed tool, and compaction messages", (
 })
 
 test("journals all source before a capped compaction attempt and retains it after restart", async () => {
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-one")
+  const store = createJournalStore(sharedStateHome, "/repo-one")
   const payload = "source-".repeat(2000)
   const messages = [userMessage("u1", "topic"), userMessage("u2", payload)]
   const attempted = []
@@ -131,7 +134,7 @@ test("journals all source before a capped compaction attempt and retains it afte
 })
 
 test("stops after a failed middle chunk and retries it before later chunks", async () => {
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-two")
+  const store = createJournalStore(sharedStateHome, "/repo-two")
   const calls = []
   const payload = "chunk-source-".repeat(1000)
   const messages = [userMessage("u1", payload)]
@@ -164,17 +167,17 @@ test("stops after a failed middle chunk and retries it before later chunks", asy
 
 test("keeps journal private and scopes it by project and session", async () => {
   const project = "/repo-private"
-  const store = createJournalStore(process.env.XDG_STATE_HOME, project)
+  const store = createJournalStore(sharedStateHome, project)
   const journal = await flushJournal({
     store, sessionID: "private-session", messages: [userMessage("u1", "private source")],
     options, includeRecent: true,
     runKin: async () => ({ status: "success" }),
   })
   const otherSession = await store.read("other-session")
-  const otherProject = await createJournalStore(process.env.XDG_STATE_HOME, "/repo-other").read("private-session")
+  const otherProject = await createJournalStore(sharedStateHome, "/repo-other").read("private-session")
   const projectKey = createHash("sha256").update(project).digest("hex")
   const sessionKey = createHash("sha256").update("private-session").digest("hex")
-  const projectDir = join(process.env.XDG_STATE_HOME, "opencode", "kindex-compaction", projectKey)
+  const projectDir = join(sharedStateHome, "opencode", "kindex-compaction", projectKey)
   const file = join(projectDir, `${sessionKey}.json`)
 
   assert.equal(otherSession.messages.length, 0)
@@ -223,7 +226,7 @@ test("continues handling idle events after one transient session-context failure
   console.error = () => {}
   try {
     const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
-    const store = createJournalStore(process.env.XDG_STATE_HOME, root)
+    const store = createJournalStore(sharedStateHome, root)
     feed.push({
       type: "session.idle",
       data: { sessionID: "transient-session" },
@@ -380,6 +383,11 @@ test("routes idle events by workspace and resolves missing ownership from the se
   })
   globalThis.Bun = {
     spawn(args, spawnOptions) {
+      // globalThis.Bun is shared across tests and other instances fire sweeps off-cycle,
+      // so only record children this instance actually owns.
+      if (spawnOptions.cwd !== projectDirectory) return {
+        stdout: readable(""), stderr: readable(""), exited: Promise.resolve(0), kill() {},
+      }
       kinCalls.push({ args, cwd: spawnOptions.cwd })
       return {
         stdout: readable("staged"),
@@ -412,7 +420,7 @@ test("routes idle events by workspace and resolves missing ownership from the se
     },
     event: { subscribe: (opts) => feed.subscribe(opts) },
   }
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
 
   try {
     const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
@@ -433,7 +441,7 @@ test("routes idle events by workspace and resolves missing ownership from the se
     let partial = await store.read("partial-event-location")
     let resolved = await store.read("resolved-owner")
     for (let i = 0; i < 100 && (!matching.messages.length || !partial.messages.length || !resolved.messages.length || sessionLookups.length < 4); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 2))
+      await new Promise((resolve) => setTimeout(resolve, 20))
       matching = await store.read("matching-event")
       partial = await store.read("partial-event-location")
       resolved = await store.read("resolved-owner")
@@ -539,7 +547,7 @@ test("waits for active idle capture and journals new messages before compaction 
 
     releaseKin(0)
     await compaction
-    const store = createJournalStore(process.env.XDG_STATE_HOME, root)
+    const store = createJournalStore(sharedStateHome, root)
     const journal = await store.read("queued-session")
     assert.ok(journal.messages.some((item) => item.source.includes("arrived during active capture")))
     await cleanup()
@@ -635,7 +643,7 @@ test("scores the idle gate against the new delta and pending retries instead of 
 })
 
 test("routes compaction captures through the short chunk timeout and idle captures through the long one", async () => {
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-timeouts")
+  const store = createJournalStore(sharedStateHome, "/repo-timeouts")
   const opts = { ...options, chunkTimeoutMs: 120000, compactChunkTimeoutMs: 10000 }
   const legacy = { ...options, chunkTimeoutMs: 120000 }
   const timeouts = []
@@ -659,7 +667,7 @@ test("routes compaction captures through the short chunk timeout and idle captur
 })
 
 test("prunes captured payloads below the live boundary but keeps dedup keys", async () => {
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-prune")
+  const store = createJournalStore(sharedStateHome, "/repo-prune")
   const old = userMessage("u-old", "history that was already captured")
   const first = await flushJournal({
     store, sessionID: "prune-session", messages: [old], options, includeRecent: true,
@@ -683,7 +691,7 @@ test("prunes captured payloads below the live boundary but keeps dedup keys", as
 })
 
 test("does not recapture replayed messages after a revert regresses the boundary", async () => {
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-revert")
+  const store = createJournalStore(sharedStateHome, "/repo-revert")
   const old = userMessage("u-old", "captured before the revert")
   const mid = userMessage("u-mid", "captured after compaction")
   await flushJournal({
@@ -707,7 +715,7 @@ test("does not recapture replayed messages after a revert regresses the boundary
 
 test("flushes the tail and garbage-collects the journal when a session is deleted", async () => {
   const projectDirectory = join(root, "delete-proj")
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
   const seed = (sessionID, messages = [userMessage("u-seed", `seeded ${sessionID}`)]) => flushJournal({
     store, sessionID, messages,
     options, includeRecent: true, runKin: async () => ({ status: "failure", error: "kin down" }),
@@ -798,7 +806,7 @@ test("flushes the tail and garbage-collects the journal when a session is delete
 
 test("sweeps stale startup journals for this location and leaves fresh ones alone", async () => {
   const projectDirectory = join(root, "sweep-proj")
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
   await mkdir(store.dir, { recursive: true, mode: 0o700 })
   const seedFile = async (sessionID, mtime) => {
     const file = join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`)
@@ -865,7 +873,7 @@ test("sweeps stale startup journals for this location and leaves fresh ones alon
 
 test("parses the staged count from real kin stdout", async () => {
   const projectDirectory = join(root, "staged-stdout-proj")
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
   await mkdir(store.dir, { recursive: true, mode: 0o700 })
   const payload = "payload staged through real stdout"
   const text = `session\n\n${payload}`
@@ -929,7 +937,7 @@ test("parses the staged count from real kin stdout", async () => {
 })
 
 test("records the staged count reported by kin on the chunk", async () => {
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-staged")
+  const store = createJournalStore(sharedStateHome, "/repo-staged")
   const first = await flushJournal({
     store, sessionID: "staged-session",
     messages: [userMessage("u1", "payload reporting a staged count")],
@@ -945,7 +953,7 @@ test("records the staged count reported by kin on the chunk", async () => {
 })
 
 test("marks a successful run without a staged line empty", async () => {
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-empty-state")
+  const store = createJournalStore(sharedStateHome, "/repo-empty-state")
   const first = await flushJournal({
     store, sessionID: "empty-state-session",
     messages: [userMessage("u1", "payload kin accepts but stages nothing")],
@@ -959,7 +967,7 @@ test("marks a successful run without a staged line empty", async () => {
 })
 
 test("retains the payload of an empty chunk through later flushes", async () => {
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-empty-retain")
+  const store = createJournalStore(sharedStateHome, "/repo-empty-retain")
   const payload = "payload that must survive the prune pass"
   await flushJournal({
     store, sessionID: "empty-retain-session", messages: [userMessage("u-old", payload)],
@@ -982,7 +990,7 @@ test("retains the payload of an empty chunk through later flushes", async () => 
 })
 
 test("does not retry an empty chunk on a subsequent flush", async () => {
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-empty-retry")
+  const store = createJournalStore(sharedStateHome, "/repo-empty-retry")
   const messages = [userMessage("u1", "already reported empty")]
   const first = await flushJournal({
     store, sessionID: "empty-retry-session", messages,
@@ -1070,7 +1078,7 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
   // compact-hook spawn, or if the captured-content watermark lives only in memory so a
   // fresh store/module instance re-captures the same content.
   const projectDirectory = join(root, "gate-backlog-proj")
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
   const backlog = Array.from({ length: 2000 }, (_, index) => ({
     key: `backlog-${index}`, id: `b${index}`, source: `backlog source ${index}`, topic: "backlog",
     chunks: [{
@@ -1116,7 +1124,7 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
     assert.equal(gateClosed, true, "idle did not record the captured-content watermark")
     assert.equal(compactHookCalls(spawned), 0)
 
-    const freshStore = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+    const freshStore = createJournalStore(sharedStateHome, projectDirectory)
     const journal = await freshStore.read("gate-captured-marker")
     assert.ok(needsFlush(captured, journal, { minCaptureChars: 0 }) === false,
       "the watermark is memory-only: a fresh store instance still reports uncaptured content")
@@ -1130,7 +1138,7 @@ test("idle still runs a bounded retry pass for already-due pending chunks", asyn
   // Regression this catches: an idle gate so strict it silently stops real capture.
   // Red if a session with no new content but already-due pending chunks performs zero
   // kin work, or if that retry pass exceeds the per-event cap.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-gate-retry")
+  const store = createJournalStore(sharedStateHome, "/repo-gate-retry")
   const message = userMessage("u1", "due retry payload")
   const text = serializeMessage(message)
   await seedJournal(store, "gate-retry-session", [{
@@ -1161,7 +1169,7 @@ test("the stale-journal sweep runs at most once per process", async () => {
   // spawn compact-hook work for the same stale journal twice. setup() builds a fresh
   // store on every call, so the guard has to key on the location, not the store.
   const projectDirectory = join(root, "sweep-once-proj")
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
   const stale = new Date(Date.now() - 48 * 3600 * 1000)
   await seedJournal(store, "sweep-once-session", [{
     key: "sweep-once-1", id: "u-tail", source: "tail lost to a quiet exit", topic: "sweep once",
@@ -1188,7 +1196,7 @@ test("the stale-journal sweep runs at most once per process", async () => {
     ...ctx,
     location: { directory: otherDirectory, workspaceID: "ws-sweep-once-other", project: { directory: otherDirectory } },
   }
-  const otherStore = createJournalStore(process.env.XDG_STATE_HOME, otherDirectory)
+  const otherStore = createJournalStore(sharedStateHome, otherDirectory)
   try {
     assert.ok(sweepOnce, "sweepOnce must be exported — criterion 2 (sweep once per location)")
     // Seam check: the guard has to actually suppress a second pass, otherwise the
@@ -1220,7 +1228,7 @@ test("a pending chunk past the age threshold is abandoned without silencing its 
   // not the terminal "abandoned", if a journal-level flag is consulted (a journal-level
   // abandonment returns early, so the second flush below performs zero kin for the young
   // due chunk), or if the transition is not logged.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-abandon-age")
+  const store = createJournalStore(sharedStateHome, "/repo-abandon-age")
   const now = Date.now()
   await seedJournal(store, "abandon-age-session", [{
     key: "abandon-age-1", id: "u-old", source: "eight day old backlog", topic: "abandon age",
@@ -1286,7 +1294,7 @@ test("a legacy journal with no per-chunk firstSeenAt abandons on journal age", a
   // Red if the age fallback to journal.createdAt is removed: with no chunk firstSeenAt,
   // oldest stays Infinity and the age branch cannot fire, so every legacy pending chunk
   // stays pending and kin runs for it.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-abandon-legacy-age")
+  const store = createJournalStore(sharedStateHome, "/repo-abandon-legacy-age")
   const now = Date.now()
   // createdAt is stamped by hand to reproduce a journal written before the field existed.
   // The three chunks are the legacy shape the previous plugin version wrote: no
@@ -1345,7 +1353,7 @@ test("a backlog past the pending-count threshold abandons the oldest excess chun
   // abandonAfterChunks is shrunk to 3 so the fixture stays small; the age branch is
   // disabled (abandonAfterMs far in the future) so the count branch is the only one that
   // can fire, which pins this test to criterion 3's count rule.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-abandon-count")
+  const store = createJournalStore(sharedStateHome, "/repo-abandon-count")
   const now = Date.now()
   await seedJournal(store, "abandon-count-session", Array.from({ length: 6 }, (_, index) => ({
     key: `abandon-count-${index}`, id: `u${index}`, source: `pending body ${index}`, topic: "abandon count",
@@ -1392,7 +1400,7 @@ test("abandonment never gates the reset of an aged inflight chunk", async () => 
   // Regression this catches: an abandonment check placed ahead of the inflight reset, so a
   // crashed chunk stays inflight forever. Red if an aged inflight chunk in a journal whose
   // aged pending sibling is abandoned is left in the inflight state.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-abandon-inflight")
+  const store = createJournalStore(sharedStateHome, "/repo-abandon-inflight")
   const now = Date.now()
   await seedJournal(store, "abandon-inflight-session", [{
     key: "abandon-inflight-1", id: "u-crash", source: "chunk orphaned by a crash", topic: "abandon inflight",
@@ -1431,7 +1439,7 @@ test("unknown chunk bodies are garbage-collected even beside a pending sibling",
   // Regression this catches: body GC that only fires when every sibling is terminal, so
   // one permanently pending chunk pins the whole message body forever. Red if the unknown
   // chunk keeps its body, or if the empty sibling loses its full body.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-body-gc")
+  const store = createJournalStore(sharedStateHome, "/repo-body-gc")
   const payload = "body that must be collected from the unknown chunk"
   const first = await flushJournal({
     store, sessionID: "body-gc-session", messages: [userMessage("u1", payload)],
@@ -1460,7 +1468,7 @@ test("abandoned chunk bodies are garbage-collected even beside a pending sibling
   // Regression this catches: terminal body GC that still only recognises "unknown", so an
   // abandoned backlog keeps its 4MB bodies forever (criterion 4's amended terminal set).
   // Red if the abandoned chunk keeps its body, or if the pending sibling loses its body.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-body-gc-abandoned")
+  const store = createJournalStore(sharedStateHome, "/repo-body-gc-abandoned")
   const payload = "body that must be collected from the abandoned chunk"
   const first = await flushJournal({
     store, sessionID: "body-gc-abandoned-session", messages: [userMessage("u1", payload)],
@@ -1497,7 +1505,7 @@ test("a body-GC batch emits one unconditional log naming the journal and count",
   // Regression this catches: observability routed through the debug-gated note(), so a
   // production process silently deletes bodies. Red if no console.warn line names the
   // journal and the collected count with debug off.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-body-gc-log")
+  const store = createJournalStore(sharedStateHome, "/repo-body-gc-log")
   const payload = "collected body payload"
   await flushJournal({
     store, sessionID: "body-gc-log-session", messages: [userMessage("u1", payload)],
@@ -1526,7 +1534,7 @@ test("purge resets an aged inflight chunk and a later flush cannot resurrect the
   // Regression this catches: purge bypassing the per-session queue (interleaving with a
   // flush) or a later flush writing back a stale in-memory copy. Red if purge leaves the
   // aged inflight chunk inflight, or if the flush after purge recreates the journal file.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-purge")
+  const store = createJournalStore(sharedStateHome, "/repo-purge")
   const now = Date.now()
   await seedJournal(store, "purge-session", [{
     key: "purge-1", id: "u-crash", source: "chunk orphaned inflight", topic: "purge",
@@ -1557,7 +1565,7 @@ test("purge is serialized behind an in-flight flush for the same session", async
   // Regression this catches: purge running outside the per-session queue, so it deletes
   // the journal while a flush holds a copy of it. Red if purge resolves before the flush
   // that started first, i.e. the two interleave.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-purge-queue")
+  const store = createJournalStore(sharedStateHome, "/repo-purge-queue")
   let releaseKin
   const kinGate = new Promise((resolve) => { releaseKin = resolve })
   let markKinStarted
@@ -1595,7 +1603,7 @@ test("a chunk in backoff no longer blocks capture of newer messages", async () =
   // Regression this catches: index.js:236 aborting the whole pass on one chunk with a
   // future nextAttemptAt, so live capture stops behind a single backed-off chunk. Red if
   // the newer message is not journaled, or if kin is invoked for the backed-off chunk.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-backoff-skip")
+  const store = createJournalStore(sharedStateHome, "/repo-backoff-skip")
   const now = Date.now()
   const old = userMessage("u-old", "chunk held in backoff")
   const oldText = serializeMessage(old)
@@ -1635,7 +1643,7 @@ test("live capture still runs past minCaptureChars and stays closed across a res
   // for a throttle. Criterion 6 has its own deliberately-red guard: "a chunk in backoff no
   // longer blocks capture of newer messages".
   const projectDirectory = join(root, "live-capture-proj")
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
   const now = Date.now()
   const old = userMessage("u-old", "old chunk held in backoff")
   const oldText = serializeMessage(old)
@@ -1682,7 +1690,7 @@ test("a journal with abandoned chunks still captures new content past minCapture
   // never reaches kin. This is the amended criterion 3's central guarantee: abandonment is
   // per chunk, so the post-abandonment steady state must not gate capture.
   const projectDirectory = join(root, "abandoned-live-proj")
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
   const old = userMessage("u-old", "eight day old backlog chunk")
   const oldText = serializeMessage(old)
   const live = "live capture payload after abandonment ".repeat(400)
@@ -1731,7 +1739,7 @@ test("a journal drop emits one unconditional log naming the journal and count", 
   // Regression this catches: journal deletion happening silently, so a lost backlog is
   // invisible. Red if store.remove deletes a journal with pending chunks without a
   // console.warn line naming the journal and the dropped count with debug off.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-drop-log")
+  const store = createJournalStore(sharedStateHome, "/repo-drop-log")
   await seedJournal(store, "drop-log-session", Array.from({ length: 5 }, (_, index) => ({
     key: `drop-${index}`, id: `u${index}`, source: `dropped body ${index}`, topic: "drop log",
     chunks: [{ body: `dropped body ${index}`, state: "pending", attempts: 1, nextAttemptAt: 0 }],
@@ -1755,7 +1763,7 @@ test("per-event caps and kin passthrough survive the throttle", async () => {
   // chunks one event may attempt. Red if the idle path exceeds maxChunks, or if kinBin,
   // the per-path timeout, or the configured env no longer reach the spawn.
   const projectDirectory = join(root, "caps-proj")
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
   const spawned = spawnRecorder()
   const ctx = {
     options: {
@@ -1792,7 +1800,7 @@ test("kin invocations stay strictly one at a time under the throttle", async () 
   // Regression this catches: the retry/skip pass spawning chunks concurrently, multiplying
   // the 20-26s LLM load instead of bounding it. Red if two compact-hook children are ever
   // alive at the same time.
-  const store = createJournalStore(process.env.XDG_STATE_HOME, "/repo-serial")
+  const store = createJournalStore(sharedStateHome, "/repo-serial")
   let active = 0
   let maxActive = 0
   const spawnCounts = []
@@ -1848,7 +1856,7 @@ test("the chunk kill timer bounds a kin call that never returns", async () => {
   // through the plugin's own idle capture path, which calls that runner with the per-path
   // timeout. The fake child never resolves `exited`, so only the timer can end the pass.
   const projectDirectory = join(root, "kill-timer-proj")
-  const store = createJournalStore(process.env.XDG_STATE_HOME, projectDirectory)
+  const store = createJournalStore(sharedStateHome, projectDirectory)
   const message = userMessage("u1", "payload behind a hung kin")
   const text = serializeMessage(message)
 
@@ -1905,6 +1913,232 @@ test("the chunk kill timer bounds a kin call that never returns", async () => {
     assert.equal(chunk.state, "pending")
     assert.ok(chunk.nextAttemptAt > Date.now(), "the timed-out chunk has no backoff delay")
     await cleanup()
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("never runs two kin children at once across plugin instances", async () => {
+  const lockState = await mkdtemp(join(tempRoot, "kindex-lock-state-"))
+  compactionPlugin.resetKinLockForTests()
+  let active = 0
+  let peak = 0
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  globalThis.Bun = {
+    spawn(args) {
+      if (!args.includes("compact-hook")) {
+        return { stdout: { text: async () => "" }, stderr: { text: async () => "" }, exited: Promise.resolve(0), kill() {} }
+      }
+      active++
+      peak = Math.max(peak, active)
+      return {
+        stdout: { text: async () => "# Kindex: staged 1" },
+        stderr: { text: async () => "" },
+        exited: gate.then(() => { active--; return 0 }),
+        kill() {},
+      }
+    },
+  }
+  const messages = [
+    userMessage("u1", "topic"),
+    userMessage("u2", "source-".repeat(1800)),
+  ]
+  const hooks = new Map()
+  const instance = (directory, sessionID) => ({
+    options: { ...options, chunkChars: 3400, maxFlushChunks: 8, prime: false, minCaptureChars: 0, dropRecentTurns: 0, chunkTimeoutMs: 5000, captureOnCompact: true, stateRoot: lockState },
+    location: { directory, workspaceID: "ws-lock", project: { directory } },
+    session: {
+      async context() { return messages },
+      async hook(name, callback) { hooks.set(name, callback) },
+    },
+    event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
+  })
+  const dirs = await Promise.all([
+    mkdtemp(join(tempRoot, "kindex-lock-a-")),
+    mkdtemp(join(tempRoot, "kindex-lock-b-")),
+  ])
+  try {
+    const a = await compactionPlugin.default.setup(instance(dirs[0], "lock-session-a"))
+    const b = await compactionPlugin.default.setup(instance(dirs[1], "lock-session-b"))
+    const compaction = hooks.get("compaction")
+    const first = compaction({ sessionID: "lock-session-a", system: [] })
+    const second = compaction({ sessionID: "lock-session-b", system: [] })
+    await waitFor(() => active > 0)
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(peak, 1, `criterion: two plugin instances must not overlap kin children (peak=${peak})`)
+    release()
+    await Promise.all([first, second])
+    assert.equal(peak, 1, `criterion: kin children stay serialised for the whole capture (peak=${peak})`)
+    await a()
+    await b()
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("file lock serialises kin across separate module instances", async () => {
+  // OpenCode loads the plugin once per location, so each location gets its own module
+  // instance with its own kinChain. Only the shared lock directory can serialise them.
+  const stateHome = await mkdtemp(join(tempRoot, "kindex-flock-state-"))
+  const [first, second] = await Promise.all([
+    import("../plugins/kindex-compaction/index.js?instance=a"),
+    import("../plugins/kindex-compaction/index.js?instance=b"),
+  ])
+  assert.notEqual(first.default, second.default, "test premise: two distinct module instances")
+
+  let active = 0
+  let peak = 0
+  const gates = []
+  globalThis.Bun = {
+    spawn(args) {
+      if (!args.includes("compact-hook")) {
+        return { stdout: { text: async () => "" }, stderr: { text: async () => "" }, exited: Promise.resolve(0), kill() {} }
+      }
+      active++
+      peak = Math.max(peak, active)
+      return {
+        stdout: { text: async () => "# Kindex: staged 1" },
+        stderr: { text: async () => "" },
+        exited: new Promise((resolve) => gates.push(() => { active--; resolve(0) })),
+        kill() {},
+      }
+    },
+  }
+
+  const messages = [
+    userMessage("u1", "topic"),
+    userMessage("u2", "source-".repeat(1800)),
+  ]
+  const instance = (directory, sink) => ({
+    options: { ...options, chunkChars: 3400, maxFlushChunks: 8, prime: false, minCaptureChars: 0, dropRecentTurns: 0, chunkTimeoutMs: 5000, captureOnCompact: true, stateRoot: stateHome },
+    location: { directory, workspaceID: "ws-flock", project: { directory } },
+    session: {
+      async context() { return messages },
+      async hook(name, callback) { sink.set(name, callback) },
+    },
+    event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
+  })
+
+  try {
+    const dirs = await Promise.all([
+      mkdtemp(join(tempRoot, "kindex-flock-a-")),
+      mkdtemp(join(tempRoot, "kindex-flock-b-")),
+    ])
+    const cleanups = []
+    const sinks = [new Map(), new Map()]
+    for (const [mod, dir, sink] of [[first, dirs[0], sinks[0]], [second, dirs[1], sinks[1]]]) {
+      cleanups.push(await mod.default.setup(instance(dir, sink)))
+    }
+    const firstRun = sinks[0].get("compaction")({ sessionID: "flock-session-a", system: [] })
+    await waitFor(() => active > 0)
+    const secondRun = sinks[1].get("compaction")({ sessionID: "flock-session-b", system: [] })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(peak, 1, `criterion: separate module instances must not overlap kin children (peak=${peak})`)
+    const drain = async () => {
+      const settled = await waitFor(async () => gates.length > 0, 400, 25)
+      if (settled) gates.shift()()
+      return settled
+    }
+    while (await drain()) { /* release each serialised child as it starts */ }
+    await Promise.all([firstRun, secondRun])
+    assert.equal(peak, 1, `criterion: kin children stay serialised for the whole capture (peak=${peak})`)
+    await Promise.all(cleanups.map((cleanup) => cleanup?.()))
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("interactive kin calls wait for the capture lock instead of overlapping it", async () => {
+  // contextBlock and prime run outside the per-session flush queue, so a second plugin
+  // instance can start them while another instance is mid-capture.
+  const stateHome = await mkdtemp(join(tempRoot, "kindex-interactive-state-"))
+  const [captureMod, contextMod] = await Promise.all([
+    import("../plugins/kindex-compaction/index.js?instance=interactive-a"),
+    import("../plugins/kindex-compaction/index.js?instance=interactive-b"),
+  ])
+  let active = 0
+  let peak = 0
+  const kinds = []
+  const gates = []
+  globalThis.Bun = {
+    spawn(args) {
+      if (args[1] === "--version") {
+        return { stdout: { text: async () => "kin 1.2.3" }, stderr: { text: async () => "" }, exited: Promise.resolve(0), kill() {} }
+      }
+      active++
+      peak = Math.max(peak, active)
+      kinds.push(args[1])
+      return {
+        stdout: { text: async () => (args.includes("compact-hook") ? "# Kindex: staged 1" : "durable context") },
+        stderr: { text: async () => "" },
+        exited: new Promise((resolve) => gates.push(() => { active--; resolve(0) })),
+        kill() {},
+      }
+    },
+  }
+  const messages = [userMessage("u1", "topic"), userMessage("u2", "source-".repeat(1800))]
+  const instance = (directory, sink) => ({
+    options: { ...options, chunkChars: 3400, maxFlushChunks: 8, prime: false, minCaptureChars: 0, dropRecentTurns: 0, chunkTimeoutMs: 5000, captureOnCompact: true, contextTokens: 400, interactiveLockWaitMs: 1500, stateRoot: stateHome },
+    location: { directory, workspaceID: "ws-interactive", project: { directory } },
+    session: { async context() { return messages }, async hook(name, callback) { sink.set(name, callback) } },
+    event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
+  })
+  try {
+    const dirs = await Promise.all([
+      mkdtemp(join(tempRoot, "kindex-interactive-a-")),
+      mkdtemp(join(tempRoot, "kindex-interactive-b-")),
+    ])
+    const sinks = [new Map(), new Map()]
+    const cleanups = []
+    for (const [mod, dir, sink] of [[captureMod, dirs[0], sinks[0]], [contextMod, dirs[1], sinks[1]]]) {
+      cleanups.push(await mod.default.setup(instance(dir, sink)))
+    }
+    const capture = sinks[0].get("compaction")({ sessionID: "interactive-a", system: [] })
+    await waitFor(() => kinds.includes("compact-hook"))
+    const context = sinks[1].get("compaction")({ sessionID: "interactive-b", system: [] })
+    await waitFor(async () => kinds.includes("context"), 400, 25)
+    assert.equal(peak, 1, `criterion: a context call must not overlap another instance's capture (peak=${peak} kinds=${kinds.join(",")})`)
+    while (await waitFor(async () => gates.length > 0, 400, 25)) gates.shift()()
+    await Promise.all([capture, context])
+    assert.equal(peak, 1, `criterion: capture and context stay serialised throughout (peak=${peak} kinds=${kinds.join(",")})`)
+    await Promise.all(cleanups.map((cleanup) => cleanup?.()))
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("memory plugin skips orientation while a capture holds the kin lock", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-orient-state-"))
+  const hooks = new Map()
+  const spawned = []
+  globalThis.Bun = {
+    spawn(args) {
+      spawned.push(args.join(" "))
+      const text = args[1] === "--version" ? "kin 1.2.3" : "orientation text"
+      return { stdout: { text: async () => text }, exited: Promise.resolve(0), kill() {} }
+    },
+  }
+  try {
+    await memoryPlugin.setup({
+      options: { stateRoot },
+      location: { directory: root, workspaceID: "ws-orient", project: { directory: root } },
+      session: { async hook(name, callback) { hooks.set(name, callback) } },
+    })
+    const lockDir = compactionPlugin.kinLockDirFor(stateRoot)
+    await mkdir(lockDir, { recursive: true })
+    const event = { sessionID: "orient-session", system: [] }
+    await hooks.get("compaction")(event)
+    assert.equal(spawned.some((line) => line.includes("kin context")), false,
+      `criterion: orientation must not start a second kin stream (spawned=${spawned.join(" | ")})`)
+    assert.equal(event.system.some((entry) => String(entry.text).includes("Kindex orientation")), false)
+
+    await rm(lockDir, { recursive: true, force: true })
+    const released = { sessionID: "orient-session", system: [] }
+    await hooks.get("compaction")(released)
+    assert.ok(spawned.some((line) => line.includes("kin context")),
+      "criterion: orientation still runs when no capture holds the lock")
+    assert.ok(released.system.some((entry) => String(entry.text).includes("Kindex orientation")))
   } finally {
     delete globalThis.Bun
   }

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { chmod, mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises"
+import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join, resolve as resolvePath } from "node:path"
 
@@ -8,6 +8,7 @@ import { Plugin } from "@opencode/plugin"
 const DEFAULTS = {
   kinBin: "kin", configPath: null, env: {}, chunkChars: 3400,
   chunkTimeoutMs: 120000, compactChunkTimeoutMs: 10000, sweepStaleMs: 43200000,
+  interactiveLockWaitMs: 20000, stateRoot: null,
   toolOutputChars: 1500, dropRecentTurns: 2,
   captureOnIdle: true, minCaptureChars: 6000, maxChunks: 8,
   captureOnCompact: true, maxFlushChunks: 3, contextLevel: "summarized",
@@ -75,6 +76,89 @@ const removedSessions = new Set()
 // The sweep replays week-old backlog through the LLM, so each location is swept once per
 // process: setup() runs on every session init, and re-replaying every init starves the LLM.
 const sweptLocations = new Set()
+
+// One kin child at a time across every session and location in this process: concurrent
+// extraction streams thrash the memory guard and the offloaded expert weights.
+let kinChain = Promise.resolve()
+const LOCK_UNACQUIRED = Symbol("kin-lock-unacquired")
+export const kinLockDirFor = (stateRoot) =>
+  join(stateRoot || process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
+    "opencode", "kindex-compaction", ".kin-lock")
+
+// Single non-blocking attempt: for work that is better skipped than delayed, so an
+// interactive turn never queues behind a capture.
+export const tryKinFileLock = async (lockDir, task) => {
+  await mkdir(dirname(lockDir), { recursive: true })
+  try {
+    await mkdir(lockDir)
+  } catch (error) {
+    if (error?.code === "EEXIST") return null
+    throw error
+  }
+  try {
+    await writeFile(join(lockDir, "owner"), JSON.stringify({ pid: process.pid, at: Date.now() }))
+  } catch {}
+  try {
+    return await task()
+  } finally {
+    await rm(lockDir, { recursive: true, force: true })
+  }
+}
+const withBoundedKinLock = async (lockDir, task, waitMs) => {
+  const held = await withKinFileLock(lockDir, task, { waitMs })
+  return held === LOCK_UNACQUIRED ? task() : held
+}
+export const resetKinLockForTests = () => { kinChain = Promise.resolve() }
+const withGlobalKinLock = (task) => {
+  const next = kinChain.catch(() => {}).then(task)
+  kinChain = next.catch(() => {})
+  return next
+}
+
+// OpenCode instantiates this plugin once per location, so a module-level chain only
+// serialises one location. The lock directory is shared by every location and process
+// under the state root, which is the only scope wide enough for one kin child.
+const KIN_LOCK_STALE_MS = 300000
+const KIN_LOCK_WAIT_MS = 900000
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const withKinFileLock = async (lockDir, task, { staleMs = KIN_LOCK_STALE_MS, waitMs = KIN_LOCK_WAIT_MS } = {}) => {
+  const owner = join(lockDir, "owner")
+  const started = Date.now()
+  // mkdir must stay non-recursive: with recursive:true it resolves instead of throwing
+  // EEXIST, which would let every caller "acquire" the same lock.
+  await mkdir(dirname(lockDir), { recursive: true })
+  while (true) {
+    try {
+      await mkdir(lockDir)
+      break
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error
+      if (Date.now() - started > waitMs) return LOCK_UNACQUIRED
+      try {
+        const held = await stat(lockDir)
+        if (Date.now() - held.mtimeMs > staleMs) await rm(lockDir, { recursive: true, force: true })
+      } catch {}
+      await sleep(250)
+    }
+  }
+  const touch = async () => {
+    const now = new Date()
+    try {
+      await writeFile(owner, JSON.stringify({ pid: process.pid, at: Date.now() }))
+      await utimes(lockDir, now, now)
+    } catch {}
+  }
+  await touch()
+  // A capture can outlive the stale window, so the holder must keep the lock warm.
+  const beat = setInterval(() => { void touch() }, Math.max(1000, Math.floor(staleMs / 3)))
+  try {
+    return await task()
+  } finally {
+    clearInterval(beat)
+    await rm(lockDir, { recursive: true, force: true })
+  }
+}
+
 export const sweepOnce = async ({ ctx, store }) => {
   const locationKey = ctx.location?.directory ?? ""
   if (sweptLocations.has(locationKey)) return { swept: false }
@@ -444,7 +528,7 @@ export default Plugin.define({
     const opt = { ...DEFAULTS, ...ctx.options }
     opt.configPath = resolveConfigPath(opt.configPath)
     const directory = ctx.location.project?.directory || ctx.location.directory
-    const stateRoot = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")
+    const stateRoot = opt.stateRoot || process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")
     const store = createJournalStore(stateRoot, directory)
     const primed = new Map()
     const queues = new Map()
@@ -452,8 +536,10 @@ export default Plugin.define({
     const note = (...args) => { if (opt.debug) console.error("[kindex]", ...args) }
     const kinArgs = (args) => opt.configPath ? [...args, "--config", opt.configPath] : args
     const runKin = (input, timeoutMs = opt.chunkTimeoutMs) => run(opt.kinBin, kinArgs(["compact-hook"]), input, timeoutMs, directory, opt.env)
+    const kinLockDir = join(stateRoot, "opencode", "kindex-compaction", ".kin-lock")
     const kinAttempt = async (input, timeoutMs) => {
-      const result = await runKin(input, timeoutMs)
+      const result = await withGlobalKinLock(() =>
+        withKinFileLock(kinLockDir, () => runKin(input, timeoutMs)))
       note("kin compact-hook", "exit", result.exit, "duration", result.durationMs,
         "staged", result.staged, "state", stateAfter(result))
       return result
@@ -491,7 +577,8 @@ export default Plugin.define({
     const contextBlock = async (topic) => {
       const args = ["context", "--topic", topic, "--level", opt.contextLevel, "--tokens", String(opt.contextTokens), "--format", "raw"]
       if (opt.trustedOnly) args.push("--trusted-only")
-      const result = await run(opt.kinBin, kinArgs(args), null, opt.contextTimeoutMs, directory, opt.env)
+      const result = await withBoundedKinLock(kinLockDir, () =>
+        run(opt.kinBin, kinArgs(args), null, opt.contextTimeoutMs, directory, opt.env), opt.interactiveLockWaitMs)
       return result.status === "success" && result.stdout && !result.stdout.includes("No relevant context") ? result.stdout : ""
     }
     const eventMatchesLocation = async (event) => {
@@ -518,10 +605,10 @@ export default Plugin.define({
     await ctx.session.hook("context", async (event) => {
       if (!opt.prime || !event.sessionID) return
       if (!primed.has(event.sessionID)) {
-        primed.set(event.sessionID, run(
-          opt.kinBin, kinArgs(["prime", "--for", "hook", "--tokens", String(opt.primeTokens)]),
-          null, opt.primeTimeoutMs, directory, opt.env,
-        ))
+        primed.set(event.sessionID, withBoundedKinLock(kinLockDir, () => run(
+            opt.kinBin, kinArgs(["prime", "--for", "hook", "--tokens", String(opt.primeTokens)]),
+            null, opt.primeTimeoutMs, directory, opt.env,
+          ), opt.interactiveLockWaitMs))
       }
       const result = await primed.get(event.sessionID)
       if (result.status === "success" && result.stdout) event.system.push({ type: "text", text: result.stdout })
