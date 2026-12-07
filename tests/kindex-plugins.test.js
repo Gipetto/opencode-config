@@ -110,7 +110,7 @@ test("journals all source before a capped compaction attempt and retains it afte
   assert.equal(attempted.length, options.maxFlushChunks)
   assert.equal(first.journal.messages[1].source.includes(payload), true)
   assert.ok(first.journal.messages[1].chunks.some((chunk) => chunk.state === "pending"))
-  assert.ok(first.journal.messages[1].chunks.some((chunk) => chunk.state === "unknown"))
+  assert.ok(first.journal.messages[1].chunks.some((chunk) => chunk.state === "staged"))
 
   const reloaded = await store.read("session-one")
   const confirmedChunks = new Set(attempted)
@@ -149,7 +149,7 @@ test("stops after a failed middle chunk and retries it before later chunks", asy
 
   assert.equal(first.failed, true)
   assert.equal(calls.length, 2)
-  assert.equal(first.journal.messages[0].chunks[0].state, "unknown")
+  assert.equal(first.journal.messages[0].chunks[0].state, "staged")
   assert.equal(first.journal.messages[0].chunks[1].state, "pending")
   assert.equal(first.journal.messages[0].chunks[2].attempts, 0)
 
@@ -161,8 +161,8 @@ test("stops after a failed middle chunk and retries it before later chunks", asy
   })
 
   assert.equal(calls[2], calls[1])
-  assert.equal(retry.journal.messages[0].chunks[1].state, "unknown")
-  assert.equal(retry.journal.messages[0].chunks[2].state, "unknown")
+  assert.equal(retry.journal.messages[0].chunks[1].state, "staged")
+  assert.equal(retry.journal.messages[0].chunks[2].state, "staged")
 })
 
 test("keeps journal private and scopes it by project and session", async () => {
@@ -626,14 +626,14 @@ test("scores the idle gate against the new delta and pending retries instead of 
   const small = userMessage("u-new", "tiny follow-up")
   const captured = { version: 1, messages: [{
     key: messageKey(long, longText), id: "u-old", source: longText,
-    chunks: [{ body: longText, state: "unknown", attempts: 1, nextAttemptAt: 0 }],
+    chunks: [{ body: longText, state: "staged", attempts: 1, nextAttemptAt: 0 }],
   }] }
 
   assert.equal(needsFlush([long, small], captured, gate), false)
   captured.messages[0].chunks[0].state = "pending"
   assert.equal(needsFlush([long, small], captured, gate), true)
 
-  captured.messages[0].chunks[0].state = "unknown"
+  captured.messages[0].chunks[0].state = "staged"
   assert.equal(needsFlush([long, small], { version: 1, messages: [] }, gate), true)
   const boundary = [
     { id: "c1", type: "compaction", status: "completed", summary: "short summary" },
@@ -857,7 +857,7 @@ test("sweeps stale startup journals for this location and leaves fresh ones alon
       await new Promise((resolve) => setTimeout(resolve, 5))
     }
     let stale = await store.read("sweep-stale")
-    for (let i = 0; i < 100 && !stale.messages.some((item) => item.chunks.every((chunk) => chunk.state === "unknown")); i++) {
+    for (let i = 0; i < 100 && !stale.messages.some((item) => item.chunks.every((chunk) => chunk.state === "staged")); i++) {
       await new Promise((resolve) => setTimeout(resolve, 5))
       stale = await store.read("sweep-stale")
     }
@@ -949,30 +949,104 @@ test("records the staged count reported by kin on the chunk", async () => {
   assert.equal(chunk.kinStaged, 3)
   assert.equal(chunk.kinExit, 0)
   assert.equal(chunk.kinDurationMs, 42)
-  assert.equal(chunk.state, "unknown")
+  assert.equal(chunk.state, "staged")
 })
 
-test("marks a successful run without a staged line empty", async () => {
-  const store = createJournalStore(sharedStateHome, "/repo-empty-state")
-  const first = await flushJournal({
-    store, sessionID: "empty-state-session",
-    messages: [userMessage("u1", "payload kin accepts but stages nothing")],
-    options, includeRecent: true,
-    runKin: async () => ({ status: "success", exit: 0, durationMs: 17_000, staged: null }),
+test("a success without a staged line leaves the chunk unparseable", async () => {
+  // Criterion 2. Regression this catches: success-without-line mapped to "empty", which
+  // mislabels output the plugin could not parse. Red if the chunk state is anything other
+  // than "unparseable" after a kin run that exits 0 with stdout lacking "# Kindex: staged
+  // N". Driven through the real spawn path so the stdout parsing seam is exercised, not a
+  // hand-built runKin result.
+  const projectDirectory = join(root, "unparseable-stdout-proj")
+  const store = createJournalStore(sharedStateHome, projectDirectory)
+  await mkdir(store.dir, { recursive: true, mode: 0o700 })
+  const text = `session\n\n${"payload kin accepts with unparseable stdout"}`
+  await writeFile(
+    join(store.dir, `${createHash("sha256").update("unparseable-stdout-session").digest("hex")}.json`),
+    JSON.stringify({
+      version: 1,
+      messages: [{
+        key: messageKey({ id: "u1" }, text), id: "u1", source: text, topic: "session",
+        // Pending and due, and the gate runs with minCaptureChars 0: the idle gate opens
+        // on the due retry, so kin actually runs for this chunk.
+        chunks: [{ body: text, state: "pending", attempts: 0, nextAttemptAt: 0 }],
+      }],
+      session: "unparseable-stdout-session",
+    }),
+  )
+
+  const spawned = spawnRecorder("hook output without the staged line", 0)
+  const feed = eventFeed()
+  feed.push({
+    type: "session.idle", data: { sessionID: "unparseable-stdout-session" },
+    location: { directory: projectDirectory, workspaceID: "ws-unparseable" },
   })
-  const chunk = first.journal.messages[0].chunks[0]
+  const ctx = {
+    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
+      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    location: { directory: projectDirectory, workspaceID: "ws-unparseable", project: { directory: projectDirectory } },
+    session: { async context() { return [] }, async hook() {} },
+    event: { subscribe: (opts) => feed.subscribe(opts) },
+  }
 
-  assert.equal(chunk.state, "empty")
-  assert.equal(chunk.kinStaged, null)
+  try {
+    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const settled = await waitFor(async () => {
+      const journal = await store.read("unparseable-stdout-session")
+      return journal.messages.some((item) => item.chunks.every((chunk) =>
+        chunk.state !== "pending" && chunk.state !== "inflight"))
+    })
+    const chunk = (await store.read("unparseable-stdout-session")).messages[0].chunks[0]
+
+    assert.equal(settled, true, "the unparseable-stdout flush never settled")
+    assert.equal(compactHookCalls(spawned), 1)
+    assert.equal(chunk.state, "unparseable")
+    assert.equal(chunk.kinStaged, null)
+    await cleanup()
+  } finally {
+    delete globalThis.Bun
+  }
 })
 
-test("retains the payload of an empty chunk through later flushes", async () => {
+test("a kin run that fails keeps the chunk pending with lastError and exponential backoff", async () => {
+  // Criterion 4 (keep-property): failure semantics are unchanged by the rename. Red if a
+  // nonzero exit or a timeout no longer returns the chunk to "pending", drops lastError, or
+  // stops doubling nextAttemptAt with the attempt count.
+  const store = createJournalStore(sharedStateHome, "/repo-failure-keep")
+  const messages = [userMessage("u1", "payload behind a failing kin")]
+  const first = await flushJournal({
+    store, sessionID: "failure-keep-session", messages,
+    options, includeRecent: true,
+    runKin: async () => ({ status: "failure", error: "kin exited 1", exit: 1, durationMs: 10, staged: null }),
+  })
+  const failed = first.journal.messages[0].chunks[0]
+
+  assert.equal(failed.state, "pending")
+  assert.equal(failed.lastError, "kin exited 1")
+  assert.ok(failed.nextAttemptAt > Date.now() - 5_000, "a failed chunk has no backoff delay")
+  const firstDelay = failed.nextAttemptAt - Date.now()
+
+  const second = await flushJournal({
+    store, sessionID: "failure-keep-session", messages,
+    options, includeRecent: true, now: Date.now() + firstDelay,
+    runKin: async () => ({ status: "failure", error: "timed out", exit: null, durationMs: 10, staged: null }),
+  })
+  const retried = second.journal.messages[0].chunks[0]
+
+  assert.equal(retried.state, "pending")
+  assert.equal(retried.lastError, "timed out")
+  assert.ok(retried.nextAttemptAt - (Date.now() + firstDelay) > firstDelay,
+    "the second failure did not lengthen the backoff window (exponential backoff lost)")
+})
+
+test("retains the payload of an unparseable chunk through later flushes", async () => {
   const store = createJournalStore(sharedStateHome, "/repo-empty-retain")
   const payload = "payload that must survive the prune pass"
-  await flushJournal({
+  const first = await flushJournal({
     store, sessionID: "empty-retain-session", messages: [userMessage("u-old", payload)],
     options, includeRecent: true,
-    runKin: async () => ({ status: "success", exit: 0, durationMs: 10, staged: null }),
+    runKin: async () => ({ status: "success", exit: 0, durationMs: 10, stdout: "hook output without the staged line", staged: null }),
   })
 
   const boundary = { id: "c1", type: "compaction", status: "completed", summary: "new window" }
@@ -984,36 +1058,45 @@ test("retains the payload of an empty chunk through later flushes", async () => 
   })
   const retained = (await store.read("empty-retain-session")).messages.find((item) => item.id === "u-old")
 
-  assert.equal(retained.chunks[0].state, "empty")
-  assert.equal(retained.source.includes(payload), true)
-  assert.equal(retained.chunks[0].body.includes(payload), true)
+  assert.equal(retained.chunks[0].state, "unparseable")
+  // The real GC rule (ACCEPTANCE criterion 3, same rule as staged): collectTerminalBodies
+  // deletes the terminal chunk's body and, once every sibling is terminal, the message
+  // source too. The payload survives the prune pass in the flush result's in-memory
+  // journal; the on-disk steady state is body-GC'd. Red if the flush result loses the
+  // payload mid-pass or the committed journal keeps a terminal body forever.
+  assert.equal(first.journal.messages[0].chunks[0].body.includes(payload), true)
+  assert.equal(retained.chunks[0].body, undefined)
+  assert.equal(retained.source, undefined)
 })
 
-test("does not retry an empty chunk on a subsequent flush", async () => {
-  const store = createJournalStore(sharedStateHome, "/repo-empty-retry")
-  const messages = [userMessage("u1", "already reported empty")]
+test("does not retry an unparseable chunk on a subsequent flush", async () => {
+  // Criterion 3 (never retried). Regression this catches: "unparseable" left out of the
+  // terminal set, so kin re-runs a 20-second LLM call forever for output it cannot parse.
+  // Red if a subsequent flush or the stored-tail retry pass attempts the chunk again.
+  const store = createJournalStore(sharedStateHome, "/repo-unparseable-retry")
+  const messages = [userMessage("u1", "already reported unparseable")]
   const first = await flushJournal({
-    store, sessionID: "empty-retry-session", messages,
+    store, sessionID: "unparseable-retry-session", messages,
     options, includeRecent: true,
-    runKin: async () => ({ status: "success", exit: 0, durationMs: 10, staged: null }),
+    runKin: async () => ({ status: "success", exit: 0, durationMs: 10, stdout: "hook output without the staged line", staged: null }),
   })
-  assert.equal(first.journal.messages[0].chunks[0].state, "empty")
+  assert.equal(first.journal.messages[0].chunks[0].state, "unparseable")
 
   const calls = []
   const second = await flushJournal({
-    store, sessionID: "empty-retry-session", messages,
+    store, sessionID: "unparseable-retry-session", messages,
     options, includeRecent: true, now: Date.now() + 60_000,
     runKin: async (text) => { calls.push(text); return { status: "success", exit: 0, durationMs: 10, staged: 1 } },
   })
   const tail = await flushStoredJournal({
-    store, sessionID: "empty-retry-session", options,
+    store, sessionID: "unparseable-retry-session", options,
     runKin: async (text) => { calls.push(text); return { status: "success", exit: 0, durationMs: 10, staged: 1 } },
   })
 
   assert.equal(second.attempted, 0)
   assert.equal(tail.attempted, 0)
   assert.equal(calls.length, 0)
-  assert.equal((await store.read("empty-retry-session")).messages[0].chunks[0].state, "empty")
+  assert.equal((await store.read("unparseable-retry-session")).messages[0].chunks[0].state, "unparseable")
 })
 
 const readableStream = (value) => new ReadableStream({
@@ -1060,7 +1143,7 @@ const waitFor = async (predicate, attempts = 200, delayMs = 5) => {
 // A test that performs real capture must not leave a flush running: the spawn seam is the
 // shared globalThis.Bun, which the next test replaces, so a late spawn lands in that test's
 // recorder and corrupts its count. Settled means no chunk is inflight and none is due; the
-// terminal states (unknown, empty, abandoned) count as settled.
+// terminal states (staged, unparseable, empty, abandoned) count as settled.
 const waitForDrain = async (store, sessionID, label) => {
   const drained = await waitFor(async () => {
     const journal = await store.read(sessionID)
@@ -1250,7 +1333,7 @@ test("a pending chunk past the age threshold is abandoned without silencing its 
   console.warn = (...args) => logged.push(args.join(" "))
   try {
     const calls = []
-    // Fails on purpose: a success would take the young chunk to "unknown" in this flush,
+    // Fails on purpose: a success would take the young chunk to "staged" in this flush,
     // leaving the second flush below nothing to attempt. A failure returns it to pending
     // with a two-second backoff, which now + 1h then clears.
     const runKin = async (input) => { calls.push(input); return { status: "failure", error: "kin down" } }
@@ -1381,7 +1464,7 @@ test("a backlog past the pending-count threshold abandons the oldest excess chun
 
     assert.deepEqual(states.slice(0, 3), ["abandoned", "abandoned", "abandoned"],
       "the oldest excess pending chunks were not transitioned to the terminal abandoned state")
-    assert.deepEqual(states.slice(3), ["unknown", "unknown", "unknown"],
+    assert.deepEqual(states.slice(3), ["staged", "staged", "staged"],
       "the newest abandonAfterChunks chunks were abandoned instead of attempted to completion")
     assert.equal(kinBodies.some((body) => /^pending body [012]$/.test(body)), false,
       "kin was invoked for an abandoned oldest-excess chunk")
@@ -1427,7 +1510,7 @@ test("abandonment never gates the reset of an aged inflight chunk", async () => 
   })
   const journal = await store.read("abandon-inflight-session")
 
-  assert.equal(journal.messages[0].chunks[0].state, "unknown",
+  assert.equal(journal.messages[0].chunks[0].state, "staged",
     "an aged inflight chunk was left inflight because abandonment was evaluated first")
   assert.equal(journal.messages[1].chunks[0].state, "abandoned",
     "the aged pending sibling was not transitioned to the terminal abandoned state")
@@ -1435,19 +1518,96 @@ test("abandonment never gates the reset of an aged inflight chunk", async () => 
     "kin ran for a chunk of this journal instead of the aged pending one being abandoned")
 })
 
-test("unknown chunk bodies are garbage-collected even beside a pending sibling", async () => {
+test("unparseable chunk bodies are garbage-collected under the staged rule", async () => {
+  // Criterion 3 (body GC). Regression this catches: body GC whose terminal set still only
+  // recognises the old success state, so unparseable backlog keeps its payloads forever.
+  // Red if the unparseable chunk keeps its body, or if the pending sibling loses its body.
+  const store = createJournalStore(sharedStateHome, "/repo-body-gc-unparseable")
+  const payload = "body that must be collected from the unparseable chunk"
+  const first = await flushJournal({
+    store, sessionID: "body-gc-unparseable-session", messages: [userMessage("u1", payload)],
+    options, includeRecent: true,
+    runKin: async () => ({ status: "success", exit: 0, durationMs: 10, stdout: "hook output without the staged line", staged: null }),
+  })
+  assert.equal(first.journal.messages[0].chunks[0].state, "unparseable")
+  // Held in backoff so it stays pending across the flush: this test is about body GC not
+  // touching a still-pending chunk, not about whether the sibling is due.
+  first.journal.messages[0].chunks.push({
+    body: payload, state: "pending", attempts: 1, nextAttemptAt: Date.now() + 3_600_000,
+  })
+  await store.write("body-gc-unparseable-session", first.journal)
+
+  const boundary = { id: "c1", type: "compaction", status: "completed", summary: "new window" }
+  await flushJournal({
+    store, sessionID: "body-gc-unparseable-session", messages: [boundary, userMessage("u-new", "after boundary")],
+    options, includeRecent: true,
+    runKin: async () => ({ status: "success", exit: 0, durationMs: 10, staged: 1 }),
+  })
+  const pruned = (await store.read("body-gc-unparseable-session")).messages.find((item) => item.id === "u1")
+
+  assert.equal(pruned.chunks[0].state, "unparseable")
+  assert.equal(pruned.chunks[0].body, undefined,
+    "an unparseable chunk kept its body, so unparseable backlog holds its payloads forever")
+  assert.equal(pruned.chunks[1].state, "pending")
+  assert.equal(pruned.chunks[1].body, payload,
+    "body GC collected the body of a chunk that is still pending")
+})
+
+test("a legacy journal with unknown chunks is treated exactly like staged", async () => {
+  // Criterion 5 (backward compatibility). Regression this catches: the rename drops the
+  // legacy "unknown" state from the terminal/body-GC sets, so journals written by the old
+  // plugin version are re-run through kin or pinned in memory forever. Red if a loaded
+  // unknown chunk is retried, keeps its body past the prune boundary, or crashes the read.
+  const store = createJournalStore(sharedStateHome, "/repo-legacy-unknown")
+  const payload = "legacy chunk written by the previous plugin version"
+  await seedJournal(store, "legacy-unknown-session", [{
+    key: "legacy-unknown-1", id: "u-legacy", source: payload, topic: "legacy unknown",
+    chunks: [{ body: payload, state: "unknown", attempts: 1, nextAttemptAt: 0 }],
+  }])
+
+  const calls = []
+  const runKin = async (input) => { calls.push(input); return { status: "success", staged: 1 } }
+  const result = await flushStoredJournal({ store, sessionID: "legacy-unknown-session", options, runKin })
+  assert.equal(result.attempted, 0, "a legacy unknown chunk was retried instead of staying terminal")
+  assert.equal(calls.length, 0)
+
+  const journal = await store.read("legacy-unknown-session")
+  assert.equal(journal.messages[0].chunks[0].state, "unknown",
+    "a legacy unknown chunk was rewritten into another state on load")
+
+  const boundary = { id: "c1", type: "compaction", status: "completed", summary: "new window" }
+  await flushJournal({
+    store, sessionID: "legacy-unknown-session", messages: [boundary, userMessage("u-new", "after boundary")],
+    options, includeRecent: true, runKin,
+  })
+  const pruned = (await store.read("legacy-unknown-session")).messages.find((item) => item.id === "u-legacy")
+
+  assert.equal(pruned.chunks[0].body, undefined,
+    "a legacy unknown chunk kept its body, so it is not body-GC eligible like staged")
+  assert.equal(pruned.source, undefined,
+    "a message whose chunks are all legacy unknown stayed source-pinned past the boundary")
+})
+test("staged chunk bodies are garbage-collected even beside a pending sibling", async () => {
   // Regression this catches: body GC that only fires when every sibling is terminal, so
-  // one permanently pending chunk pins the whole message body forever. Red if the unknown
-  // chunk keeps its body, or if the empty sibling loses its full body.
+  // one permanently pending chunk pins the whole message body forever. Red if the staged
+  // chunk keeps its body, or if the pending sibling loses its body.
   const store = createJournalStore(sharedStateHome, "/repo-body-gc")
-  const payload = "body that must be collected from the unknown chunk"
+  const payload = "body that must be collected from the staged chunk"
   const first = await flushJournal({
     store, sessionID: "body-gc-session", messages: [userMessage("u1", payload)],
     options, includeRecent: true,
     runKin: async () => ({ status: "success", exit: 0, durationMs: 10, staged: 1 }),
   })
-  assert.equal(first.journal.messages[0].chunks[0].state, "unknown")
-  first.journal.messages[0].chunks.push({ body: payload, state: "empty", attempts: 1, nextAttemptAt: 0 })
+  assert.equal(first.journal.messages[0].chunks[0].state, "staged")
+  // The sibling must be PENDING: collectTerminalBodies collects every terminal chunk of a
+  // message, so an all-terminal message keeps nothing — an unparseable sibling is GC'd by
+  // design, which made the old fixture's retention expectation wrong. The discriminating
+  // behavior is per-chunk GC beside a still-live sibling: the staged body goes, the
+  // pending body stays. Red if GC waits for all-terminal (staged body pinned) or sweeps
+  // the pending sibling's body.
+  first.journal.messages[0].chunks.push({
+    body: payload, state: "pending", attempts: 1, nextAttemptAt: Date.now() + 3_600_000,
+  })
   await store.write("body-gc-session", first.journal)
 
   const boundary = { id: "c1", type: "compaction", status: "completed", summary: "new window" }
@@ -1458,14 +1618,14 @@ test("unknown chunk bodies are garbage-collected even beside a pending sibling",
   })
   const pruned = (await store.read("body-gc-session")).messages.find((item) => item.id === "u1")
 
-  assert.equal(pruned.chunks[0].state, "unknown")
+  assert.equal(pruned.chunks[0].state, "staged")
   assert.equal(pruned.chunks[0].body, undefined)
-  assert.equal(pruned.chunks[1].state, "empty")
+  assert.equal(pruned.chunks[1].state, "pending")
   assert.equal(pruned.chunks[1].body, payload)
 })
 
 test("abandoned chunk bodies are garbage-collected even beside a pending sibling", async () => {
-  // Regression this catches: terminal body GC that still only recognises "unknown", so an
+  // Regression this catches: terminal body GC that still only recognises "staged", so an
   // abandoned backlog keeps its 4MB bodies forever (criterion 4's amended terminal set).
   // Red if the abandoned chunk keeps its body, or if the pending sibling loses its body.
   const store = createJournalStore(sharedStateHome, "/repo-body-gc-abandoned")
@@ -1654,7 +1814,7 @@ test("live capture still runs past minCaptureChars and stays closed across a res
   await seedJournal(store, "live-capture-session", [
     {
       key: messageKey(old, oldText), id: "u-old", source: oldText, topic: "live capture",
-      chunks: [{ body: oldText, state: "unknown", attempts: 1, nextAttemptAt: 0 }],
+      chunks: [{ body: oldText, state: "staged", attempts: 1, nextAttemptAt: 0 }],
     },
   ])
 
@@ -1725,6 +1885,124 @@ test("a journal with abandoned chunks still captures new content past minCapture
     await waitForDrain(store, "abandoned-live-session", "the post-abandonment capture flush")
     await cleanup()
   } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("an aged inflight chunk reset on load becomes staged", async () => {
+  // Criterion 6. Regression this catches: resetAgedInflight still writing the old "unknown"
+  // name for a chunk orphaned by a crash, so the journal keeps a state the new terminal set
+  // does not recognise. Red if the aged inflight chunk lands in any state other than
+  // "staged".
+  const store = createJournalStore(sharedStateHome, "/repo-inflight-staged")
+  const now = Date.now()
+  await seedJournal(store, "inflight-staged-session", [{
+    key: "inflight-staged-1", id: "u-crash", source: "chunk orphaned inflight", topic: "inflight staged",
+    chunks: [{
+      body: "chunk orphaned inflight", state: "inflight", attempts: 1, nextAttemptAt: 0,
+      lastAttemptAt: now - 10 * 60_000,
+    }],
+  }])
+
+  await flushStoredJournal({
+    store, sessionID: "inflight-staged-session",
+    options: { ...options, compactChunkTimeoutMs: 90_000 },
+    runKin: async () => ({ status: "success", staged: 1 }), now,
+  })
+  const chunk = (await store.read("inflight-staged-session")).messages[0].chunks[0]
+
+  assert.equal(chunk.state, "staged",
+    "an aged inflight chunk was not reset to the staged state on load")
+})
+
+test("the debug note for a kin attempt reports the new state names", async () => {
+  // Criterion 7. Regression this catches: the debug note line still printing the old
+  // success-state names, so operators reading the log see a state the journal never
+  // contains. Red if the kin-attempt note omits state staged / state unparseable for the
+  // two success shapes.
+  const projectDirectory = join(root, "debug-note-proj")
+  const store = createJournalStore(sharedStateHome, projectDirectory)
+  await mkdir(store.dir, { recursive: true, mode: 0o700 })
+  const seedPending = async (targetStore, sessionID, body) => {
+    const text = `session\n\n${body}`
+    await mkdir(targetStore.dir, { recursive: true, mode: 0o700 })
+    await writeFile(
+      join(targetStore.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`),
+      JSON.stringify({
+        version: 1,
+        messages: [{
+          key: messageKey({ id: "u1" }, text), id: "u1", source: text, topic: "session",
+          chunks: [{ body, state: "pending", attempts: 0, nextAttemptAt: 0 }],
+        }],
+        session: sessionID,
+      }),
+    )
+  }
+  await seedPending(store, "debug-note-staged", "payload staged for the debug note")
+
+  const spawned = []
+  let stdoutForNext = "# Kindex: staged 2"
+  globalThis.Bun = {
+    spawn(args, spawnOptions) {
+      spawned.push({ args, input: new TextDecoder().decode(spawnOptions.stdin) })
+      const stdout = stdoutForNext
+      stdoutForNext = "hook output without the staged line"
+      return {
+        stdout: readableStream(stdout), stderr: readableStream(""),
+        exited: Promise.resolve(0), kill() {},
+      }
+    },
+  }
+  // The gate opens on the seeded due pending chunk alone (needsFlush retry branch), so
+  // minCaptureChars is irrelevant here; context returns [] so no new content is journaled.
+  const ctx = {
+    options: { ...options, prime: false, debug: true, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    location: { directory: projectDirectory, workspaceID: "ws-debug-note", project: { directory: projectDirectory } },
+    session: { async context() { return [] }, async hook() {} },
+    event: { subscribe: (opts) => feedWith("debug-note-staged", projectDirectory, "ws-debug-note") },
+  }
+  const logged = []
+  const oldError = console.error
+  console.error = (...args) => logged.push(args.join(" "))
+  try {
+    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const stagedNoted = await waitFor(async () => logged.some((line) => line.includes("state staged")))
+    assert.equal(stagedNoted, true,
+      `the kin-attempt note never reported "state staged" (logged=${logged.join(" | ")})`)
+    const settled = await waitFor(async () => {
+      const journal = await store.read("debug-note-staged")
+      return journal.messages.some((item) => item.chunks.every((chunk) =>
+        chunk.state !== "pending" && chunk.state !== "inflight"))
+    })
+    assert.equal(settled, true, "the staged-note session's chunk never settled")
+    assert.equal(compactHookCalls(spawned), 1)
+    await cleanup()
+
+    // Second plugin instance: success with stdout lacking the staged line. A distinct
+    // project directory, so the once-per-process startup sweep does not replay the first
+    // session's already-terminal journal and add a spurious kin attempt. The idle gate
+    // opens because the seeded chunk is pending and due.
+    const secondDirectory = join(root, "debug-note-proj-second")
+    const secondStore = createJournalStore(sharedStateHome, secondDirectory)
+    await seedPending(secondStore, "debug-note-unparseable", "payload unparseable for the debug note")
+    const secondCleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup({
+      ...ctx,
+      location: { directory: secondDirectory, workspaceID: "ws-debug-note", project: { directory: secondDirectory } },
+      event: { subscribe: (opts) => feedWith("debug-note-unparseable", secondDirectory, "ws-debug-note") },
+    })
+    const unparseableNoted = await waitFor(async () => logged.some((line) => line.includes("state unparseable")))
+    assert.equal(unparseableNoted, true,
+      `the kin-attempt note never reported "state unparseable" (logged=${logged.join(" | ")})`)
+    const secondSettled = await waitFor(async () => {
+      const journal = await secondStore.read("debug-note-unparseable")
+      return journal.messages.some((item) => item.chunks.every((chunk) =>
+        chunk.state !== "pending" && chunk.state !== "inflight"))
+    })
+    assert.equal(secondSettled, true, "the unparseable-note session's chunk never settled")
+    assert.equal(compactHookCalls(spawned), 2, "the second session did not run kin exactly once")
+    await secondCleanup()
+  } finally {
+    console.error = oldError
     delete globalThis.Bun
   }
 })

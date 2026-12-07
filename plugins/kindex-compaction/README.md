@@ -92,19 +92,29 @@ which chunk was in flight.
 ## Chunk lifecycle
 
 - `pending` -> `inflight` (journaled before the kin call).
-- Success with a `# Kindex: staged N` line -> `unknown`. Never retried; treated
-  as probably-applied. The message body is garbage-collected from the journal
-  once all of the message's chunks are `unknown`.
-- Success with no staged line -> `empty`. Never retried: a zero-staged result is
-  deterministic, and retrying it burns 17-20 seconds of a single-resident model.
-  The message body is retained rather than garbage-collected, so the payload can
-  be inspected or replayed by hand. At most 200 message payloads holding `empty`
-  chunks are kept per journal, oldest dropped first.
+- Success with a `# Kindex: staged N capture candidate(s) for review.` line ->
+  `staged`. Never retried; treated as probably-applied. The message body is
+  garbage-collected from the journal once all of the message's chunks are
+  terminal.
+- Success with no staged line -> `unparseable`. Never retried: retrying it burns
+  17-20 seconds of a single-resident model to re-derive output the plugin cannot
+  parse. Its body is garbage-collected under the same rule as `staged`: once all
+  of the message's chunks are terminal, the body is collected. The payload
+  survives only in the in-memory journal of the run that produced it.
 - Failure -> back to `pending` with `lastError` and exponential backoff
   (2^attempts seconds, capped at 1 hour); the flush pass stops at that chunk
   until `nextAttemptAt`.
-- On any later load, leftover `inflight` chunks become `unknown`: ambiguous
+- On any later load, leftover `inflight` chunks become `staged`: ambiguous
   sends are never retried.
+
+kin 0.54.2's `compact-hook` stages capture candidates for human review and
+prints the staged-count line only when N>0, so a clean run that staged nothing
+leaves no line to parse and lands in `unparseable`, not a zero-staged success.
+
+Journals written before this rename recorded both success shapes under the old
+names: `unknown` meant what `staged` means now, and `empty` meant what
+`unparseable` means now. They are not rewritten on load; `unknown` is treated
+exactly like `staged` everywhere states are consulted.
 
 Only messages after the latest completed compaction boundary re-enter capture
 consideration; older entries shrink to their dedup key. The file itself is
@@ -159,9 +169,9 @@ seconds of model time and 34 seconds of wall time, which is why
   ([opencode-config issue #3](https://github.com/Gipetto/opencode-config/issues/3)).
   Until fixed, this plugin's capture is an effective no-op.
 - **Success is unverified.** A chunk "succeeds" on kin exit code 0 alone; the
-  `unknown` state means applied-but-unconfirmed and is never retried. The
-  caveat above makes this worse. A successful run that reports no staged count
-  is now recorded as `empty` instead, so the two are distinguishable in the
+  `staged` state means applied-but-unconfirmed and is never retried. The caveat
+  above makes this worse. A successful run whose stdout has no staged-count line
+  is recorded as `unparseable` instead, so the two are distinguishable in the
   journal.
 - **Final-two-turns loss.** `dropRecentTurns` (default 2) excludes the last
   two user turns from idle capture; they enter only on the compaction and

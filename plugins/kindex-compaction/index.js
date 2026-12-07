@@ -182,7 +182,7 @@ const parseStaged = (stdout) => {
 }
 const stateAfter = (result) => result.status === "failure"
   ? "pending"
-  : result.staged === null ? "empty" : "unknown"
+  : result.staged === null ? "unparseable" : "staged"
 
 export const createJournalStore = (root, projectKey) => {
   const dir = join(root, "opencode", "kindex-compaction", hash(projectKey))
@@ -308,7 +308,8 @@ const trimEmptyPayloads = (journal) => {
   }
 }
 
-const TERMINAL_BODY_STATES = new Set(["unknown", "abandoned"])
+// "unknown" is the pre-rename name for "staged"; legacy journals keep it on disk.
+const TERMINAL_BODY_STATES = new Set(["staged", "unparseable", "unknown", "abandoned"])
 
 const collectTerminalBodies = (journal, sessionID, boundaryIds) => {
   let collected = 0
@@ -325,8 +326,8 @@ const collectTerminalBodies = (journal, sessionID, boundaryIds) => {
 }
 
 // Abandonment is per chunk, never per journal: a stale backlog must not silence capture of
-// new content. Only pending chunks are eligible — inflight, unknown, empty and abandoned
-// ones are left exactly as they are.
+// new content. Only pending chunks are eligible — inflight, staged, unparseable and
+// abandoned ones are left exactly as they are.
 const abandonChunks = (journal, sessionID, options, now) => {
   const pending = []
   for (const item of journal.messages) {
@@ -375,7 +376,7 @@ const resetAgedInflight = (journal, options, now) => {
     for (const chunk of item.chunks) {
       if (chunk.state !== "inflight") continue
       if (now - (chunk.lastAttemptAt ?? 0) <= timeout) continue
-      chunk.state = "unknown"
+      chunk.state = "staged"
       reset++
     }
   }
