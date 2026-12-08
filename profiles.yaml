@@ -28,8 +28,8 @@ profiles:
       proportionality: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#gate
       implement: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
       test: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
-      scout: omlx/Qwen3.8-27B-MLX-6bit#fast
-      verify: omlx/Qwen3.8-27B-MLX-6bit#fast
+      scout: omlx/Qwen3.8-27B-8bit#fast
+      verify: omlx/Qwen3.8-27B-8bit#fast
 
   qwen4:
     model: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp
