@@ -457,37 +457,6 @@
             "requireReasoning": false
           }
         },
-        "mlx-community/Inkling-2-Mini-oQ4e-mtp": {
-          "name": "Inkling 2 Mini oQ4e MTP (omlx)",
-          "limit": {
-            "context": 160000,
-            "output": 16384
-          },
-          "variants": [
-            {
-              "id": "fast",
-              "body": {
-                "thinking_budget": 2048,
-                "chat_template_kwargs": {
-                  "reasoning_effort": 0.2
-                }
-              }
-            },
-            {
-              "id": "think",
-              "body": {
-                "thinking_budget": 8192,
-                "chat_template_kwargs": {
-                  "reasoning_effort": 0.9
-                }
-              }
-            }
-          ],
-          "compatibility": {
-            "reasoningField": "reasoning_content",
-            "requireReasoning": false
-          }
-        },
         "mlx-community/Qwen4-35B-A3B-oQ8e-mtp": {
           "name": "Qwen4 35B A3B oQ8e MTP (omlx)",
           "limit": {
