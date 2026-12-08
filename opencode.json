@@ -405,7 +405,7 @@
         "Qwen3.8-Flash-Next-oQ4e-mtp": {
           "name": "Qwen3.8 Flash Next oQ4e MTP (omlx)",
           "limit": {
-            "context": 160000,
+            "context": 256000,
             "output": 16384
           },
           "variants": [
