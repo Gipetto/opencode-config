@@ -1,8 +1,7 @@
 ---
 description: Reviews a committed change against ACCEPTANCE.md after checks have passed, by tracing what the code does. Final gate for standard and cosmetic work.
 mode: subagent
-# model: omlx/Qwen3.8-27B-MLX-6bit
-model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
+#model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
 steps: 35
 permissions:
   - action: edit

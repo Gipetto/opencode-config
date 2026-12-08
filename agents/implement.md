@@ -1,8 +1,7 @@
 ---
 description: Applies a code change that has already been decided. Needs exact file paths and a clear description of the change. Never writes or edits tests.
 mode: subagent
-# model: omlx/Qwen3.6-35B-A3B-MLX-mixed-4bit
-model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+#model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
 steps: 25
 permissions:
   - action: edit
