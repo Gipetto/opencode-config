@@ -1,7 +1,7 @@
 ---
 description: Judges whether a verified diff is proportionate to its ticket — blocks speculative abstraction, untraceable code, and unfalsifiable tests. Read-only; runs after verify PASS, before review.
 mode: subagent
-model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#gate
+#model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#gate
 permissions:
   - action: edit
     resource: "*"

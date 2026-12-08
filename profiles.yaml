@@ -1,0 +1,47 @@
+# Model profiles. Render one with `PROFILE=<name> make render`.
+# Each entry maps an agent (agents/<name>.md, or a built-in listed under
+# "agents" in opencode.json, such as compaction) to a provider/model[#variant]
+# defined under "providers" in opencode.json. An optional top-level "model"
+# replaces the default model.
+
+profiles:
+  single:
+    agents:
+      orchestrator: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#lead
+      plan: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
+      critic: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
+      review: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
+      refute: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#gate
+      proportionality: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#gate
+      implement: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+      test: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+      scout: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+      verify: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+
+  split:
+    agents:
+      orchestrator: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#lead
+      plan: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
+      critic: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
+      review: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
+      refute: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#gate
+      proportionality: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#gate
+      implement: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+      test: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+      scout: omlx/Qwen3.8-27B-8bit#fast
+      verify: omlx/Qwen3.8-27B-8bit#fast
+
+  qwen4:
+    model: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp
+    agents:
+      compaction: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
+      orchestrator: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#lead
+      plan: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#think
+      critic: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#think
+      review: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#think
+      refute: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#gate
+      proportionality: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#gate
+      implement: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
+      test: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
+      scout: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
+      verify: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast

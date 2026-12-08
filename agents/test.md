@@ -1,7 +1,7 @@
 ---
 description: Writes tests from the acceptance criteria before the implementation exists, runs them, and reports each one failing for the stated reason. Never edits application code.
 mode: subagent
-model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+#model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
 steps: 30
 permissions:
   - action: edit
