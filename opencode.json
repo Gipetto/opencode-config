@@ -325,7 +325,11 @@
                 }
               }
             }
-          ]
+          ],
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "requireReasoning": false
+          }
         },
         "Qwen3.8-27B-MLX-6bit": {
           "name": "Qwen 3.8 27B Q6 (omlx)",
