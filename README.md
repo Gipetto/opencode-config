@@ -23,9 +23,10 @@ subagents.
 
 `profiles.yaml` maps agents to models per profile. `PROFILE=split make render`
 writes the gitignored `opencode.profile.local.json` and reloads the server;
-`bin/opencoded` points `OPENCODE_CONFIG` at that file. Its entries override
-the `model:` line in each agent's frontmatter. Without the file, the
-frontmatter models apply, which match the `single` profile. A profile can also
+`bin/opencoded` points `OPENCODE_CONFIG` at that file. Agent frontmatter is
+applied after it, so a `model:` line there wins over the profile; the agent
+files keep theirs commented out. Without the rendered file, every agent runs
+the default `model` with no variant, so render `single` at minimum. A profile can also
 set the default `model` and built-in agents such as `compaction`; `qwen4`
 moves all of them to Qwen4 35B.
 
