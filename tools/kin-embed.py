@@ -198,11 +198,23 @@ def command_reset(args):
         backup = path.with_name(f"{path.name}.pre-local-embed-{time.strftime('%Y%m%dT%H%M%S')}")
         if backup.exists():
             return fail(f"refusing: backup path already exists: {backup}")
+        backup_created = False
         try:
             with sqlite3.connect(str(backup)) as dest:
                 conn.backup(dest)
+                backup_created = True
         except sqlite3.Error as err:
-            return fail(f"refusing: backup of {path} to {backup} failed: {err}")
+            if backup_created:
+                return fail(
+                    f"refusing: backup of {path} to {backup} failed: {err}. "
+                    "The backup completed; the file was left in place."
+                )
+            if backup.exists():
+                backup.unlink()
+            return fail(
+                f"refusing: backup of {path} to {backup} failed: {err}. "
+                "The partial backup file was removed."
+            )
         print(f"kin-embed: backup written: {backup}")
 
         try:
@@ -229,7 +241,10 @@ def command_reset(args):
         try:
             load_sqlite_vec(conn)
         except RuntimeError as err:
-            return fail(f"refusing: {err}; no vector table was dropped")
+            return fail(
+                f"refusing: {err}; no vector table was dropped; "
+                f"the backup is at {backup}"
+            )
         for name in derived:
             conn.execute(f"DROP TABLE IF EXISTS {name}")
             print(f"kin-embed: dropped {name}")

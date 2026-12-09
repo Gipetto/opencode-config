@@ -174,15 +174,17 @@ committed deliberately, not automatically.
 
 This repo is a Nix flake that vendors the agent tooling. Layout:
 
-- `flake.nix` — pins and builds all eleven packages: `kindex` (bin `kin`),
+- `flake.nix` — pins and builds nine packages: `kindex` (bin `kin`),
   `kindex-mcp` (same derivation, bin `kin-mcp`), `kin-embed`, `gitnexus`,
-  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, `opencoded`, `oc`.
+  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`. Two further
+  launchers, `opencoded` and `oc`, wrap a pre-installed `opencode` binary
+  and are not flake packages.
 - `patches/` — patches applied to vendored builds (e.g. the kindex
   provider-default wrapper patch).
 - `bin/` — one launcher script per command. Each launcher resolves its own
-  real path (so it works via a `~/.local/bin` symlink), builds from this
-  repo's flake (`nix build --no-link --print-out-paths "$REPO#<pkg>"`), and
-  execs the binary.
+  real path (so it works via a `~/.local/bin` symlink) and execs its binary;
+  the launchers that wrap a flake package build it first from this repo's
+  flake (`nix build --no-link --print-out-paths "$REPO#<pkg>"`).
 - `tools/` — python helpers built by the flake (`kin-embed.py`).
 - `install.sh` — symlinks the eleven launchers into `~/.local/bin`.
   Idempotent; safe to re-run.
