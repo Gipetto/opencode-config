@@ -1275,11 +1275,11 @@ test("post: pre-flight takes a verified consistent backup via .backup", async ()
   postGate()
   const tmp = join(TMP, "opencode", `kindex-backup-${Date.now()}.db`)
   // Consistent online snapshot via sqlite3's .backup dot-command, never cp.
-  await new Promise((resolve, reject) => {
-    const child = execFile("sqlite3", [DB], (err) => err ? reject(err) : resolve())
-    child.stdin.write(`.backup ${tmp}\n`)
-    child.stdin.end()
-  })
+  // The SOURCE opens read-only ("file:DB?mode=ro" + "-readonly"): a
+  // read-write sqlite3 open can checkpoint the WAL and take locks against live
+  // writers, and this suite's rule is that the live store is only ever opened
+  // read-only. backupLiveStore is the same read-only .backup invocation.
+  await backupLiveStore(tmp, "pre-flight backup")
   const { stdout } = await run("sqlite3", [tmp, "PRAGMA integrity_check"], { })
   assert.equal(stdout.trim(), "ok", "backup is not an integrity-clean sqlite database")
   await run("rm", ["-f", tmp]).catch(() => {})
@@ -1356,6 +1356,13 @@ test("post: a small bounded drain writes real vectors", async () => {
   // returns None), so the queue never empties and search stays vectorless.
   // Criterion 6.
   //
+  // A bare count > 0 is insufficient: measured 2026-12-09, the live store
+  // ALREADY has 7523 vectors at embedding_dim=384 with a fingerprint naming
+  // the old vendored MiniLM path, so the count assertion passes today, before
+  // any drain, and would pass even if the drain wrote nothing. The vec_meta
+  // assertions below attribute the vectors to the NEW provider: a store still
+  // on 384d or the vendored fingerprint cannot satisfy them.
+  //
   // MERGE-gated: a drain that writes REAL vectors needs the working local
   // embedding provider, which does not exist until this branch is merged and
   // the live migration has run.
@@ -1363,22 +1370,82 @@ test("post: a small bounded drain writes real vectors", async () => {
   const count = await liveVectorCount()
   assert.ok(count !== null && count > 0,
     "bounded drain wrote no vectors (node_vectors_rowids empty)")
+  // Attribute the vectors to the new provider via vec_meta, read through the
+  // read-only helper (never read-write).
+  const drainDim = await sqliteRo(
+    "SELECT value FROM vec_meta WHERE key = 'embedding_dim'")
+  assert.equal(drainDim, String(LOCAL_DIMENSIONS),
+    "vec_meta embedding_dim is not the local " + LOCAL_DIMENSIONS
+    + `d (got ${JSON.stringify(drainDim)}): the store is still on the old`
+    + " dimension and the count above is not from the new drain")
+  const drainFpRaw = await sqliteRo(
+    "SELECT value FROM vec_meta WHERE key = 'embedding_fingerprint'")
+  assert.ok(drainFpRaw !== "", "vec_meta has no embedding_fingerprint row")
+  let drainFp
+  try {
+    drainFp = JSON.parse(drainFpRaw)
+  } catch (err) {
+    assert.fail(`embedding_fingerprint is not JSON: ${drainFpRaw} (${err.message})`)
+  }
+  assert.equal(drainFp.provider, LOCAL_PROVIDER,
+    "embedding_fingerprint provider is not the local provider: the vectors"
+    + " predate the migration")
+  assert.ok(typeof drainFp.model === "string" && drainFp.model.includes(LOCAL_MODEL),
+    "embedding_fingerprint does not name the Qwen model " + LOCAL_MODEL
+    + ` (got ${JSON.stringify(drainFp.model)}): the vectors predate the migration`)
 })
 
 test("post: full backfill converges and the queue drains", async () => {
   // Regression this catches: the backfill stalls with pending rows left in the
   // queue, so vectors never converge to the node count. Criterion 7.
   //
+  // The ratified completion check is `kin embed plan --stale --json`: "--stale"
+  // means nodes missing CURRENT embedding metadata, so a converged store
+  // reports nodes 0. Measured 2026-12-09, the human output prints "Nodes: N"
+  // with no word "stale", so the old prose regex could never match; the JSON
+  // plan is the machine-stable channel. Measured too: no embed_queue table
+  // exists, but the JSON plan reports queue_pending, the real queue observable,
+  // so that replaces the dead table-existence check.
+  //
   // MERGE-gated: convergence of a 1024d backfill is a post-migration,
   // post-merge live-store property; pre-merge there is no local provider to
   // backfill with.
   mergeGate()
-  const pending = await sqliteRo(
-    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='embed_queue'")
-  if (pending === "1") {
-    const q = await sqliteRo("SELECT count(*) FROM embed_queue")
-    assert.equal(Number(q), 0, `embed queue not drained: ${q} pending`)
+  // Read-only plan against the live store: no writes, no drain. Fails if the
+  // command errors, its JSON changes shape, or any count is nonzero.
+  let planOut
+  try {
+    const planRes = await run("kin",
+      ["embed", "plan", "--stale", "--json", "--config", KIN_CONFIG])
+    planOut = planRes.stdout
+  } catch (err) {
+    assert.fail(`kin embed plan --stale --json failed against the live store: ${err.message}`)
   }
+  let planObj
+  try {
+    planObj = JSON.parse(planOut)
+  } catch (err) {
+    assert.fail("kin embed plan --json output is not JSON (format change?): "
+      + JSON.stringify(String(planOut).slice(0, 300)))
+  }
+  assert.equal(planObj.nodes, 0,
+    `backfill not converged: plan reports ${planObj.nodes} nodes missing`
+    + " current embedding metadata (unconverged backfill)")
+  assert.equal(planObj.queue_pending, 0,
+    `queue not drained: plan reports ${planObj.queue_pending} pending`
+    + " queue entries (undrained queue)")
+  let planFp
+  try {
+    planFp = JSON.parse(planObj.fingerprint)
+  } catch (err) {
+    assert.fail(`plan fingerprint is not JSON: ${JSON.stringify(String(planObj.fingerprint).slice(0, 300))}`)
+  }
+  assert.equal(planFp.dimensions, LOCAL_DIMENSIONS,
+    `plan fingerprint dimensions is ${planFp.dimensions}, expected ${LOCAL_DIMENSIONS}:`
+    + " the plan is not attributed to the local model")
+  assert.ok(String(planFp.model).includes(LOCAL_MODEL),
+    `plan fingerprint model is ${JSON.stringify(planFp.model)}, expected it to include`
+    + ` ${LOCAL_MODEL}: a store still on the old embedding model cannot satisfy this`)
   const vectors = await liveVectorCount()
   const nodes = Number(await sqliteRo("SELECT count(*) FROM nodes"))
   assert.ok(vectors !== null && vectors > 0, "backfill produced no vectors")
