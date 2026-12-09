@@ -1033,16 +1033,22 @@ test("readonly: the nightly launchd plist declares no HF_HOME key", async () => 
   // Regression this catches (criterion 11's assigned falsifier): someone adds
   // an HF_HOME EnvironmentVariables entry to the nightly plist, so the nightly
   // resolves a DIFFERENT Hugging Face cache than `kin-embed fetch` writes and
-  // the first post-merge nightly needs network. GREEN BY DESIGN for the
-  // keep-property leg: it stays green while the plist stays clean, which is
-  // the point — the plist adding HF_HOME turns it red.
+  // the first post-merge nightly needs network. The property being protected
+  // is "the nightly resolves the same HF cache as kin-embed fetch", NOT "the
+  // plist has no environment": an unrelated PATH or HOME entry must stay
+  // green, so the dict itself is not banned — only an HF_HOME entry inside it.
+  // A plist with no EnvironmentVariables dict passes trivially.
   const plist = await read(NIGHTLY_PLIST)
   assert.doesNotMatch(plist, /<key>HF_HOME<\/key>/,
     "launchd/com.kindex.nightly.plist declares an HF_HOME key: the nightly "
     + "would resolve a different model cache than kin-embed fetch writes")
-  assert.doesNotMatch(plist, /<key>EnvironmentVariables<\/key>/,
-    "the nightly plist gained an EnvironmentVariables dict; criterion 11 "
-    + "requires the nightly to use the default HF cache")
+  if (/<key>EnvironmentVariables<\/key>/.test(plist)) {
+    const dict = plist.slice(plist.indexOf("<key>EnvironmentVariables</key>"))
+    assert.doesNotMatch(dict, /<key>HF_HOME<\/key>/,
+      "the nightly plist's EnvironmentVariables dict contains an HF_HOME "
+      + "entry: the nightly would resolve a different model cache than "
+      + "kin-embed fetch writes")
+  }
 })
 
 test("readonly: pre-flight confirms the intended database and a verified backup", async () => {

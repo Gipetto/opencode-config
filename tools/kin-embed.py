@@ -14,7 +14,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import zipfile
 from pathlib import Path
 
 DEFAULT_MODEL = "Qwen/Qwen3-Embedding-0.6B"
@@ -160,8 +159,7 @@ def is_sqlite(path):
         return False
     if head.startswith(b"SQLite format 3\x00") or head == b"\x00" * 16:
         return True
-    # A zip magic here is an LFS pointer, not a database.
-    return not zipfile.is_zipfile(path)
+    return False
 
 
 def command_reset(args):
