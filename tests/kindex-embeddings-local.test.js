@@ -660,22 +660,33 @@ test("readonly: kin-embed fetch is idempotent and leaves a main ref local_files_
   await rm(dir, { recursive: true, force: true }).catch(() => {})
 })
 
-test("readonly: kin-embed reset refuses while the fixture database is exclusively locked", async () => {
+test("readonly: kin-embed reset refuses when another connection holds a write lock", async () => {
   // Regression this catches (criterion 15, lock leg): reset runs against a
   // store another connection holds open, drops vec_meta mid-write, and leaves
   // the live index half-dropped. The exclusive lock is the authoritative
   // guard. Fixture only — never a live store (live kin-mcp processes are
   // always up during an agent session).
+  // The holder takes BEGIN IMMEDIATE (a RESERVED write lock), which still
+  // permits readers, so the helper completes its validation reads and gets as
+  // far as taking its own exclusive lock; that is the only scenario that
+  // separates "could not take the exclusive lock" from "some earlier read
+  // failed". Under BEGIN EXCLUSIVE the helper fails early in validation with
+  // "is not a SQLite store" and never reaches the lock step.
+  // The helper's lock wait is bounded at 10 seconds, so this test legitimately
+  // takes about that long.
+  // The helper's advisory live-process scan runs BEFORE the lock step, so this
+  // test needs the clean-ps shim to reach the lock at all; the scan-refusal
+  // test deliberately omits it because the real scan is what that test checks.
   // RED TODAY: bin/kin-embed does not exist, so the fixture build fails.
   const { dir, db, bin } = await makeFixtureStore("criterion 15 lock")
   const home = join(dir, "home")
   const hfHome = join(dir, "hf")
-  // Hold BEGIN EXCLUSIVE on the fixture from a separate live python process,
+  // Hold BEGIN IMMEDIATE on the fixture from a separate live python process,
   // then run reset: it must refuse non-zero, not drop anything.
   const holder = `
 import sqlite3, time
 c = sqlite3.connect(${JSON.stringify(db)}, isolation_level=None)
-c.execute("BEGIN EXCLUSIVE")
+c.execute("BEGIN IMMEDIATE")
 print("HELD", flush=True)
 time.sleep(60)
 `
@@ -692,10 +703,11 @@ time.sleep(60)
     child.kill()
     assert.fail(`criterion 15: could not take the fixture lock: ${err.message}`)
   }
+  const shimPath = await cleanPsPath(dir)
   let refused = false
   let resetOut = ""
   try {
-    const r = await runKinEmbed(bin, ["reset", db], { home, hfHome, timeout: 60_000 })
+    const r = await runKinEmbed(bin, ["reset", db], { home, hfHome, path: shimPath, timeout: 60_000 })
     resetOut = `${r.stdout}\n${r.stderr}`
   } catch (err) {
     refused = true
@@ -704,9 +716,20 @@ time.sleep(60)
     child.kill()
   }
   assert.ok(refused,
-    "criterion 15: kin-embed reset EXITED 0 while another connection held an "
-    + "EXCLUSIVE lock on the fixture store — the lock is not enforced "
+    "criterion 15: kin-embed reset EXITED 0 while another connection held a "
+    + "write lock on the fixture store — the lock is not enforced "
     + `(output: ${JSON.stringify(resetOut.trim().slice(0, 400))})`)
+  // This pins the refusal to the LOCK itself: under an IMMEDIATE holder the
+  // mutant that deletes `conn.execute("BEGIN EXCLUSIVE")` from
+  // tools/kin-embed.py would proceed to the drops and fail with a busy error
+  // instead of the lock message, turning this test red. Asserting the
+  // lock-failure message is what distinguishes "refused because it could not
+  // take the exclusive lock" from "refused earlier for an unrelated reason".
+  assert.match(resetOut, /another connection holds/,
+    "criterion 15: reset refused while the fixture was write-locked but never "
+    + "reported the lock refusal (refusing: another connection holds "
+    + "<path>) - the refusal may come from a later step, not the exclusive "
+    + `lock (output: ${JSON.stringify(resetOut.trim().slice(0, 400))})`)
   // Refusal happened BEFORE any drop: vec_meta is still there.
   const tables = await fixtureTables(db)
   assert.ok(tables.has("vec_meta"),
