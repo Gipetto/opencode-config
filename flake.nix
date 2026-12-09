@@ -95,8 +95,8 @@
 
           src = kindex;
 
-          # The extraction-budget patch caps the existing-titles block in the extraction prompt and makes the extraction output budget configurable via llm.extract_max_tokens.
-          patches = [ ./patches/kindex-wrapper-provider-default.patch ./patches/kindex-extract-prompt-budget.patch ];
+          # The extraction-budget patch caps the existing-titles block in the extraction prompt and makes the extraction output budget configurable via llm.extract_max_tokens. The decay-tz patch folds UTC ("Z") timestamps to naive local before the three cron-path comparisons that mix them with a naive clock (weight decay, graph-hygiene orphan archival, advisory lock expiry), so notes written with UTC stamps no longer abort cron maintenance or hold expired locks forever.
+          patches = [ ./patches/kindex-wrapper-provider-default.patch ./patches/kindex-extract-prompt-budget.patch ./patches/kindex-decay-tz-normalize.patch ];
 
           build-system = [ pkgs.python3Packages.hatchling ];
 
@@ -113,9 +113,12 @@
             sqlite-vec
             rfc8785
             cryptography
+            sentence-transformers
           ];
 
           doCheck = false;
+
+          pythonImportsCheck = [ "kindex" "sentence_transformers" ];
 
           meta = {
             description = "Persistent knowledge graph for AI workflows (kin, kin-mcp)";
