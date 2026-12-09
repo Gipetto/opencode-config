@@ -259,8 +259,9 @@ it loads it by name with `local_files_only=True`, so the model must already be
 in the Hugging Face cache. `kin-embed` does that one step, and resets a store
 whose vectors were built by a different model.
 
-Add this block to `~/.config/kindex/kin.yaml`. This repo does not manage that
-file; `kin-embed fetch` prints the same block and never edits it.
+Add this block to `~/.config/kindex/kin.yaml` and to
+`~/.config/kindex/opencode.yaml`. This repo does not manage those files;
+`kin-embed fetch` prints the same block and never edits them.
 
 ```yaml
 embedding:
@@ -270,6 +271,10 @@ embedding:
   strategy: single
 ```
 
+Prerequisite: the flake and experimental Nix CLI must be enabled, since every
+launcher and every step below runs `nix build`; on a stock Nix install these
+commands fail until `nix-command` and `flakes` are turned on.
+
 Steps, in order:
 
 1. `./install.sh`. The first `kin` run builds the new closure, which is the
@@ -277,17 +282,31 @@ Steps, in order:
 2. `kin-embed fetch`. This downloads `Qwen/Qwen3-Embedding-0.6B` into the
    Hugging Face cache on the default branch, with no pinned revision, so the
    `main` ref that kindex resolves exists. Safe to re-run.
-3. Add the `embedding:` block above to `~/.config/kindex/kin.yaml`.
+3. Add the `embedding:` block above to BOTH `~/.config/kindex/kin.yaml` and
+   `~/.config/kindex/opencode.yaml`, with the same block text in each. The
+   nightly runs `kin cron --config ~/.config/kindex/opencode.yaml`
+   (`bin/kindex-nightly:9,35`) and `--config` bypasses config layering, so a
+   profile file does not inherit the global `kin.yaml`. Edit only one and the
+   nightly keeps the other's provider.
 4. Stop every kindex process: `kin-mcp`, the daemon, and agent sessions. Then,
    for each database that already has vectors, run `kin-embed reset` on it, for
    example `kin-embed reset ~/.kindex/kindex.db`. Run it once per profile
    `data_dir` as well. Each run prints the stored fingerprint, takes a backup
    next to the database, and drops only the derived vector tables; it exits 0
    without changing anything when a database has no vector tables at all.
+   Run this only after step 3: a reset while the config still names the old
+   provider restarts kindex and rebuilds the vector index under that old
+   identity, so the later config edit then produces exactly the fingerprint
+   mismatch this tool exists to avoid.
 5. `kin embed reindex -v`. Re-embedding a few thousand nodes takes minutes.
    Semantic search is unavailable while it runs; keyword search still works.
 6. Verify: `kin embed plan --stale` reports 0 nodes, and a `kin search` for a
    node you know returns that node.
+7. Run `kin cron` once against a `.backup` copy of a store before letting the
+   nightly run it against the live one. This branch carries the timezone patch
+   that lets `kin cron` complete; earlier nightlies aborted before pruning, so
+   the first successful run rewrites node weights and archives low-weight
+   orphans in bulk.
 
 `kin-embed reset` refuses to run while another connection holds the database
 open, and it also reports a live `kin-mcp` process as a refusal reason. The
@@ -303,10 +322,12 @@ Otherwise the nightly resolves a different cache than `kin-embed fetch` writes
 and needs network.
 
 To undo: stop kindex, restore the backup that `kin-embed reset` printed, AND
-revert the `embedding:` block in `~/.config/kindex/kin.yaml` (remove it, or set
-the old provider back). Do only one of the two and the store's vectors and its
-stored fingerprint disagree, which makes kindex disable vector search and print
-"Embedding fingerprint mismatch".
+revert the `embedding:` block in BOTH `~/.config/kindex/kin.yaml` and
+`~/.config/kindex/opencode.yaml` (remove it, or set the old provider back) so
+the two files match again. Revert only one and the nightly still runs the other
+under `--config`, which bypasses layering. Do only one of the two steps and the
+store's vectors and its stored fingerprint disagree, which makes kindex disable
+vector search and print "Embedding fingerprint mismatch".
 
 ## Makefile
 
