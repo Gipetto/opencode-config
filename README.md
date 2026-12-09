@@ -210,9 +210,10 @@ effect there — a `LOCAL_LLM_BASE_URL` patch is tracked as deferred.
 
 `~/.local/bin` must be on `PATH`: `opencode.json` launches `kin-mcp` and
 `gitnexus` as bare commands, so they must resolve through those symlinks.
-`nix` must also be on `PATH` (every launcher calls `nix build`); on this
-machine it lives at `/nix/var/nix/profiles/default/bin`, not
-`~/.nix-profile/bin`.
+`nix` must also be on `PATH` (the launchers that wrap a flake package call
+`nix build`; `opencoded` and `oc` exec a pre-installed `opencode` binary and
+build nothing); on this machine it lives at `/nix/var/nix/profiles/default/bin`,
+not `~/.nix-profile/bin`.
 
 On a fresh machine:
 
