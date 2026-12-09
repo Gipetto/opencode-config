@@ -1030,25 +1030,18 @@ test("readonly: no tracked file still names the retired vendored model or 384", 
 })
 
 test("readonly: the nightly launchd plist declares no HF_HOME key", async () => {
-  // Regression this catches (criterion 11's assigned falsifier): someone adds
-  // an HF_HOME EnvironmentVariables entry to the nightly plist, so the nightly
-  // resolves a DIFFERENT Hugging Face cache than `kin-embed fetch` writes and
-  // the first post-merge nightly needs network. The property being protected
-  // is "the nightly resolves the same HF cache as kin-embed fetch", NOT "the
-  // plist has no environment": an unrelated PATH or HOME entry must stay
-  // green, so the dict itself is not banned — only an HF_HOME entry inside it.
-  // A plist with no EnvironmentVariables dict passes trivially.
+  // Regression this catches: someone adds an HF_HOME entry to the nightly
+  // plist, so the nightly resolves a DIFFERENT Hugging Face cache than
+  // `kin-embed fetch` writes and the first post-merge nightly needs network.
+  // The property being protected is "the nightly resolves the same HF cache as
+  // kin-embed fetch", NOT "the plist has no environment": an unrelated PATH or
+  // HOME entry must stay green. The single assertion below is criterion 11's
+  // assigned falsifier; it matches the whole plist, so no scoped inner check is
+  // needed.
   const plist = await read(NIGHTLY_PLIST)
   assert.doesNotMatch(plist, /<key>HF_HOME<\/key>/,
     "launchd/com.kindex.nightly.plist declares an HF_HOME key: the nightly "
     + "would resolve a different model cache than kin-embed fetch writes")
-  if (/<key>EnvironmentVariables<\/key>/.test(plist)) {
-    const dict = plist.slice(plist.indexOf("<key>EnvironmentVariables</key>"))
-    assert.doesNotMatch(dict, /<key>HF_HOME<\/key>/,
-      "the nightly plist's EnvironmentVariables dict contains an HF_HOME "
-      + "entry: the nightly would resolve a different model cache than "
-      + "kin-embed fetch writes")
-  }
 })
 
 test("readonly: pre-flight confirms the intended database and a verified backup", async () => {
