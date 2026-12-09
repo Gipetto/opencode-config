@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
-import { existsSync } from "node:fs"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { existsSync, readdirSync } from "node:fs"
+import { homedir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { promisify } from "node:util"
@@ -9,27 +10,26 @@ import { fileURLToPath } from "node:url"
 
 const run = promisify(execFile)
 
-// Absolute paths: this migration touches the live user config, launchd job, and
-// database, not a fixture. The checks read those real locations read-only.
 // REPO is derived from this file's own location (the parent of `tests/`) so the
 // checks keep working after the branch is merged and the scratch worktree is
-// gone. A wrong derivation fails here, naming the path, not as eleven ENOENTs.
+// gone. A wrong derivation fails here, naming the path, not as a wall of
+// ENOENTs.
 const REPO = fileURLToPath(new URL("..", import.meta.url))
 assert.ok(existsSync(join(REPO, "flake.nix")),
   `derived REPO ${REPO} has no flake.nix; test file is not inside <repo>/tests/`)
 const FLAKE = join(REPO, "flake.nix")
-// The vendored model lives in the MAIN checkout at this exact absolute path,
-// never under the worktree. The embedding fingerprint hashes the configured
-// model string, so test and production must name the identical path; a
-// different path changes the store's identity and forces a second table
-// rebuild. File-local: every check in this file shares this one constant; no
-// module outside the test imports it.
-const VENDOR = "/Users/shawn/.config/opencode/vendor/all-MiniLM-L6-v2"
-const KIN_CONFIG = "/Users/shawn/.config/kindex/kin.yaml"
-const OPENCODE_CONFIG = "/Users/shawn/.config/kindex/opencode.yaml"
-const DB = "/Users/shawn/.kindex/kindex.db"
-const NIGHTLY_LOG = "/Users/shawn/.local/state/kindex/nightly.log"
+const README = join(REPO, "README.md")
+const INSTALL_SH = join(REPO, "install.sh")
+const NIGHTLY_PLIST = join(REPO, "launchd/com.kindex.nightly.plist")
 const NIGHTLY_BIN = join(REPO, "bin/kindex-nightly")
+// The readonly suite never hardcodes a home path: the live config directory is
+// derived from os.homedir() and is only ever touched behind the post-MERGE
+// gate. Pre-merge nothing in this file reads ~/.config/kindex at all.
+const HOME = homedir()
+const KIN_CONFIG = join(HOME, ".config/kindex/kin.yaml")
+const OPENCODE_CONFIG = join(HOME, ".config/kindex/opencode.yaml")
+const DB = join(HOME, ".kindex/kindex.db")
+const NIGHTLY_LOG = join(HOME, ".local/state/kindex/nightly.log")
 const PATCHES = [
   join(REPO, "patches/kindex-wrapper-provider-default.patch"),
   join(REPO, "patches/kindex-extract-prompt-budget.patch"),
@@ -44,32 +44,19 @@ const PATCH_RELS = [
   "./patches/kindex-decay-tz-normalize.patch",
 ]
 
-// The migration target values. These come from ACCEPTANCE.md and the kindex
-// source (PROVIDER_DEFAULTS["local"]: model all-MiniLM-L6-v2, dimensions 384;
-// embedding_strategy accepts "single"), never from the config under test.
+// The phase-3 migration target values. These come from ACCEPTANCE.md and the
+// kindex spec (issue #21), never from the config or README under test.
 const LOCAL_PROVIDER = "local"
-const LOCAL_DIMENSIONS = 384
+const LOCAL_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+const LOCAL_DIMENSIONS = 1024
 const LOCAL_STRATEGY = "single"
-const VENDOR_MODEL = "all-MiniLM-L6-v2"
-
-// Required files in a complete sentence-transformers model directory.
-const VENDOR_MANIFEST = [
-  "config.json",
-  "config_sentence_transformers.json",
-  "modules.json",
-  "sentence_bert_config.json",
-  "tokenizer.json",
-  "tokenizer_config.json",
-  "vocab.txt",
-  join("1_Pooling", "config.json"),
-]
-// Weights file: either safetensors (preferred) or pytorch_model.bin.
-const VENDOR_WEIGHTS = ["model.safetensors", "pytorch_model.bin"]
 
 const read = (path) => readFile(path, "utf8")
+const TMP = process.env.TMPDIR || "/tmp"
 
-// Minimal YAML scalar reader for the flat `embedding:` block used by both
-// configs. Avoids a YAML dependency; the config layout is one-key-per-line.
+// Minimal YAML scalar reader for the flat `embedding:` block used by both the
+// configs and the README's documented block. Avoids a YAML dependency; the
+// layout is one-key-per-line.
 function embeddingBlock(text) {
   const lines = text.split(/\r?\n/)
   const start = lines.findIndex((l) => /^embedding:\s*$/.test(l))
@@ -84,78 +71,34 @@ function embeddingBlock(text) {
   return block
 }
 
-// Runs sqlite3 against the real DB strictly read-only (file:...?mode=ro).
-// No UPDATE/DELETE/DROP/INSERT ever reaches this.
-async function sqliteRo(sql) {
-  const uri = `file:${DB}?mode=ro`
-  const { stdout } = await run("sqlite3", ["-readonly", uri, sql])
-  return stdout.trim()
+// Counts rows in a vec0 virtual table via its shadow rowid table, which is the
+// reliable way to count vec0 contents (the virtual table itself resists a bare
+// COUNT on some sqlite-vec builds). Runs on a FIXTURE db path only.
+async function vectorCount(db) {
+  const hasShadow = await run("sqlite3",
+    ["-readonly", `file:${db}?mode=ro`,
+      "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='node_vectors_rowids'"])
+  if (hasShadow.stdout.trim() !== "1") return null // table absent -> no vectors
+  const n = await run("sqlite3",
+    ["-readonly", `file:${db}?mode=ro`, "SELECT count(*) FROM node_vectors_rowids"])
+  return Number(n.stdout.trim())
 }
 
-// Counts rows in the vec0 virtual table via its shadow rowid table, which is
-// the reliable way to count vec0 contents (the virtual table itself resists a
-// bare COUNT on some sqlite-vec builds).
-async function vectorCount() {
-  const hasShadow = await sqliteRo(
-    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='node_vectors_rowids'",
-  )
-  if (hasShadow !== "1") return null // table absent -> no vectors written yet
-  const n = await sqliteRo("SELECT count(*) FROM node_vectors_rowids")
-  return Number(n)
-}
-
-// Reads the real DB read-only through a python sqlite3 connection with the
-// sqlite-vec extension loaded the same way production loads it (vectors.py
-// loads it via sqlite_vec.load). Runs inside `nix develop .#kindex`, where the
-// sqlite-vec package is on the environment — the same invocation shape as the
-// passing model-load probe. This is how a vec0 virtual table (node_vectors)
-// becomes readable; without the loaded extension the query fails, which is the
-// point of the check (criterion 5).
-//
-// NO FALLBACK: if the nix invocation exits non-zero or its stdout is not
-// parseable JSON, this THROWS naming the command and the stderr. It must never
-// degrade to the plain sqlite3 CLI, which has no vec0 module; a silent
-// degradation would let the test judge the weaker mechanism and report a
-// false "module missing" failure.
-async function sqliteRoVec(sqlitePy) {
-  const argv = ["nix", "develop", ".#kindex", "--command", "python3", "-c", sqlitePy]
-  let stdout, stderr
-  try {
-    const r = await run(argv[0], argv.slice(1), { cwd: REPO, timeout: 900_000 })
-    stdout = r.stdout
-    stderr = r.stderr
-  } catch (err) {
-    throw new Error(
-      `sqliteRoVec: command failed (non-zero exit): ${JSON.stringify(argv)}\n`
-      + `stderr: ${err.stderr || err.message}`)
-  }
-  const out = stdout.trim()
-  let parsed
-  try {
-    parsed = JSON.parse(out)
-  } catch {
-    throw new Error(
-      `sqliteRoVec: output is not parseable JSON: ${JSON.stringify(argv)}\n`
-      + `stderr: ${stderr}\nstdout: ${out}`)
-  }
-  return parsed
-}
-
-// Resolves the built kindex package output path. A failure here is a BUILD
+// Resolves a built flake package output path. A failure here is a BUILD
 // blocker, kept distinct from a probe failure. Returns the /nix/store path.
-async function kindexOutPath(label) {
+async function outPathFor(pkg, label) {
   let outPath
   try {
-    const r = await run("nix", ["build", "--no-link", "--print-out-paths", ".#kindex"],
+    const r = await run("nix", ["build", "--no-link", "--print-out-paths", `.#${pkg}`],
       { cwd: REPO, timeout: 900_000 })
     outPath = r.stdout.trim()
   } catch (err) {
-    assert.fail(`${label}: \`nix build --no-link --print-out-paths .#kindex\` `
-      + `failed, so the built package output the patches are applied to is `
+    assert.fail(`${label}: \`nix build --no-link --print-out-paths .#${pkg}\` `
+      + `failed, so the built package the checks must exercise is `
       + `unavailable: ${err.stderr || err.message}`)
   }
   assert.ok(outPath !== "" && outPath.includes("/nix/store/"),
-    `${label}: \`nix build --no-link --print-out-paths .#kindex\` produced no `
+    `${label}: \`nix build --no-link --print-out-paths .#${pkg}\` produced no `
     + `usable output path (got ${JSON.stringify(outPath)})`)
   return outPath
 }
@@ -183,7 +126,7 @@ async function runKindexPy(outPath, pyFile, label) {
 
 // Takes a consistent online snapshot of the live store via sqlite3's `.backup`
 // dot-command, with the SOURCE connection opened read-only (`-readonly
-// file:...?mode=ro`) so the copy can never write /Users/shawn/.kindex/kindex.db.
+// file:...?mode=ro`) so the copy can never write the live database.
 // Never cp. Throws naming the failure on a non-zero exit.
 async function backupLiveStore(copy, label) {
   await new Promise((resolve, reject) => {
@@ -198,21 +141,162 @@ async function backupLiveStore(copy, label) {
   })
 }
 
-// Reads a single scalar from the real DB's `meta` table (kindex's generic
+// Reads a single scalar from a real DB's `meta` table (kindex's generic
 // key/value store, distinct from the vec0-adjacent `vec_meta`). Read-only.
 // Returns null (not undefined/empty-ambiguous) when no row matches; sqlite3
 // prints NULL as an empty string, so an empty result cannot be told apart
 // from an empty stored value — callers assert non-null before parsing.
-async function metaValue(key) {
+// `db` is an explicit path: no check here guesses the store.
+async function metaValue(db, key) {
   const stmt = "SELECT value FROM meta WHERE key='" + key.replace(/'/g, "''") + "'"
-  const v = await sqliteRo(stmt)
+  const { stdout } = await run("sqlite3", ["-readonly", `file:${db}?mode=ro`, stmt])
+  const v = stdout.trim()
   return v === "" ? null : v
 }
 
+// Builds the kin-embed package and returns <out>/bin/kin-embed. Every vec0 /
+// sqlite_vec / reset / fetch check goes through THIS built binary against a
+// throwaway fixture — never `nix develop .#kindex`, never a live store.
+async function kinEmbedBin(label) {
+  const out = await outPathFor("kin-embed", label)
+  const bin = join(out, "bin/kin-embed")
+  assert.ok(existsSync(bin), `${label}: built kin-embed output has no bin/kin-embed at ${bin}`)
+  return bin
+}
+
+// Returns the interpreter the SHIPPED kin-embed launcher actually execs, read
+// out of the built output's makeWrapper `exec` line (`exec "<store>/bin/python"
+// <store>/libexec/kin-embed/kin_embed.py "$@"`). The probes that must prove the
+// shipped runtime works — sqlite_vec load, model load by name — run under this
+// interpreter and nothing else: `nix develop .#kin-embed` is the derivation's
+// DEV shell and does not carry the runtime deps (it fails sqlite_vec /
+// sentence_transformers imports), so running a probe there proves nothing about
+// the shipped env. Fails loudly if the exec line is absent or unparseable
+// rather than silently falling back to another python.
+async function kinEmbedPython(bin, label) {
+  const launcher = await read(bin)
+  const m = launcher.match(/^exec[ \t]+(?:"([^"]+)"|(\S+))[ \t]/m)
+  assert.ok(m, `${label}: cannot parse an \`exec <interpreter> ...\` line out of `
+    + `the built launcher ${bin}; refusing to guess which python the shipped `
+    + `kin-embed uses (a probe run under a guessed interpreter proves nothing)`)
+  const py = m[1] ?? m[2]
+  assert.ok(py.includes("/nix/store/") && /(^|\/)python[^/]*$/.test(py),
+    `${label}: the built launcher's exec line names ${JSON.stringify(py)}, which `
+    + `is not a /nix/store python interpreter`)
+  assert.ok(existsSync(py), `${label}: the interpreter the built launcher execs `
+    + `(${py}) does not exist`)
+  return py
+}
+
+// Runs a python file under the interpreter the built launcher execs (see
+// kinEmbedPython). No dev shell, no fallback interpreter: a non-zero exit
+// THROWS with stderr into the caller's assertion.
+async function runKinEmbedPy(py, pyFile, label, env, timeout = 900_000) {
+  const argv = [py, pyFile]
+  try {
+    const r = await run(argv[0], argv.slice(1), { cwd: REPO, timeout, env })
+    return { stdout: r.stdout, stderr: r.stderr }
+  } catch (err) {
+    throw new Error(`${label}: python probe exited non-zero under the built `
+      + `kin-embed interpreter ${py}\nstderr: ${err.stderr || err.message}`)
+  }
+}
+
+// Runs kin-embed with an isolated environment: HOME points at `home` (so the
+// tool can never read or write the real ~/.config/kindex) and HF_HOME at
+// `hfHome` (so a fetch can never touch the real Hugging Face cache). SQL and
+// paths go as array elements of the args (execFile), never as a third
+// parameter.
+async function runKinEmbed(bin, args, { home, hfHome, path, timeout = 900_000 }) {
+  return run(bin, args, {
+    cwd: REPO,
+    timeout,
+    env: { ...process.env, HOME: home, HF_HOME: hfHome, ...(path ? { PATH: path } : {}) },
+  })
+}
+
+// Builds a `ps` shim in the fixture's temp dir and returns the PATH that puts it
+// first. The helper's process scan runs `subprocess.run(["ps", "-axo",
+// "pid=,command="])`, which resolves through PATH; this machine runs live
+// `.kin-mcp-wrapped` servers for the agent session, and the helper REFUSES to
+// reset while any kindex process is alive (required spec behavior, checked by
+// the refusal tests). The shim prints an honest process list — real `ps` output
+// with every `kin-mcp` line filtered out — so the reset success path runs
+// against a scan that sees a clean machine. It is scoped to the two success-path
+// invocations only: every refusal test keeps the inherited PATH and therefore
+// the real scan. The shim does not touch the helper.
+async function cleanPsPath(dir) {
+  const shim = join(dir, "ps")
+  await writeFile(shim, "#!/bin/sh\nexec /bin/ps \"$@\" | grep -v kin-mcp\n")
+  await run("chmod", ["+x", shim])
+  return `${dir}:${process.env.PATH}`
+}
+
+// Creates a throwaway fixture store: a real sqlite file with kindex-shaped
+// source tables (nodes, edges, embedding_checkpoints), a vec0 virtual table
+// plus its shadow tables, node_vector_meta, and vec_meta stamped with a
+// sentinel fingerprint. sqlite_vec is loaded through the built kin-embed
+// python env (a withPackages env ships no sqlite3 CLI for the extension, and
+// the bare sqlite3 CLI cannot load vec0 at all). Returns { dir, db }.
+async function makeFixtureStore(label, nodeRows = 3, edgeRows = 2) {
+  const bin = await kinEmbedBin(label)
+  const dir = await mkdtemp(join(TMP, "opencode", "kindex-reset-fixture-"))
+  const py = `
+import sqlite3, sqlite_vec, json
+db = ${JSON.stringify(join(dir, "fixture.db"))}
+c = sqlite3.connect(db)
+c.enable_load_extension(True)
+sqlite_vec.load(c)
+c.execute("CREATE TABLE nodes (id TEXT, content TEXT, updated_at TEXT)")
+c.execute("CREATE TABLE edges (from_id TEXT, to_id TEXT)")
+c.execute("CREATE TABLE embedding_checkpoints (model TEXT, node_id TEXT)")
+c.execute("CREATE TABLE node_vector_meta (key TEXT, value TEXT)")
+c.execute("CREATE TABLE vec_meta (key TEXT, value TEXT)")
+c.execute("CREATE VIRTUAL TABLE node_vectors USING vec0(embedding float[384])")
+for i in range(${nodeRows}):
+    c.execute("INSERT INTO nodes VALUES (?, ?, ?)", (f"n{i}", f"node {i}", "2026-01-01T00:00:00"))
+for i in range(${edgeRows}):
+    c.execute("INSERT INTO edges VALUES (?, ?)", (f"n{i}", "n0"))
+c.execute("INSERT INTO embedding_checkpoints VALUES ('sentinel-model', 'n0')")
+c.execute("INSERT INTO vec_meta VALUES ('embedding_fingerprint', ?)",
+          (json.dumps({"provider": "sentinel", "model": "sentinel-model",
+                       "dimensions": 384, "strategy": "single"}),))
+c.execute("INSERT INTO vec_meta VALUES ('embedding_dim', '384')")
+c.commit()
+c.close()
+print("FIXTURE_OK")
+`
+  const pyFile = join(dir, "make_fixture.py")
+  await writeFile(pyFile, py)
+  // The fixture builder runs under the interpreter the BUILT kin-embed launcher
+  // execs — the shipped runtime, the lightest built env that carries sqlite_vec.
+  const interp = await kinEmbedPython(bin, label)
+  try {
+    const r = await runKinEmbedPy(interp, pyFile, `${label} fixture builder`,
+      { ...process.env, HOME: dir, HF_HOME: join(dir, "hf") })
+    assert.match(r.stdout, /FIXTURE_OK/,
+      `fixture builder did not report success: ${JSON.stringify(r.stdout)}`)
+  } catch (err) {
+    assert.fail(`${label}: failed to build the throwaway fixture store: `
+      + `${err.stderr || err.message}`)
+  }
+  return { dir, db: join(dir, "fixture.db"), bin }
+}
+
+// Reads a table-name set from a fixture db (bare sqlite3 CLI is fine for
+// sqlite_master; it is only the vec0 VIRTUAL table that needs the extension,
+// and sqlite_master holds its DDL text regardless).
+async function fixtureTables(db) {
+  const { stdout } = await run("sqlite3",
+    ["-readonly", `file:${db}?mode=ro`, "SELECT name FROM sqlite_master WHERE type='table'"])
+  return new Set(stdout.trim().split("\n").map((l) => l.trim()).filter(Boolean))
+}
+
 // ---------------------------------------------------------------------------
-// readonly suite — safe now. Every test here must FAIL today (migration not
-// done) and pass after. None touch the database for writing; DB reads are
-// mode=ro only.
+// readonly suite — safe now. Every test here must FAIL today (phase 3 not
+// implemented) and pass after. None touch the database for writing; DB reads
+// are mode=ro only. The suite does not read the live ~/.config/kindex configs
+// and holds no absolute /Users/shawn path (home comes from os.homedir()).
 // ---------------------------------------------------------------------------
 
 test("readonly: flake declares local embedding deps and a build-time import check", async () => {
@@ -278,115 +362,664 @@ test("readonly: flake declares local embedding deps and a build-time import chec
     "kindex-pkg's pythonImportsCheck does not import sentence_transformers")
 })
 
-test("readonly: vendored model directory is complete", async () => {
-  // Regression this catches: a partially-copied or missing vendor tree, so the
-  // model resolves to a hub download (offline -> fail) or a half-config load.
-  // Criterion 2 (manifest half).
-  for (const rel of VENDOR_MANIFEST) {
-    let missing = false
-    try {
-      await access(join(VENDOR, rel))
-    } catch {
-      missing = true
-    }
-    assert.ok(!missing, `${rel} missing from vendored model`)
+test("readonly: flake exposes a kin-embed package with sentence-transformers and sqlite-vec", async () => {
+  // Regression this catches (criteria 14/16/17 seam): the kin-embed helper is
+  // never added to the flake, or is added without sqlite-vec (then reset
+  // cannot drop the vec0 table) or without sentence-transformers (then fetch
+  // cannot download). RED TODAY: flake.nix has no `kin-embed =` binding.
+  const flake = await read(FLAKE)
+  assert.match(flake, /^\s*kin-embed\s*=/m,
+    "flake.nix declares no kin-embed package binding")
+  // The kin-embed derivation body: from its binding to the next top-level
+  // binding at the same indentation, so the assertions cannot be satisfied by
+  // another package's attributes.
+  const lines = flake.split(/\r?\n/)
+  const start = lines.findIndex((l) => /^\s*kin-embed\s*=/.test(l))
+  const indent = lines[start].match(/^\s*/)[0].length
+  let end = lines.length
+  for (let i = start + 1; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*)[A-Za-z"][^=]*=/)
+    if (m && m[1].length <= indent) { end = i; break }
   }
-  const weights = VENDOR_WEIGHTS.filter((w) => existsSync(join(VENDOR, w)))
-  assert.ok(weights.length > 0,
-    `no weights file (${VENDOR_WEIGHTS.join(" or ")}) in vendored model`)
-  const size = (await stat(join(VENDOR, weights[0]))).size
-  assert.ok(size > 1_000_000, "vendored weights file is implausibly small (placeholder?)")
+  const body = lines.slice(start, end).join("\n")
+  // STATIC PROXY ONLY: the flake binds the env to a named attribute
+  // (`kinEmbedPython = pkgs.python3.withPackages (...)`) that the derivation
+  // then references, so the literal `withPackages` may sit just above the
+  // binding line and outside this slice. The real proof is the built-output
+  // leg below; this part only pins that the env the derivation references is a
+  // python-with-packages env and names both modules.
+  // The env is resolved BY NAME from the derivation body, not by the first
+  // `withPackages` match in the file: the same flake carries other
+  // python.withPackages envs (e.g. simulacrumPython) and matching the first one
+  // asserts on the wrong environment entirely. Steps: find every
+  // `${NAME}/bin` reference in the derivation body, require exactly one such
+  // name, then locate that name's own `NAME = pkgs.python3.withPackages`
+  // binding. A derivation that inlines its own python, or references two envs,
+  // fails here.
+  const envRefs = new Set()
+  for (const m of body.matchAll(/\$\{(\w+)\}\/bin\b/g)) envRefs.add(m[1])
+  // The wrapper script itself interpolates `$out/bin/...`, so a literal
+  // `$out/bin` reference is expected alongside the env; anything else is a
+  // second interpreter.
+  for (const ref of envRefs) if (ref === "out") envRefs.delete(ref)
+  assert.equal(envRefs.size, 1,
+    "the kin-embed derivation does not reference exactly one `${NAME}/bin` "
+    + `interpreter (found: ${JSON.stringify([...envRefs])}), so the env it `
+    + "actually uses cannot be resolved by name")
+  const envName = [...envRefs][0]
+  const envStart = lines.findIndex((l) =>
+    new RegExp(`^\\s*${envName}\\s*=\\s*pkgs\\.python3\\.withPackages\\b`).test(l))
+  assert.ok(envStart >= 0,
+    `the kin-embed derivation references \${${envName}}, but flake.nix has no `
+    + `\`${envName} = pkgs.python3.withPackages (...)\` binding: the helper's `
+    + "runtime must be a python-with-packages environment")
+  // The env's module list is the bracketed list the `withPackages` lambda
+  // returns — located by the construct, not by "the next `];`", so an
+  // unterminated or differently-laid-out env fails loudly instead of silently
+  // swallowing the following derivation's attributes. The list must close
+  // before the kin-embed derivation's own binding, otherwise it is reaching
+  // into another package's attributes.
+  const afterEnv = lines.slice(envStart).join("\n")
+  const envCall = afterEnv.match(/\bwithPackages\b[\s\S]*?\(/)
+  assert.ok(envCall,
+    `the ${lines[envStart].trim().split("=")[0].trim()} binding does not open a `
+    + "withPackages lambda, so its module list cannot be located")
+  const envList = afterEnv.match(/\bwith[^[\n]*;\s*\[([\s\S]*?)\]/)
+  assert.ok(envList,
+    `the ${envName} python.withPackages env has no \`with pythonPackages; [ ... ]\` `
+    + "module list to read")
+  const envOffset = afterEnv.indexOf(envList[0])
+  const kinEmbedOffset = afterEnv.indexOf("\n" + lines[start])
+  assert.ok(kinEmbedOffset === -1 || envOffset + envList[0].length <= kinEmbedOffset,
+    "the python.withPackages module list does not close before the kin-embed "
+    + "derivation's binding, so it cannot be read as the env's own list")
+  const envText = lines[envStart] + "\n" + envCall[0] + envList[0]
+  assert.match(envText, /sentence-transformers/,
+    `the ${envName} env the kin-embed derivation references does not include `
+    + "sentence-transformers")
+  assert.match(envText, /sqlite-vec/,
+    `the ${envName} env the kin-embed derivation references does not include `
+    + "sqlite-vec (reset cannot load the vec0 module without it)")
+  // The derivation references that named env rather than inlining its own
+  // python: an inlined or separate interpreter is how a second torch enters.
+  // (envName was read out of the body above, so the reference itself is proven
+  // there; this pins the reference form against a bare interpreter.)
+  assert.doesNotMatch(body, /pkgs\.python3(?!Packages)/,
+    "the kin-embed derivation references a bare pkgs.python3 (no withPackages "
+    + "env), so its runtime cannot import sentence-transformers or sqlite-vec")
+  // SHARED TORCH (static leg): kindex-pkg never names torch directly — it gets
+  // torch TRANSITIVELY from sentence-transformers, which is in its dependency
+  // list. The env must be built from the SAME python package set those
+  // dependencies come from and must not hand-add torch, so both packages
+  // resolve torch from one package set and the store carries a single torch.
+  // An env built from a different package set, one that hand-adds its own
+  // torch, or one that drops sentence-transformers (the only torch carrier)
+  // turns this red. The real proof is the realpath comparison in the dynamic
+  // leg below.
+  const kidxStart = lines.findIndex((l) =>
+    l.includes("kindex-pkg = pkgs.python3Packages.buildPythonApplication"))
+  assert.ok(kidxStart >= 0,
+    "flake.nix extraction failed: no kindex-pkg buildPythonApplication line")
+  const kidxDeps = lines.slice(kidxStart, start).join("\n")
+    .match(/dependencies\s*=\s*(?:with[^[\n]*;\s*)?\[([^\]]*)\]/)
+  assert.ok(kidxDeps, "kindex-pkg has no dependencies = [ ... ] list to check "
+    + "sentence-transformers (its torch carrier) against")
+  assert.match(kidxDeps[1], /(^|\s)sentence-transformers(\s|$)/,
+    "kindex-pkg does not depend on sentence-transformers, so nothing in its "
+    + "dependency list brings torch and the shared-torch comparison is vacuous")
+  assert.match(envText, /with pythonPackages/,
+    "the kin-embed python env is not built from the pythonPackages set that "
+    + "kindex-pkg's dependencies come from, so it may carry its own torch")
+  assert.doesNotMatch(envText, /(^|\s)torch(\s|$)/,
+    "the kin-embed python env names torch explicitly: kindex already brings it, "
+    + "and a hand-added entry risks a second torch in the store")
+  // Exposed as a flake package: either listed literally in perSystemPackages or
+  // pulled in by `inherit`, which is how meditate/signet-eval arrive.
+  const psStart = lines.findIndex((l) => /^\s*perSystemPackages\s*=/.test(l))
+  assert.ok(psStart >= 0, "flake.nix has no perSystemPackages binding")
+  let psEnd = lines.length
+  for (let i = psStart + 1; i < lines.length; i++) {
+    if (/^\s*\};\s*$/.test(lines[i])) { psEnd = i; break }
+  }
+  const ps = lines.slice(psStart, psEnd).join("\n")
+  assert.ok(/(^|[\s{])kin-embed\s*=/.test(ps) || /\binherit\b[^\n]*\bkin-embed\b/.test(ps),
+    "kin-embed is not exposed in perSystemPackages, so `nix build .#kin-embed` "
+    + "and the `everything` aggregate cannot see it")
+
+  // REAL leg: the interpreter the built launcher execs — the shipped runtime,
+  // not a dev shell — imports all three modules, and its torch resolves to the
+  // SAME torch derivation kindex's own interpreter uses. Each python env's
+  // site-packages entry is a symlink into the shared torch derivation, so the
+  // raw `torch.__file__` differs per env; `os.path.realpath` is what makes the
+  // comparison meaningful, and both legs must print it. A helper that pulled
+  // its own torch lands on a different realpath; a dropped module or a bare
+  // python fails the import.
+  const bin = await kinEmbedBin("criterion kin-embed package runtime")
+  const interp = await kinEmbedPython(bin, "criterion kin-embed package runtime")
+  const probe = `
+import sys, os, sqlite_vec, sentence_transformers, torch
+print("INTERP " + sys.executable)
+print("TORCH " + os.path.realpath(torch.__file__))
+print("RUNTIME_OK")
+`
+  const probeDir = await mkdtemp(join(TMP, "opencode", "kindex-embed-env-"))
+  const probeFile = join(probeDir, "probe.py")
+  await writeFile(probeFile, probe)
+  try {
+    const r = await runKinEmbedPy(interp, probeFile, "kin-embed runtime imports", process.env)
+    assert.match(r.stdout, /RUNTIME_OK/,
+      `the built kin-embed interpreter did not complete the import probe: `
+      + `${JSON.stringify(r.stdout)}`)
+    const probeInterp = r.stdout.match(/^INTERP (\S+)/m)
+    assert.ok(probeInterp && probeInterp[1] === interp,
+      `the probe ran under ${probeInterp && probeInterp[1]}, not the launcher's `
+      + `interpreter ${interp}`)
+    const probeTorch = r.stdout.match(/^TORCH (\/nix\/store\/\S+)/m)
+    assert.ok(probeTorch, "the import probe did not report a /nix/store torch path")
+    // kindex's own interpreter runs the same realpath probe: its site-packages
+    // torch is a symlink into the shared derivation, so only the realpath can
+    // be compared against kin-embed's. `nix develop .#kindex` is the ratified
+    // way to get kindex's interpreter on this machine.
+    const kindexProbe = `
+import os, torch
+print("KTORCH " + os.path.realpath(torch.__file__))
+`
+    const kindexProbeFile = join(probeDir, "kindex-probe.py")
+    await writeFile(kindexProbeFile, kindexProbe)
+    const kr = await run("nix", ["develop", ".#kindex", "--command", "python3", kindexProbeFile],
+      { cwd: REPO, timeout: 900_000 })
+    const kindexEnvTorch = (kr.stdout.match(/^KTORCH (\/nix\/store\/\S+)/m) || [])[1]
+    assert.ok(kindexEnvTorch,
+      `kindex's interpreter did not report a realpath torch: `
+      + `${JSON.stringify(kr.stdout.slice(0, 300))}`)
+    assert.ok(kindexEnvTorch === probeTorch[1],
+      `kin-embed's torch realpath ${probeTorch[1]} is not kindex's torch realpath `
+      + `${kindexEnvTorch}: the two packages resolve to two different torches`)
+  } catch (err) {
+    if (err && err.code === "ERR_ASSERTION") throw err
+    assert.fail(`criterion kin-embed package runtime: the built kin-embed `
+      + `runtime failed the sqlite_vec/sentence_transformers/torch import or `
+      + `shared-torch check: ${err.stderr || err.message}`)
+  } finally {
+    await rm(probeDir, { recursive: true, force: true }).catch(() => {})
+  }
 })
 
-test("readonly: vendored model loads from its path and encodes text", async () => {
-  // Regression this catches: the path is passed as model_name_or_path but the
-  // directory is not actually loadable (bad config, mismatched tokenizer), so
-  // _embed_local returns None and every capture silently loses its vector.
-  // Proven BEFORE anything touches the DB. Criterion 2 (load half).
-  //
-  // This test is the point where the criterion 1 BUILD GATE is actually
-  // exercised: sentence-transformers and its dependency closure exist only in
-  // the kindex nix derivation (flake.nix:103-116), never in the ambient
-  // python3, so the probe must run inside `nix develop .#kindex`. That is the
-  // mechanism used because the dependencies are propagated inputs, not part of
-  // the package output's site-packages. First run may take minutes: the torch
-  // closure is large and torch's import is slow on first run. Per ACCEPTANCE
-  // gaps, criterion 2 cannot be evaluated before criterion 1's build succeeds
-  // — ordered, not independent.
+test("readonly: README documents the local embedding block (repo-owned contract)", async () => {
+  // Regression this catches (criterion 3's repo half): the README block drifts
+  // from the ratified target (e.g. left on the retired vendored model or the
+  // wrong dimension), so the operator copies a config that cannot match the
+  // stores. The readonly suite must not read the live configs, so the
+  // repo-owned contract is the `embedding:` block parsed out of README.md.
+  // RED TODAY: README.md has no embedding: block at all.
+  const block = embeddingBlock(await read(README))
+  assert.ok(block, "README.md has no `embedding:` block documenting the local config")
+  assert.equal(block.provider, LOCAL_PROVIDER,
+    "README embedding block: provider is not local")
+  assert.equal(block.model, LOCAL_MODEL,
+    `README embedding block: model is ${JSON.stringify(block.model)}, `
+    + `expected ${LOCAL_MODEL}`)
+  assert.equal(Number(block.dimensions), LOCAL_DIMENSIONS,
+    `README embedding block: dimensions is ${block.dimensions}, `
+    + `expected ${LOCAL_DIMENSIONS}`)
+  assert.equal(block.strategy, LOCAL_STRATEGY,
+    "README embedding block: strategy is not single")
+})
+
+test("readonly: kin-embed fetch prints the block for a config without one, without editing it", async () => {
+  // Regression this catches (criterion 14, print-without-edit leg): the helper
+  // silently rewrites the user's kin.yaml, or prints nothing when the file has
+  // no embedding: key, so the operator never learns what to add.
+  // RED TODAY: bin/kin-embed does not exist, so the built package fails.
+  const bin = await kinEmbedBin("criterion 14 fetch fixture")
+  const dir = await mkdtemp(join(TMP, "opencode", "kindex-fetch-print-"))
+  // A fixture HOME whose kin.yaml has no `embedding:` key. The dirs are
+  // created with recursive mkdir (via `mkdir -p`) — not mkdtemp, which needs a
+  // unique template and cannot create a nested fixed-name path.
+  const home = join(dir, "home")
+  const cfgDir = join(home, ".config/kindex")
+  const hfHome = join(dir, "hf")
+  await run("mkdir", ["-p", cfgDir, hfHome])
+  const kinYaml = join(cfgDir, "kin.yaml")
+  await writeFile(kinYaml, "data_dir: ~/somewhere\n")
+  const before = await readFile(kinYaml)
+  let stdout
+  try {
+    ({ stdout } = await runKinEmbed(bin, ["fetch"], { home, hfHome }))
+  } catch (err) {
+    assert.fail(`criterion 14: \`kin-embed fetch\` against a fixture HOME whose `
+      + `kin.yaml has no embedding: key exited non-zero: ${err.stderr || err.message}`)
+  }
+  // The recommended block is on stdout, key by key.
+  const printed = embeddingBlock(stdout)
+  assert.ok(printed, "kin-embed fetch printed no `embedding:` block for a config without one")
+  assert.equal(printed.provider, LOCAL_PROVIDER, "printed block: provider is not local")
+  assert.equal(printed.model, LOCAL_MODEL, "printed block: model is not Qwen/Qwen3-Embedding-0.6B")
+  assert.equal(Number(printed.dimensions), LOCAL_DIMENSIONS, "printed block: dimensions is not 1024")
+  assert.equal(printed.strategy, LOCAL_STRATEGY, "printed block: strategy is not single")
+  // The file was NOT edited: byte-identical after the run.
+  const after = await readFile(join(cfgDir, "kin.yaml"))
+  assert.deepEqual(Array.from(after), Array.from(before),
+    "kin-embed fetch EDITED the fixture kin.yaml; it must only print the block")
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
+})
+
+test("readonly: kin-embed fetch is idempotent and leaves a main ref local_files_only can resolve", async () => {
+  // Regression this catches (criterion 14, idempotence + main-ref legs): fetch
+  // pins a revision so no `main` ref exists (then kindex's
+  // SentenceTransformer(name, local_files_only=True) fails on every run), or a
+  // re-run re-downloads ~1.2 GB.
+  // RED TODAY: bin/kin-embed does not exist, so the built package fails.
+  const bin = await kinEmbedBin("criterion 14 idempotence")
+  const dir = await mkdtemp(join(TMP, "opencode", "kindex-fetch-idem-"))
+  // Fixed-name fixture HOME and HF_HOME: created with recursive mkdir, not
+  // mkdtemp (which needs a unique template and cannot make a nested path).
+  const home = join(dir, "home")
+  const hfHome = join(dir, "hf")
+  await run("mkdir", ["-p", home, hfHome])
+  try {
+    await runKinEmbed(bin, ["fetch"], { home, hfHome })
+  } catch (err) {
+    assert.fail(`criterion 14: first \`kin-embed fetch\` (default model) exited `
+      + `non-zero: ${err.stderr || err.message}`)
+  }
+  // The cache holds the model under exactly the name the config uses.
+  const modelsDir = join(hfHome, "hub", "models--" + LOCAL_MODEL.replace("/", "--"))
+  assert.ok(existsSync(modelsDir),
+    `fetch wrote no cache entry for ${LOCAL_MODEL} under HF_HOME=${hfHome} `
+    + `(expected ${modelsDir})`)
+  // A `main` ref snapshot exists: refs/main resolves to a snapshot whose
+  // config.json is present, which is what local_files_only=True resolves.
+  let mainRef = ""
+  try {
+    mainRef = (await read(join(modelsDir, "refs", "main"))).trim()
+  } catch {
+    assert.fail(`criterion 14: the cache for ${LOCAL_MODEL} has no refs/main — `
+      + "fetch pinned a revision, so kindex's local_files_only=True load has "
+      + "no `main` ref to resolve")
+  }
+  const snapshot = join(modelsDir, "snapshots", mainRef)
+  assert.ok(existsSync(join(snapshot, "config.json")),
+    `criterion 14: refs/main points at ${mainRef} but that snapshot has no `
+    + "config.json — the cached model is not loadable offline")
+  // Second run: exits 0 and does not re-download (no *.incomplete left, and
+  // the snapshot file set is unchanged).
+  const filesBefore = readdirSync(join(snapshot), { recursive: true }).map(String).sort()
+  let second
+  try {
+    second = await runKinEmbed(bin, ["fetch"], { home, hfHome })
+  } catch (err) {
+    assert.fail(`criterion 14: the SECOND \`kin-embed fetch\` exited non-zero `
+      + `(not safe to re-run): ${err.stderr || err.message}`)
+  }
+  assert.doesNotMatch(`${second.stdout}\n${second.stderr}`, /\.incomplete/,
+    "the second fetch left a *.incomplete download: it re-downloaded the model")
+  const filesAfter = readdirSync(join(snapshot), { recursive: true }).map(String).sort()
+  assert.deepEqual(filesAfter, filesBefore,
+    "the second fetch changed the snapshot's file set: it re-downloaded")
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
+})
+
+test("readonly: kin-embed reset refuses while the fixture database is exclusively locked", async () => {
+  // Regression this catches (criterion 15, lock leg): reset runs against a
+  // store another connection holds open, drops vec_meta mid-write, and leaves
+  // the live index half-dropped. The exclusive lock is the authoritative
+  // guard. Fixture only — never a live store (live kin-mcp processes are
+  // always up during an agent session).
+  // RED TODAY: bin/kin-embed does not exist, so the fixture build fails.
+  const { dir, db, bin } = await makeFixtureStore("criterion 15 lock")
+  const home = join(dir, "home")
+  const hfHome = join(dir, "hf")
+  // Hold BEGIN EXCLUSIVE on the fixture from a separate live python process,
+  // then run reset: it must refuse non-zero, not drop anything.
+  const holder = `
+import sqlite3, time
+c = sqlite3.connect(${JSON.stringify(db)}, isolation_level=None)
+c.execute("BEGIN EXCLUSIVE")
+print("HELD", flush=True)
+time.sleep(60)
+`
+  const holderFile = join(dir, "holder.py")
+  await writeFile(holderFile, holder)
+  const child = execFile("python3", [holderFile])
+  try {
+    await new Promise((resolve, reject) => {
+      child.stdout.on("data", (d) => { if (String(d).includes("HELD")) resolve() })
+      child.on("error", reject)
+      setTimeout(() => reject(new Error("lock holder never printed HELD")), 15_000)
+    })
+  } catch (err) {
+    child.kill()
+    assert.fail(`criterion 15: could not take the fixture lock: ${err.message}`)
+  }
+  let refused = false
+  let resetOut = ""
+  try {
+    const r = await runKinEmbed(bin, ["reset", db], { home, hfHome, timeout: 60_000 })
+    resetOut = `${r.stdout}\n${r.stderr}`
+  } catch (err) {
+    refused = true
+    resetOut = `${err.stdout || ""}\n${err.stderr || ""}`
+  } finally {
+    child.kill()
+  }
+  assert.ok(refused,
+    "criterion 15: kin-embed reset EXITED 0 while another connection held an "
+    + "EXCLUSIVE lock on the fixture store — the lock is not enforced "
+    + `(output: ${JSON.stringify(resetOut.trim().slice(0, 400))})`)
+  // Refusal happened BEFORE any drop: vec_meta is still there.
+  const tables = await fixtureTables(db)
+  assert.ok(tables.has("vec_meta"),
+    "criterion 15: the refused reset still dropped vec_meta from the locked "
+    + "fixture — refusal must happen before any drop")
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
+})
+
+test("readonly: kin-embed reset reports the wrapped kin-mcp process as a refusal reason", async () => {
+  // Regression this catches (criterion 15, process-scan leg): the scan matches
+  // the literal `kin-mcp` (e.g. `pgrep -x kin-mcp`), which matches NOTHING
+  // because the real process argv is `.kin-mcp-wrapped`; reset then reports a
+  // clean refusal reason while live writers hold the store.
+  // RED TODAY: bin/kin-embed does not exist, so the fixture build fails.
+  const { dir, db, bin } = await makeFixtureStore("criterion 15 process scan")
+  const home = join(dir, "home")
+  const hfHome = join(dir, "hf")
+  // A stand-in for the real thing: the SUBSTRING `kin-mcp` must be matched in
+  // argv, exactly as `.kin-mcp-wrapped` carries it.
+  const stand = join(dir, ".kin-mcp-wrapped")
+  await writeFile(stand, "#!/bin/sh\nsleep 60\n")
+  await run("chmod", ["+x", stand])
+  const child = execFile(stand)
+  child.on("error", () => {})
+  await new Promise((r) => setTimeout(r, 1_500))
+  let resetOut = ""
+  let refused = false
+  try {
+    const r = await runKinEmbed(bin, ["reset", db], { home, hfHome, timeout: 60_000 })
+    resetOut = `${r.stdout}\n${r.stderr}`
+  } catch (err) {
+    refused = true
+    resetOut = `${err.stdout || ""}\n${err.stderr || ""}`
+  } finally {
+    child.kill()
+  }
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
+  assert.ok(refused,
+    "criterion 15: reset exited 0 while a `.kin-mcp-wrapped` process was "
+    + `alive (output: ${JSON.stringify(resetOut.trim().slice(0, 400))})`)
+  assert.match(resetOut, /kin-mcp/,
+    "criterion 15: reset refused but never REPORTED the live kindex process "
+    + "as a refusal reason")
+  assert.doesNotMatch(resetOut, /kin-mcp not running|no kin-mcp/i,
+    "criterion 15: reset's process scan reported no live kin-mcp although a "
+    + "`.kin-mcp-wrapped` process was alive — the scan matches the literal "
+    + "name instead of the argv substring")
+})
+
+test("readonly: kin-embed reset backs up before dropping and prints the fingerprint and backup path", async () => {
+  // Regression this catches (criterion 15, backup leg): reset drops the vector
+  // tables with no restorable snapshot (or a plain file copy that misses the
+  // WAL), and the operator has no undo. Fixture store carries a sentinel
+  // vec_meta fingerprint.
+  // RED TODAY: bin/kin-embed does not exist, so the fixture build fails.
+  const { dir, db, bin } = await makeFixtureStore("criterion 15 backup")
+  const home = join(dir, "home")
+  const hfHome = join(dir, "hf")
+  // This machine runs live `.kin-mcp-wrapped` servers, so the real scan would
+  // (correctly) refuse; the shim PATH isolates only this success-path run.
+  const shimPath = await cleanPsPath(dir)
+  let stdout
+  try {
+    ({ stdout } = await runKinEmbed(bin, ["reset", db],
+      { home, hfHome, path: shimPath, timeout: 60_000 }))
+  } catch (err) {
+    assert.fail(`criterion 15: \`kin-embed reset\` on the unlocked fixture store `
+      + `exited non-zero: ${err.stderr || err.message}`)
+  }
+  // The stored fingerprint is printed BEFORE the drop (the sentinel proves the
+  // value printed came from the store, not from a constant).
+  assert.match(stdout, /sentinel-model/,
+    "criterion 15: reset never printed the stored vec_meta fingerprint "
+    + "(the fixture's fingerprint model is sentinel-model)")
+  // A backup path is printed and the file exists and is integrity-clean.
+  const pathMatch = stdout.match(/(\S*fixture\.db\.pre-local-embed\S*)/)
+  assert.ok(pathMatch,
+    `criterion 15: reset printed no backup path matching `
+    + `DB.pre-local-embed<timestamp> (stdout: ${JSON.stringify(stdout.slice(0, 600))})`)
+  const backup = pathMatch[1]
+  assert.ok(existsSync(backup), `criterion 15: printed backup path ${backup} does not exist`)
+  const { stdout: check } = await run("sqlite3", [`file:${backup}?mode=ro`, "PRAGMA integrity_check"])
+  assert.equal(check.trim(), "ok",
+    "criterion 15: the backup reset printed is not an integrity-clean sqlite database")
+  // The backup is RESTORABLE: it still holds the pre-drop vec_meta row.
+  const { stdout: fp } = await run("sqlite3",
+    ["-readonly", `file:${backup}?mode=ro`, "SELECT value FROM vec_meta WHERE key='embedding_fingerprint'"])
+  assert.match(fp, /sentinel-model/,
+    "criterion 15: the backup does not contain the pre-drop vec_meta — it was "
+    + "taken after the drop or is not restorable")
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
+})
+
+test("readonly: kin-embed reset drops the vector tables, keeps checkpoints, leaves nodes and edges", async () => {
+  // Regression this catches (criterion 16): reset deletes rows instead of
+  // dropping the vec0 virtual table (a bare sqlite3 cannot even load vec0),
+  // or it drops embedding_checkpoints / touches nodes or edges.
+  // RED TODAY: bin/kin-embed does not exist, so the fixture build fails.
+  const { dir, db, bin } = await makeFixtureStore("criterion 16 drop")
+  const home = join(dir, "home")
+  const hfHome = join(dir, "hf")
+  // Same scoping as the backup check: shim PATH for the success path only.
+  const shimPath = await cleanPsPath(dir)
+  try {
+    await runKinEmbed(bin, ["reset", db],
+      { home, hfHome, path: shimPath, timeout: 60_000 })
+  } catch (err) {
+    assert.fail(`criterion 16: \`kin-embed reset\` on the fixture store exited `
+      + `non-zero: ${err.stderr || err.message}`)
+  }
+  const tables = await fixtureTables(db)
+  for (const gone of ["node_vectors", "node_vector_meta", "vec_meta",
+    "node_vectors_chunks", "node_vectors_info", "node_vectors_rowids",
+    "node_vectors_vector_chunks00"]) {
+    assert.ok(!tables.has(gone),
+      `criterion 16: ${gone} survived reset — the drop must go through a `
+      + "sqlite-vec-loaded connection and remove the vec0 table and every shadow table")
+  }
+  assert.ok(tables.has("embedding_checkpoints"),
+    "criterion 16: reset dropped embedding_checkpoints; the model-tagged cache must survive")
+  const { stdout: counts } = await run("sqlite3", ["-readonly", `file:${db}?mode=ro`,
+    "SELECT (SELECT count(*) FROM nodes), (SELECT count(*) FROM edges)"])
+  assert.equal(counts.trim(), "3|2",
+    "criterion 16: reset changed the nodes/edges counts on the fixture store "
+    + `(expected 3|2, got ${counts.trim()})`)
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
+})
+
+test("readonly: no tracked file names an absolute path as the embedding model value", async () => {
+  // Regression this catches (criterion 17, static leg a): a config or doc
+  // hardcodes a machine-specific model PATH (the retired vendored route), so a
+  // bare machine resolves nothing. GREEN NOW: no tracked file matches, and the
+  // check stays green while none does (this check overlaps criterion 19's
+  // territory for model values).
+  // git grep exits 1 with no matches; treat that as an empty result rather
+  // than a crash (same pattern as criterion 19's check below).
+  const r = await run("git", ["grep", "-n", "-I",
+    "-E", "(model|MODEL)[\"' ]*[:=][\"' ]*/", "--", "*"],
+    { cwd: REPO }).catch((err) => ({ stdout: err.stdout || "" }))
+  const hits = (r.stdout || "").trim().split("\n").filter(Boolean)
+    // The test file itself demonstrates the negative pattern in a message; it
+    // is not a config value. Nothing else may match.
+    .filter((l) => !l.startsWith("tests/kindex-embeddings-local.test.js:"))
+  assert.deepEqual(hits, [],
+    "tracked files name an absolute path as an embedding model value "
+    + "(a machine-specific path a bare machine cannot resolve):\n" + hits.join("\n"))
+})
+
+test("readonly: every command the README orders exists as a launcher or flake output", async () => {
+  // Regression this catches (criterion 17, static leg b): the README's Local
+  // embeddings steps order a command (`kin-embed`) that has no bin/ launcher
+  // or flake package, so the bare-machine run stops at step 2 with
+  // command-not-found. RED TODAY: README has no Local embeddings section.
+  const readme = await read(README)
+  const sec = readme.split(/^## /m).find((s) => /^Local embeddings\b/.test(s))
+  assert.ok(sec,
+    "README.md has no `## Local embeddings` section; the ordered steps the "
+    + "bare-machine criterion is written against do not exist")
+  // Commands the section orders: every backticked first token that looks like
+  // one of our launchers (kin, kin-embed, kin-mcp, ...), not prose.
+  const cmds = new Set()
+  for (const m of sec.matchAll(/`([a-z][a-z0-9-]+)(?:\s[^`]*)?`/g)) {
+    if (/^(kin|kin-embed|kin-mcp|gitnexus|sim|advocate|meditate|pact|signet-eval|opencoded|oc)$/.test(m[1])) {
+      cmds.add(m[1])
+    }
+  }
+  assert.ok(cmds.size >= 2,
+    "the Local embeddings section names no launcher commands in backticks — "
+    + "the extraction found nothing to check, which makes this assertion vacuous")
+  const flake = await read(FLAKE)
+  const missing = []
+  for (const cmd of cmds) {
+    const launcher = existsSync(join(REPO, "bin", cmd))
+    // A command is satisfied by EITHER a flake package binding (`cmd =`) or an
+    // `inherit` line that carries it. The disjunction must be parenthesised:
+    // `&&` binds tighter than `||`, so an unparenthesised `A || B && cmd === X`
+    // silently ignores A for every command but X.
+    const inherited = new RegExp(`\\binherit\\b[^\\n]*\\b${cmd.replace(/-/g, "\\-")}\\b`).test(flake)
+    const flakeOut = new RegExp(`(^|[{,;\\s])${cmd.replace(/-/g, "\\-")}\\s*=`).test(flake)
+      || inherited
+    // A command is satisfied by EITHER leg, matching the comment above and the
+    // assertion message. `kin` and `kin-mcp` are bin/ launchers over the
+    // `kindex`/`kindex-mcp` flake packages, so they never carry a same-named
+    // flake binding; requiring both legs reported them missing. A command with
+    // NEITHER leg still lands in `missing`.
+    if (!launcher && !flakeOut) missing.push(`${cmd} (launcher=${launcher} flake=${flakeOut})`)
+  }
+  assert.deepEqual(missing, [],
+    "README-ordered commands missing a bin/ launcher or flake output: " + missing.join(", "))
+})
+
+test("readonly: cold HF_HOME fetch downloads the model and it loads by name offline", async () => {
+  // Regression this catches (criterion 17, cold-cache leg): fetch writes a
+  // cache layout that SentenceTransformer(name, local_files_only=True) cannot
+  // resolve offline, so the first post-merge run needs network anyway.
+  // RED TODAY: bin/kin-embed does not exist, so the built package fails.
+  const bin = await kinEmbedBin("criterion 17 cold fetch")
+  const dir = await mkdtemp(join(TMP, "opencode", "kindex-cold-hf-"))
+  const home = join(dir, "home")
+  const hfHome = join(dir, "hf")
+  try {
+    await runKinEmbed(bin, ["fetch"], { home, hfHome })
+  } catch (err) {
+    assert.fail(`criterion 17: \`kin-embed fetch\` with HF_HOME pointed at the `
+      + `empty temp dir ${hfHome} exited non-zero: ${err.stderr || err.message}`)
+  }
+  // Load by name with local_files_only=True under that SAME HF_HOME, through
+  // the interpreter the BUILT launcher execs (the shipped runtime; the
+  // `.#kin-embed` dev shell does not carry sentence-transformers). No
+  // try/except in the probe: any load failure exits non-zero into the
+  // assertion below.
   const py = `
-import sys
 from sentence_transformers import SentenceTransformer
-m = SentenceTransformer(${JSON.stringify(VENDOR)}, local_files_only=True)
+m = SentenceTransformer(${JSON.stringify(LOCAL_MODEL)}, local_files_only=True)
 v = m.encode("kindex local embedding probe", normalize_embeddings=True)
 print(len(v))
 `
-  // Resolve the built kindex output. A failure here is a BUILD blocker, kept
-  // distinct from a model-load failure so the two causes never conflate.
-  let outPath
-  try {
-    const r = await run("nix", ["build", "--no-link", "--print-out-paths", ".#kindex"],
-      { cwd: REPO, timeout: 900_000 })
-    outPath = r.stdout.trim()
-  } catch (err) {
-    assert.fail(`kindex build is the blocker: nix build .#kindex failed, `
-      + `cannot evaluate the model-load probe: ${err.message}`)
-  }
-  assert.ok(outPath, "nix build printed no out path for .#kindex")
-  // The probe runs in `nix develop .#kindex`, not against the package output's
-  // site-packages: sentence-transformers and its dependencies are propagated
-  // inputs of the derivation, so <out>/lib/python3.13/site-packages holds only
-  // kindex and its .dist-info and a PYTHONPATH pointing there can never
-  // resolve sentence_transformers. The dev shell is where the propagated
-  // closure is actually on the environment.
+  const pyFile = join(dir, "cold_load.py")
+  await writeFile(pyFile, py)
   let out
   try {
-    const r = await run("nix",
-      ["develop", ".#kindex", "--command", "python3", "-c", py],
-      { cwd: REPO, timeout: 900_000 })
+    const interp = await kinEmbedPython(bin, "criterion 17 cold fetch")
+    const r = await runKinEmbedPy(interp, pyFile, "criterion 17 cold load",
+      { ...process.env, HOME: home, HF_HOME: hfHome })
     out = r.stdout.trim()
   } catch (err) {
-    assert.fail(`model failed to load/encode from vendor path: ${err.message}`)
+    assert.fail(`criterion 17: the model failed to load BY NAME with `
+      + `local_files_only=True under the same HF_HOME the fetch wrote to: `
+      + `${err.stderr || err.message}`)
   }
   assert.equal(out, String(LOCAL_DIMENSIONS),
     `model encoded ${out} dims, expected ${LOCAL_DIMENSIONS}`)
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
 })
 
-test("readonly: kin.yaml reports local, 384, single", async () => {
-  // Regression this catches: kin.yaml left on voyage/1024/contextual, so CLI
-  // runs keep calling the remote provider. Criterion 3 (kin.yaml half).
-  const block = embeddingBlock(await read(KIN_CONFIG))
-  assert.ok(block, "kin.yaml has no embedding: block")
-  assert.equal(block.provider, LOCAL_PROVIDER, "kin.yaml embedding.provider is not local")
-  assert.equal(Number(block.dimensions), LOCAL_DIMENSIONS, "kin.yaml embedding.dimensions is not 384")
-  assert.equal(block.strategy, LOCAL_STRATEGY, "kin.yaml embedding.strategy is not single")
-  // The model must point at the vendored dir (the load mechanism per ACCEPTANCE).
-  assert.ok(block.model && block.model.includes(VENDOR_MODEL),
-    "kin.yaml embedding.model does not name the vendored model")
+test("readonly: install.sh CMDS, the README launcher count, and the uninstall rm list agree", async () => {
+  // Regression this catches (criterion 18): kin-embed is added to install.sh
+  // but the README count / uninstall rm line is left behind (or the reverse),
+  // so an uninstall silently leaves a stale launcher on PATH.
+  // RED TODAY: install.sh CMDS has no kin-embed and the README still says
+  // "eight" with an eight-name rm list.
+  const install = await read(INSTALL_SH)
+  const cmdsLine = install.match(/^CMDS=\(([^)]*)\)/m)
+  assert.ok(cmdsLine, "install.sh has no `CMDS=(...)` line to parse")
+  const cmds = new Set(cmdsLine[1].trim().split(/\s+/).filter(Boolean))
+  const readme = await read(README)
+  // The README launcher count: the sentence that counts the launchers
+  // install.sh symlinks ("symlinks the <N> launchers").
+  const countMatch = readme.match(/symlinks the (\w+) launchers/)
+  assert.ok(countMatch,
+    "README has no `symlinks the <N> launchers` sentence to parse the count from")
+  const WORDS = { eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 }
+  const word = countMatch[1].toLowerCase()
+  assert.ok(word in WORDS, `README launcher count is the unparseable word ${JSON.stringify(word)}`)
+  const count = WORDS[word]
+  // The uninstall rm line: `rm ~/.local/bin/{a,b,c}`.
+  const rmMatch = readme.match(/rm ~\/\.local\/bin\/\{([^}]*)\}/)
+  assert.ok(rmMatch, "README has no `rm ~/.local/bin/{...}` uninstall line to parse")
+  const rmList = new Set(rmMatch[1].split(",").map((s) => s.trim()).filter(Boolean))
+  assert.ok(cmds.has("kin-embed"),
+    "install.sh CMDS does not include kin-embed (install.sh:18)")
+  assert.ok(rmList.has("kin-embed"),
+    "the README uninstall rm list does not include kin-embed")
+  assert.equal(count, cmds.size,
+    `README says ${count} launchers but install.sh CMDS lists ${cmds.size} `
+    + `(${[...cmds].join(", ")})`)
+  assert.deepEqual([...rmList].sort(), [...cmds].sort(),
+    "the README uninstall rm list and install.sh CMDS are not the same set: "
+    + `rm-only=${[...rmList].filter((x) => !cmds.has(x))}, `
+    + `cmds-only=${[...cmds].filter((x) => !rmList.has(x))}`)
 })
 
-test("readonly: opencode.yaml reports local, 384, single", async () => {
-  // Regression this catches: opencode.yaml (used by the plugin/nightly) left
-  // on voyage, so agent capture and nightly runs diverge from the CLI.
-  // Criterion 3 (opencode.yaml half).
-  const block = embeddingBlock(await read(OPENCODE_CONFIG))
-  assert.ok(block, "opencode.yaml has no embedding: block")
-  assert.equal(block.provider, LOCAL_PROVIDER, "opencode.yaml embedding.provider is not local")
-  assert.equal(Number(block.dimensions), LOCAL_DIMENSIONS, "opencode.yaml embedding.dimensions is not 384")
-  assert.equal(block.strategy, LOCAL_STRATEGY, "opencode.yaml embedding.strategy is not single")
-  assert.ok(block.model && block.model.includes(VENDOR_MODEL),
-    "opencode.yaml embedding.model does not name the vendored model")
+test("readonly: no tracked file still names the retired vendored model or 384", async () => {
+  // Regression this catches (criterion 19): a repo file still points at the
+  // retired target (vendor/all-MiniLM-L6-v2 or the 384-dim fingerprint), so a
+  // post-merge operator copies a retired config. `git grep` on TRACKED files
+  // only: a naive recursive grep hits opencode.json's `16384` and the
+  // untracked ACCEPTANCE.md.
+  // This test file is excluded by pathspec: it is where the forbidden strings
+  // must be written down in order to search for them, and its reset fixture
+  // deliberately builds a mismatched-vector store (a float[384] vec0 table
+  // with a 384-dim vec_meta) to prove `kin-embed reset` drops it. Every other
+  // tracked file must stay clean.
+  const checks = [
+    ["vendor/all-MiniLM-L6-v2", ["-F", "vendor/all-MiniLM-L6-v2"]],
+    ["all-MiniLM-L6-v2", ["-F", "all-MiniLM-L6-v2"]],
+    ["bare 384", ["-n", "\\b384\\b"]],
+  ]
+  const hits = []
+  for (const [label, args] of checks) {
+    const r = await run("git", ["grep", "-n", ...args, "--", "*",
+      ":(exclude)tests/kindex-embeddings-local.test.js"],
+      { cwd: REPO }).catch((err) => ({ stdout: err.stdout || "" }))
+    for (const line of (r.stdout || "").trim().split("\n").filter(Boolean)) hits.push(`${label}: ${line}`)
+  }
+  assert.deepEqual(hits, [],
+    "tracked files still reference the retired vendored target:\n" + hits.join("\n"))
 })
 
-test("readonly: a command with no explicit config resolves to local", async () => {
-  // Regression this catches: the default config path is not picked up, so a
-  // bare `kin` run falls back to the built-in voyage default (config is None
-  // -> voyage in _resolve_embedding_config). Criterion 3 (default-resolve half).
-  // Strongest static proxy: the auto-discovered config (kin.yaml, the CLI's
-  // default location) is the one that reports local.
-  const block = embeddingBlock(await read(KIN_CONFIG))
-  assert.ok(block, "kin.yaml (default config) has no embedding: block")
-  assert.equal(block.provider, LOCAL_PROVIDER,
-    "no-explicit-config default (kin.yaml) does not resolve to local")
+test("readonly: the nightly launchd plist declares no HF_HOME key", async () => {
+  // Regression this catches (criterion 11's assigned falsifier): someone adds
+  // an HF_HOME EnvironmentVariables entry to the nightly plist, so the nightly
+  // resolves a DIFFERENT Hugging Face cache than `kin-embed fetch` writes and
+  // the first post-merge nightly needs network. GREEN BY DESIGN for the
+  // keep-property leg: it stays green while the plist stays clean, which is
+  // the point — the plist adding HF_HOME turns it red.
+  const plist = await read(NIGHTLY_PLIST)
+  assert.doesNotMatch(plist, /<key>HF_HOME<\/key>/,
+    "launchd/com.kindex.nightly.plist declares an HF_HOME key: the nightly "
+    + "would resolve a different model cache than kin-embed fetch writes")
+  assert.doesNotMatch(plist, /<key>EnvironmentVariables<\/key>/,
+    "the nightly plist gained an EnvironmentVariables dict; criterion 11 "
+    + "requires the nightly to use the default HF cache")
 })
 
 test("readonly: pre-flight confirms the intended database and a verified backup", async () => {
@@ -399,23 +1032,24 @@ test("readonly: pre-flight confirms the intended database and a verified backup"
   // backfill the store legitimately holds vectors, so asserting zero here would
   // assert the wrong state. See ACCEPTANCE.md criterion 4.
   assert.ok(existsSync(DB), `expected database not found at ${DB}`)
-  const journal = await sqliteRo("PRAGMA journal_mode")
-  assert.match(journal, /wal|delete|memory/i, "database is not a readable sqlite file")
+  const journal = await run("sqlite3", ["-readonly", `file:${DB}?mode=ro`, "PRAGMA journal_mode"])
+  assert.match(journal.stdout, /wal|delete|memory/i, "database is not a readable sqlite file")
   // The resolved DB must be the intended main graph, NOT the quizstreak profile
   // store. A path comparison proves nothing (two literals that cannot collide),
   // so discriminate on store CONTENT: the main graph carries roughly 7,500
   // vector rows in node_vectors_rowids, the quizstreak profile store roughly
   // 970. A resolved store in the profile-store range is the wrong database.
-  const mainTables = await sqliteRo(
-    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='nodes'")
-  assert.equal(mainTables, "1",
+  const mainTables = await run("sqlite3", ["-readonly", `file:${DB}?mode=ro`,
+    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='nodes'"])
+  assert.equal(mainTables.stdout.trim(), "1",
     `resolved database ${DB} has no 'nodes' table; not the intended main kindex graph`)
-  const shadow = await sqliteRo(
-    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='node_vectors_rowids'")
-  assert.equal(shadow, "1",
+  const shadow = await run("sqlite3", ["-readonly", `file:${DB}?mode=ro`,
+    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='node_vectors_rowids'"])
+  assert.equal(shadow.stdout.trim(), "1",
     `resolved database ${DB} has no 'node_vectors_rowids' shadow table; `
     + "cannot confirm it is the main graph rather than a profile store")
-  const vectorRows = Number(await sqliteRo("SELECT count(*) FROM node_vectors_rowids"))
+  const vectorRows = Number((await run("sqlite3",
+    ["-readonly", `file:${DB}?mode=ro`, "SELECT count(*) FROM node_vectors_rowids"])).stdout.trim())
   assert.ok(vectorRows > 5000,
     `resolved database ${DB} holds only ${vectorRows} vector rows: it looks like `
     + "the quizstreak profile store (~970 rows), not the main kindex graph (~7,500)")
@@ -423,7 +1057,7 @@ test("readonly: pre-flight confirms the intended database and a verified backup"
   // orchestrator's backups are DIRECTORIES named kindex-db-backup-*/ each
   // holding kindex.db (the migration snapshot), not flat files; the post
   // suite's .backup re-derives a fresh consistent copy of the live DB.
-  const backupDir = join(process.env.TMPDIR || "/tmp", "opencode")
+  const backupDir = join(TMP, "opencode")
   const { stdout: listing } = await run("find", [backupDir, "-maxdepth", 2,
     "-path", "*/kindex-db-backup-*/kindex.db", "-type", "f"])
   const backups = listing.trim().split("\n").filter(Boolean)
@@ -452,20 +1086,6 @@ test("readonly: nightly log has no failure storm and throttle is normal", async 
   const nightly = await read(NIGHTLY_BIN)
   assert.doesNotMatch(nightly, /KINDEX_[A-Z_]*(THROTTLE|SLEEP|RATE_LIMIT)/,
     "nightly script still carries a migration throttle knob")
-})
-
-test("readonly: cache is warmed before the change reaches main", async () => {
-  // Regression this catches: the change merges with a cold model cache, so the
-  // first agent embed pays the load cost and stalls tooling. Criterion 11 is
-  // an ordering claim; per the amended criterion its static proxy is that the
-  // vendored model directory is populated AND the active kindex config names
-  // that exact path (see ACCEPTANCE.md criterion 11).
-  assert.ok(existsSync(join(VENDOR, "config.json")),
-    "cache not warmed: vendored model config.json absent")
-  const block = embeddingBlock(await read(OPENCODE_CONFIG))
-  assert.ok(block !== null && typeof block.model === "string"
-    && block.model.includes(VENDOR),
-    `active kindex config does not name the vendored model path ${VENDOR}`)
 })
 
 test("readonly: keep-list verbs are declared and every declared patch is still declared", async () => {
@@ -517,7 +1137,7 @@ test("readonly: advisory lock expiry tolerates a UTC ('Z') expires_at", async ()
   // alive); the PATCHED build returns None. Pure function, no database, so it
   // is safe to run now (readonly). The snippet must NOT swallow exceptions: no
   // try/except, so any error exits non-zero rather than faking a pass.
-  const dir = await mkdtemp(join(process.env.TMPDIR || "/tmp", "opencode", "kindex-lock-tz-"))
+  const dir = await mkdtemp(join(TMP, "opencode", "kindex-lock-tz-"))
   const py = `
 from kindex.store import active_lock
 past = "2020-01-01T00:00:00.000000Z"
@@ -527,7 +1147,7 @@ print("NONE" if result is None else "LOCK")
 `
   const pyFile = join(dir, "lock_probe.py")
   await writeFile(pyFile, py)
-  const outPath = await kindexOutPath("criterion 13 lock fixture")
+  const outPath = await outPathFor("kindex", "criterion 13 lock fixture")
   let stdout, stderr
   try {
     ({ stdout, stderr } = await runKindexPy(outPath, pyFile, "criterion 13 lock"))
@@ -552,6 +1172,14 @@ print("NONE" if result is None else "LOCK")
 // post suite — touches the DB or runs a drain. Gated behind
 // KINDEX_MIGRATION_POST=1. Without it, every test FAILS EXPLICITLY as
 // "NOT RUN" so a gated check is never mistaken for a pass.
+//
+// A SECOND gate, KINDEX_MERGE_POST=1, additionally guards every check that
+// needs a WORKING LOCAL EMBEDDING PROVIDER or reads a LIVE store at its
+// post-migration 1024d identity: pre-merge the live stores are still the
+// vendored 384d remote-provider era and `kin` cannot embed at all (bin/kin
+// builds against the main checkout, which lacks sentence-transformers until
+// this branch merges). Those checks must report NOT RUN until the operator
+// runs the live migration after the merge, never pass, never a false red.
 // ---------------------------------------------------------------------------
 
 const POST = process.env.KINDEX_MIGRATION_POST === "1"
@@ -562,11 +1190,68 @@ function postGate() {
   }
 }
 
+const MERGE = process.env.KINDEX_MERGE_POST === "1"
+function mergeGate() {
+  postGate()
+  if (!MERGE) {
+    assert.fail("NOT RUN: post-MERGE check requires KINDEX_MERGE_POST=1 in "
+      + "addition to KINDEX_MIGRATION_POST=1 (it needs a working local "
+      + "embedding provider or reads the live store at its post-migration "
+      + "1024d identity; pre-merge the stores are still 384d and kin cannot "
+      + "embed). This is not a pass.")
+  }
+}
+
+// Reads a single scalar from the LIVE store read-only via the sqlite3 CLI.
+// SQL is the THIRD ELEMENT of the args array (run is promisify(execFile)),
+// never a third parameter. Post-suite only.
+async function sqliteRo(stmt) {
+  const { stdout } = await run("sqlite3", ["-readonly", `file:${DB}?mode=ro`, stmt])
+  return stdout.trim()
+}
+
+// Reads the node_vectors vec0 table's declared DDL and the vec_meta rows
+// through ONE python connection with sqlite-vec loaded the same way
+// production loads it (sqlite_vec.load), inside `nix develop .#kindex`. There
+// is no plain-sqlite3 fallback: a bare sqlite3 cannot load the vec0 module, so
+// a failure here means the real environment lacks the extension. Post-suite
+// only.
+async function sqliteRoVec(py) {
+  const dir = await mkdtemp(join(TMP, "opencode", "kindex-vec-ro-"))
+  const pyFile = join(dir, "vec_ro.py")
+  await writeFile(pyFile, py)
+  try {
+    const r = await run("nix", ["develop", ".#kindex", "--command", "python3", pyFile],
+      { cwd: REPO, timeout: 900_000 })
+    return JSON.parse(r.stdout.trim())
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+// Resolves the BUILT kindex package output path (kindex lives only at
+// <out>/lib/python3.13/site-packages, not in the dev shell's propagated
+// closure). A build failure is a blocker, kept distinct from a probe failure.
+async function kindexOutPath(label) {
+  return outPathFor("kindex", label)
+}
+
+// Counts vec0 rows in the LIVE store via its shadow rowid table (the virtual
+// table itself resists a bare COUNT on some sqlite-vec builds). Read-only.
+async function liveVectorCount() {
+  const hasShadow = await sqliteRo(
+    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='node_vectors_rowids'")
+  if (hasShadow !== "1") return null // table absent -> no vectors
+  return Number(await sqliteRo("SELECT count(*) FROM node_vectors_rowids"))
+}
+
 test("post: pre-flight takes a verified consistent backup via .backup", async () => {
   // Regression this catches: a plain `cp` of a live WAL database, which yields
   // a torn/inconsistent snapshot. Only .backup is allowed. Criterion 4 (backup).
+  // POST only: sqlite3's .backup of a read-only-opened source needs no
+  // embedding provider and no post-migration identity.
   postGate()
-  const tmp = join(process.env.TMPDIR || "/tmp", "opencode", `kindex-backup-${Date.now()}.db`)
+  const tmp = join(TMP, "opencode", `kindex-backup-${Date.now()}.db`)
   // Consistent online snapshot via sqlite3's .backup dot-command, never cp.
   await new Promise((resolve, reject) => {
     const child = execFile("sqlite3", [DB], (err) => err ? reject(err) : resolve())
@@ -578,23 +1263,27 @@ test("post: pre-flight takes a verified consistent backup via .backup", async ()
   await run("rm", ["-f", tmp]).catch(() => {})
 })
 
-test("post: node_vectors is a vec0 table at float[384] with a local vec_meta stamp", async () => {
+test("post: node_vectors is a vec0 table at float[1024] with a local vec_meta stamp", async () => {
   // Regression this catches: the table was rebuilt at the wrong dimension
-  // (float[1024] left over from the remote provider) or vec_meta was never
+  // (float[384] left over from the vendored model) or vec_meta was never
   // re-stamped for the local model, so the store's identity is inconsistent.
   // Criterion 5's post-state.
   //
   // Post-migration the tables are NOT empty: kindex legitimately RECREATES
-  // node_vectors at float[384] and RE-STAMPS vec_meta with the new
+  // node_vectors at float[1024] and RE-STAMPS vec_meta with the new
   // fingerprint. That re-stamp is the success signal, not a failure. The
   // criterion's point — reaching the vec0 virtual table through a connection
   // with sqlite-vec loaded — is demonstrated by reading the table's declared
   // dimension through such a connection (sqliteRoVec), which fails without the
   // extension.
-  postGate()
-  // node_vectors exists and declares float[384], not float[1024], and vec_meta
+  //
+  // MERGE-gated: pre-merge the live store is still the vendored float[384]
+  // era, so this check cannot pass (and must not falsely fail) until the
+  // operator runs the live 1024d migration after the merge.
+  mergeGate()
+  // node_vectors exists and declares float[1024], not float[384], and vec_meta
   // is readable — all through ONE python connection with sqlite-vec loaded the
-  // same way production loads it (sqlite_vec.load; vectors.py:754-757), inside
+  // same way production loads it (sqlite_vec.load), inside
   // `nix develop .#kindex`. Reading the vec0 DDL through such a connection IS
   // the criterion's point: without the loaded extension the query fails. There
   // is no plain-sqlite3 fallback anywhere in this path (sqliteRoVec throws),
@@ -619,10 +1308,10 @@ print(json.dumps({"sql": row[0] if row else None, "meta": meta}))
   }
   const decl = vec.sql
   assert.ok(decl, "node_vectors table does not exist")
-  assert.match(decl, /float\[384\]/,
-    `node_vectors is not declared float[384]: ${decl}`)
-  assert.doesNotMatch(decl, /float\[1024\]/,
-    "node_vectors still declares float[1024] (remote-provider leftover)")
+  assert.match(decl, /float\[1024\]/,
+    `node_vectors is not declared float[1024]: ${decl}`)
+  assert.doesNotMatch(decl, /float\[384\]/,
+    "node_vectors still declares float[384] (vendored-model leftover)")
   // vec_meta is re-stamped with the local fingerprint.
   const metaDim = vec.meta.embedding_dim
   assert.ok(metaDim !== undefined && metaDim !== null,
@@ -633,18 +1322,23 @@ print(json.dumps({"sql": row[0] if row else None, "meta": meta}))
   assert.ok(fp, "vec_meta has no embedding_fingerprint")
   const fpObj = JSON.parse(fp)
   assert.equal(fpObj.provider, LOCAL_PROVIDER, "fingerprint provider is not local")
-  assert.equal(fpObj.dimensions, LOCAL_DIMENSIONS, "fingerprint dimensions is not 384")
+  assert.equal(fpObj.dimensions, LOCAL_DIMENSIONS,
+    `fingerprint dimensions is not ${LOCAL_DIMENSIONS}`)
   assert.equal(fpObj.strategy, LOCAL_STRATEGY, "fingerprint strategy is not single")
-  assert.ok(typeof fpObj.model === "string" && fpObj.model.includes(VENDOR_MODEL),
-    `fingerprint model does not name the vendored model: ${fpObj.model}`)
+  assert.ok(typeof fpObj.model === "string" && fpObj.model.includes(LOCAL_MODEL),
+    `fingerprint model does not name the by-name model ${LOCAL_MODEL}: ${fpObj.model}`)
 })
 
 test("post: a small bounded drain writes real vectors", async () => {
   // Regression this catches: the drain runs but writes nothing (provider
   // returns None), so the queue never empties and search stays vectorless.
   // Criterion 6.
-  postGate()
-  const count = await vectorCount()
+  //
+  // MERGE-gated: a drain that writes REAL vectors needs the working local
+  // embedding provider, which does not exist until this branch is merged and
+  // the live migration has run.
+  mergeGate()
+  const count = await liveVectorCount()
   assert.ok(count !== null && count > 0,
     "bounded drain wrote no vectors (node_vectors_rowids empty)")
 })
@@ -652,14 +1346,18 @@ test("post: a small bounded drain writes real vectors", async () => {
 test("post: full backfill converges and the queue drains", async () => {
   // Regression this catches: the backfill stalls with pending rows left in the
   // queue, so vectors never converge to the node count. Criterion 7.
-  postGate()
+  //
+  // MERGE-gated: convergence of a 1024d backfill is a post-migration,
+  // post-merge live-store property; pre-merge there is no local provider to
+  // backfill with.
+  mergeGate()
   const pending = await sqliteRo(
     "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='embed_queue'")
   if (pending === "1") {
     const q = await sqliteRo("SELECT count(*) FROM embed_queue")
     assert.equal(Number(q), 0, `embed queue not drained: ${q} pending`)
   }
-  const vectors = await vectorCount()
+  const vectors = await liveVectorCount()
   const nodes = Number(await sqliteRo("SELECT count(*) FROM nodes"))
   assert.ok(vectors !== null && vectors > 0, "backfill produced no vectors")
   assert.ok(vectors <= nodes, `more vectors (${vectors}) than nodes (${nodes}): not converged`)
@@ -672,11 +1370,15 @@ test("post: calibration runs after backfill and the uncalibrated warning stays g
   // The calibration record lives in the generic `meta` table (NOT `vec_meta`)
   // under a provider-scoped key, value JSON with calibrated_at /
   // corpus_node_count / embedding_count.
-  postGate()
+  //
+  // MERGE-gated: calibration runs on real local embeddings, so the record and
+  // the warning-free search output only exist after the merge and the live
+  // migration.
+  mergeGate()
   // The key contains colons and slashes; it is safe inside a single-quoted
   // SQL literal (metaValue quotes it) and must be read with that exact key.
-  const calKey = `grounding.calibration.${LOCAL_PROVIDER}:${VENDOR}`
-  const record = await metaValue(calKey)
+  const calKey = `grounding.calibration.${LOCAL_PROVIDER}:${LOCAL_MODEL}`
+  const record = await metaValue(DB, calKey)
   assert.ok(record !== null && record !== undefined,
     `no calibration record in meta under key ${calKey}`)
   const cal = JSON.parse(record)
@@ -692,9 +1394,9 @@ test("post: calibration runs after backfill and the uncalibrated warning stays g
   // appending ".<ISO-8601 timestamp>" to the model path, so the prefix is the
   // current key with "history." spliced in, derived from the same constants.
   // The matched key is the prefix plus a "." and a timestamp suffix, so a
-  // sibling model path that merely shares the prefix (e.g.
-  // .../all-MiniLM-L6-v2-v2) cannot satisfy it.
-  const histPrefix = `grounding.calibration.history.${LOCAL_PROVIDER}:${VENDOR}`
+  // sibling model name that merely shares the prefix (e.g. the same model id
+  // with a version suffix) cannot satisfy it.
+  const histPrefix = `grounding.calibration.history.${LOCAL_PROVIDER}:${LOCAL_MODEL}`
   const histKeys = await sqliteRo(
     "SELECT key FROM meta WHERE key LIKE 'grounding.calibration.history.%'")
   assert.ok(typeof histKeys === "string" && histKeys.length > 0,
@@ -727,7 +1429,10 @@ test("post: a no-shared-words query retrieves its target, incl. one over 1500 ch
   // Regression this catches: retrieval falls back to keyword overlap, so a
   // semantically-matching query with zero shared tokens misses its node, and
   // long (>1500 char) targets are dropped by a bad chunking path. Criterion 9.
-  postGate()
+  //
+  // MERGE-gated: semantic retrieval over the live store needs the local
+  // provider's 1024d vectors, which exist only after the merge and migration.
+  mergeGate()
   // (b) The target exists and its STORED content is over 1,500 chars, measured
   // from the database. A missing node fails here naming its id.
   const content = await sqliteRo(
@@ -788,12 +1493,17 @@ test("post: kin cron weight decay survives mixed naive-local and Z timestamps", 
   // and those rows must remain present for the check to mean anything.
   //
   // The live store is opened read-only and copied via sqlite3's `.backup`
-  // (never cp, never a write); nothing here mutates /Users/shawn/.kindex/kindex.db.
+  // (never cp, never a write); nothing here mutates the live store.
+  //
+  // POST only, NOT merge-gated: apply_weight_decay is pure timestamp
+  // arithmetic on the nodes table — it loads no embedding model, reads no
+  // vec_meta, and the fixture is a copy of the CURRENT (pre-migration) store,
+  // so it needs no local embedding provider.
   postGate()
 
   // (1) A unique directory under the opencode temp area holds the copy, so the
   // Store's data_dir override can never resolve back to the live store.
-  const dir = await mkdtemp(join(process.env.TMPDIR || "/tmp", "opencode", "kindex-decay-tz-"))
+  const dir = await mkdtemp(join(TMP, "opencode", "kindex-decay-tz-"))
   const copy = join(dir, "kindex.db")
   // Consistent online snapshot: sqlite3's `.backup` dot-command, with the source
   // connection opened read-only so the copy cannot write the live store.
@@ -832,10 +1542,10 @@ test("post: kin cron weight decay survives mixed naive-local and Z timestamps", 
   // the flake's patches are applied to, which is strictly stronger than a dev
   // shell that cannot import kindex at all.
   //
-  // Note this is the mirror of the criterion 2 probe above (around line 272),
-  // which imports sentence_transformers and so must NOT put the package output
-  // on PYTHONPATH: that probe runs in the dev shell, whose propagated closure
-  // is the only place sentence_transformers resolves.
+  // Note this is the mirror of the criterion 2 probe above, which imports
+  // sentence_transformers and so must NOT put the package output on PYTHONPATH:
+  // that probe runs in the dev shell, whose propagated closure is the only
+  // place sentence_transformers resolves.
   // The snippet must THROW on any exception: no try/except, so a
   // TypeError from the unpatched comparison path exits non-zero rather than
   // being swallowed into a fake pass. It is written to a file (not `-c`) so
@@ -878,6 +1588,7 @@ print(store.apply_weight_decay())
     "criterion 13: apply_weight_decay() returned 0 on the fixture store, so no "
     + `node was decayed and the maintenance pass is not proven to work `
     + `(stdout: ${JSON.stringify(out)})`)
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
 })
 
 test("post: graph hygiene archives a low-weight orphan carrying a UTC timestamp", async () => {
@@ -896,11 +1607,16 @@ test("post: graph hygiene archives a low-weight orphan carrying a UTC timestamp"
   // constructed on a `.backup` COPY only: an orphan (all edges deleted) with
   // weight 0.05 (below the weight < 0.15 guard) carrying a real Z-stamped
   // updated_at. The live store is opened read-only and never mutated.
+  //
+  // POST only, NOT merge-gated: _graph_hygiene is pure timestamp/weight
+  // arithmetic on nodes and edges — it loads no embedding model and reads no
+  // vec_meta, and the fixture is a copy of the CURRENT (pre-migration) store,
+  // so it needs no local embedding provider.
   postGate()
 
   // (1) A unique directory under the opencode temp area holds the copy, so the
   // Store's data_dir override can never resolve back to the live store.
-  const dir = await mkdtemp(join(process.env.TMPDIR || "/tmp", "opencode", "kindex-hygiene-tz-"))
+  const dir = await mkdtemp(join(TMP, "opencode", "kindex-hygiene-tz-"))
   const copy = join(dir, "kindex.db")
   // Consistent online snapshot via sqlite3's `.backup`, source opened read-only.
   try {
@@ -995,4 +1711,5 @@ print(kindex.daemon._graph_hygiene(store))
     + `store, expected >= 1: the low-weight Z-stamped orphan ${zId} `
     + `(updated_at ${zStamp}) was not archived, so the stale-orphan archival `
     + `path is not proven to tolerate the mixed formats (result: ${out})`)
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
 })
