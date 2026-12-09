@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Nightly kindex maintenance: accept pending capture candidates, then run
+# kin cron (dream dedup + prune expired + decay + hygiene).
+# Installed as the com.kindex.nightly launchd job.
+set -uo pipefail
+
+export PATH="/Users/shawn/.local/bin:/Users/shawn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+CONFIG="/Users/shawn/.config/kindex/opencode.yaml"
+LOG="/Users/shawn/.local/state/kindex/nightly.log"
+
+ts() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+
+echo "$(ts) === nightly start ===" >> "$LOG"
+
+# 1. Accept pending capture candidates. kin enforces title-collision and
+#    contradiction guards itself; per-candidate failures are logged and skipped.
+accepted=0; failed=0
+while IFS= read -r id; do
+  [ -z "$id" ] && continue
+  token=$(kin candidate show "$id" --json --config "$CONFIG" 2>/dev/null | jq -r '.review_token // empty')
+  if [ -z "$token" ]; then
+    echo "$(ts) skip $id: no review token" >> "$LOG"; failed=$((failed+1)); continue
+  fi
+  if kin candidate accept "$id" --review-token "$token" --by "nightly-cron" --method "batch-review" --config "$CONFIG" >> "$LOG" 2>&1; then
+    accepted=$((accepted+1))
+  else
+    echo "$(ts) reject/conflict $id" >> "$LOG"; failed=$((failed+1))
+  fi
+done < <(kin candidate list --status pending --json --config "$CONFIG" 2>/dev/null | jq -r '.[].id')
+
+echo "$(ts) accepted=$accepted failed=$failed" >> "$LOG"
+
+# 2. Maintenance: dream dedup, prune expired, decay, orphan hygiene, watches.
+kin cron --config "$CONFIG" >> "$LOG" 2>&1
+
+echo "$(ts) === nightly end ===" >> "$LOG"
