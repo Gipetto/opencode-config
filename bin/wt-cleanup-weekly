@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Weekly worktree cleanup: runs the wt-cleanup agent headless, appends a clean
+# report to a running log, and opens it in TextEdit when items need attention.
+# Installed as the com.wt.cleanup launchd job (Sunday 04:00).
+set -uo pipefail
+export PATH="/Users/shawn/.local/bin:/Users/shawn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+STATE_DIR="/Users/shawn/.local/state/opencode"
+mkdir -p "$STATE_DIR"
+LOG="$STATE_DIR/wt-cleanup.log"
+REPORT="$STATE_DIR/wt-cleanup-report.md"
+ts() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+
+echo "$(ts) === wt-cleanup start ===" >> "$LOG"
+OUT="$(opencode run --agent wt-cleanup --auto --archived --title "wt-cleanup $(ts)" \
+  "Perform the weekly worktree cleanup now across all repositories under /Users/shawn/Projects." 2>&1)"
+echo "$OUT" >> "$LOG"
+
+# Append a readable (ANSI-stripped) report to the running log.
+CLEAN="$(printf '%s\n' "$OUT" | tr -d '\r' | sed -E 's/\x1b\[[0-9;?]*[ -/]*[@-~]//g; s/\x1b\][^\x07]*\x07//g')"
+{
+  echo ""
+  echo "==================== $(ts) ===================="
+  printf '%s\n' "$CLEAN"
+} >> "$REPORT"
+
+n="$(printf '%s\n' "$OUT" | grep -oE 'NEEDS_ATTENTION=[0-9]+' | tail -1 | cut -d= -f2)"
+n="${n:-0}"
+echo "$(ts) needs_attention=$n report=$REPORT" >> "$LOG"
+if [ "$n" -gt 0 ] 2>/dev/null; then
+  /usr/bin/open -a TextEdit "$REPORT"
+fi
+echo "$(ts) === wt-cleanup end ===" >> "$LOG"
