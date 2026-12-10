@@ -73,7 +73,9 @@ keep (a field, log line, disclosure, branch) is a failure, not a fix.
 
 ## Code and tests
 
-- No comments or docstrings unless asked.
+- Comments record important, non-obvious decisions only: why this approach,
+  a constraint, or a trap for the next reader. Never write a comment that
+  restates what the code does.
 - Preserve existing code style and conventions.
 - When something fails, state what failed and why, not what you were trying to do.
 - Tests belong to the test agent. Any other agent that runs tests runs only
@@ -112,6 +114,11 @@ only when a specific symbol needs depth.
 ## Workers
 
 Every agent except orchestrator and plan is a worker. Workers do not delegate.
+
+Step limits (one step is one model turn): scout 12; plan, verify, critic,
+refute 20; implement 25; test 30; review 35. Plan your work to finish and
+report inside your limit; if it will not fit, report what you covered and what
+remains rather than stopping mid-task.
 If your context compacts, stop and return what you have plus what you did not
 cover. Respect your report cap (default ~500 tokens): findings with
 `path:line`, never file contents or raw output. Report only actions you
