@@ -174,16 +174,19 @@ committed deliberately, not automatically.
 
 This repo is a Nix flake that vendors the agent tooling. Layout:
 
-- `flake.nix` — pins and builds all eight packages: `kindex` (bin `kin`),
-  `kindex-mcp` (same derivation, bin `kin-mcp`), `gitnexus`, `sim`,
-  `advocate`, `meditate`, `pact`, `signet-eval`.
+- `flake.nix` — pins and builds nine packages: `kindex` (bin `kin`),
+  `kindex-mcp` (same derivation, bin `kin-mcp`), `kin-embed`, `gitnexus`,
+  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`. Two further
+  launchers, `opencoded` and `oc`, wrap a pre-installed `opencode` binary
+  and are not flake packages.
 - `patches/` — patches applied to vendored builds (e.g. the kindex
   provider-default wrapper patch).
 - `bin/` — one launcher script per command. Each launcher resolves its own
-  real path (so it works via a `~/.local/bin` symlink), builds from this
-  repo's flake (`nix build --no-link --print-out-paths "$REPO#<pkg>"`), and
-  execs the binary.
-- `install.sh` — symlinks the eight launchers into `~/.local/bin`.
+  real path (so it works via a `~/.local/bin` symlink) and execs its binary;
+  the launchers that wrap a flake package build it first from this repo's
+  flake (`nix build --no-link --print-out-paths "$REPO#<pkg>"`).
+- `tools/` — python helpers built by the flake (`kin-embed.py`).
+- `install.sh` — symlinks the eleven launchers into `~/.local/bin`.
   Idempotent; safe to re-run.
 
 `patches/kindex-wrapper-provider-default.patch` repoints kindex's config
@@ -207,9 +210,10 @@ effect there — a `LOCAL_LLM_BASE_URL` patch is tracked as deferred.
 
 `~/.local/bin` must be on `PATH`: `opencode.json` launches `kin-mcp` and
 `gitnexus` as bare commands, so they must resolve through those symlinks.
-`nix` must also be on `PATH` (every launcher calls `nix build`); on this
-machine it lives at `/nix/var/nix/profiles/default/bin`, not
-`~/.nix-profile/bin`.
+`nix` must also be on `PATH` (the launchers that wrap a flake package call
+`nix build`; `opencoded` and `oc` exec a pre-installed `opencode` binary and
+build nothing); on this machine it lives at `/nix/var/nix/profiles/default/bin`,
+not `~/.nix-profile/bin`.
 
 On a fresh machine:
 
@@ -221,8 +225,8 @@ git clone <this repo> ~/.config/opencode
 Make sure `~/.local/bin` is on `PATH` in your shell profile, then verify
 with `kin --version` and `gitnexus --version` outside any devshell.
 
-To uninstall, remove the eight symlinks:
-`rm ~/.local/bin/{kin,kin-mcp,gitnexus,sim,advocate,meditate,pact,signet-eval}`.
+To uninstall, remove the eleven symlinks:
+`rm ~/.local/bin/{kin,kin-mcp,kin-embed,gitnexus,sim,advocate,meditate,pact,signet-eval,opencoded,oc}`.
 
 To refresh a pin:
 
@@ -244,6 +248,86 @@ To refresh a pin:
 Then rebuild (`nix build '.#<pkg>'`) and re-run `./install.sh`. All fetches
 — flake inputs and the in-derivation GitNexus recipe alike — go over public
 HTTPS; none requires SSH access.
+
+## Local embeddings
+
+kindex can compute its own vectors with the `local` embedding provider, so
+semantic search needs no Voyage or OpenAI key. The `local` provider calls
+`sentence-transformers` inside kindex's own python process; `kindex-pkg`
+already ships that dependency. kindex never downloads the model itself, and
+it loads it by name with `local_files_only=True`, so the model must already be
+in the Hugging Face cache. `kin-embed` does that one step, and resets a store
+whose vectors were built by a different model.
+
+Add this block to `~/.config/kindex/kin.yaml` and to
+`~/.config/kindex/opencode.yaml`. This repo does not manage those files;
+`kin-embed fetch` prints the same block and never edits them.
+
+```yaml
+embedding:
+  provider: local
+  model: Qwen/Qwen3-Embedding-0.6B
+  dimensions: 1024
+  strategy: single
+```
+
+Prerequisite: the flake and experimental Nix CLI must be enabled, since every
+launcher and every step below runs `nix build`; on a stock Nix install these
+commands fail until `nix-command` and `flakes` are turned on.
+
+Steps, in order:
+
+1. `./install.sh`. The first `kin` run builds the new closure, which is the
+   slow step.
+2. `kin-embed fetch`. This downloads `Qwen/Qwen3-Embedding-0.6B` into the
+   Hugging Face cache on the default branch, with no pinned revision, so the
+   `main` ref that kindex resolves exists. Safe to re-run.
+3. Add the `embedding:` block above to BOTH `~/.config/kindex/kin.yaml` and
+   `~/.config/kindex/opencode.yaml`, with the same block text in each. The
+   nightly runs `kin cron --config ~/.config/kindex/opencode.yaml`
+   (`bin/kindex-nightly:9,35`) and `--config` bypasses config layering, so a
+   profile file does not inherit the global `kin.yaml`. Edit only one and the
+   nightly keeps the other's provider.
+4. Stop every kindex process: `kin-mcp`, the daemon, and agent sessions. Then,
+   for each database that already has vectors, run `kin-embed reset` on it, for
+   example `kin-embed reset ~/.kindex/kindex.db`. Run it once per profile
+   `data_dir` as well. Each run prints the stored fingerprint, takes a backup
+   next to the database, and drops only the derived vector tables; it exits 0
+   without changing anything when a database has no vector tables at all.
+   Run this only after step 3: a reset while the config still names the old
+   provider restarts kindex and rebuilds the vector index under that old
+   identity, so the later config edit then produces exactly the fingerprint
+   mismatch this tool exists to avoid.
+5. `kin embed reindex -v`. Re-embedding a few thousand nodes takes minutes.
+   Semantic search is unavailable while it runs; keyword search still works.
+6. Verify: `kin embed plan --stale` reports 0 nodes, and a `kin search` for a
+   node you know returns that node.
+7. Run `kin cron` once against a `.backup` copy of a store before letting the
+   nightly run it against the live one. This branch carries the timezone patch
+   that lets `kin cron` complete; earlier nightlies aborted before pruning, so
+   the first successful run rewrites node weights and archives low-weight
+   orphans in bulk.
+
+`kin-embed reset` refuses to run while another connection holds the database
+open, and it also reports a live `kin-mcp` process as a refusal reason. The
+refusal happens before the backup and before any drop.
+
+Disk cost: about 1.2 GB for the model cache in the Hugging Face cache
+directory, and about 2.3 GB for the torch closure in the Nix store. The torch
+closure is shared between `kindex` and `kin-embed`.
+
+The nightly launchd job must keep using the default Hugging Face cache: set no
+`HF_HOME` override anywhere, including `launchd/com.kindex.nightly.plist`.
+Otherwise the nightly resolves a different cache than `kin-embed fetch` writes
+and needs network.
+
+To undo: stop kindex, restore the backup that `kin-embed reset` printed, AND
+revert the `embedding:` block in BOTH `~/.config/kindex/kin.yaml` and
+`~/.config/kindex/opencode.yaml` (remove it, or set the old provider back) so
+the two files match again. Revert only one and the nightly still runs the other
+under `--config`, which bypasses layering. Do only one of the two steps and the
+store's vectors and its stored fingerprint disagree, which makes kindex disable
+vector search and print "Embedding fingerprint mismatch".
 
 ## Makefile
 

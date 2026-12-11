@@ -30,3 +30,6 @@ skills/common-footguns
 # Build results from `nix build`
 result
 result-*/
+
+# Locally vendored model weights, gitignored and never committed.
+vendor/
