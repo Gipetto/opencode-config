@@ -21,17 +21,17 @@
     "kindex": {
       "flake": false,
       "locked": {
-        "lastModified": 1794540597,
-        "narHash": "sha256-YFz40Ddxkm3UV4dPvlbbhEXcO8sFsaG6DxE/50P1rmk=",
+        "lastModified": 1797349086,
+        "narHash": "sha256-G+pigFwiBhqqJNgZTtY4ULcD3Z47pWi31LDZOwvuHdc=",
         "owner": "wandercom",
         "repo": "kindex",
-        "rev": "528566c60ab4c0c991b21af0800c6f8c8e4a0f8e",
+        "rev": "cab3d9e216cd979c8c9c295d6ad141a724240d16",
         "type": "github"
       },
       "original": {
         "owner": "wandercom",
         "repo": "kindex",
-        "rev": "528566c60ab4c0c991b21af0800c6f8c8e4a0f8e",
+        "rev": "cab3d9e216cd979c8c9c295d6ad141a724240d16",
         "type": "github"
       }
     },

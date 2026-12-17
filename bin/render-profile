@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROFILE="${PROFILE:-single}"
+PROFILE="${PROFILE:-single-h}"
 SRC="$REPO/profiles.yaml"
 OUT="$REPO/opencode.profile.local.json"
 

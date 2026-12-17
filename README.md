@@ -16,17 +16,19 @@ it. Reports and PRs say so instead of claiming independent verification.
 ## Models
 
 The `omlx` provider (OpenAI-compatible, local) defines Qwen 3.8 and Qwen 3.6
-MLX variants at 4/6/8-bit quantizations, 32k–150k context. Every agent pins
-the same model: `omlx/Qwen3.8-Flash-Next-oQ4e-mtp`. `default_agent` is
-`orchestrator` and `subagent_depth` is 1, so subagents do not spawn further
-subagents.
+MLX variants at 4/6/8-bit quantizations, 32k–150k context. The primary model
+is `omlx/Qwen3.8-Flash-Next-oQ4h-mtp`; `single-h` and `single-e` are the two
+single-model profiles, for oQ4h and oQ4e respectively. `opencode.json`'s
+top-level `model` is the fallback used when a profile sets no `model:` key.
+`default_agent` is `orchestrator` and `subagent_depth` is 1, so subagents do
+not spawn further subagents.
 
 `profiles.yaml` maps agents to models per profile. `PROFILE=split make render`
 writes the gitignored `opencode.profile.local.json` and reloads the server;
 `bin/opencoded` points `OPENCODE_CONFIG` at that file. Agent frontmatter is
 applied after it, so a `model:` line there wins over the profile; the agent
 files keep theirs commented out. Without the rendered file, every agent runs
-the default `model` with no variant, so render `single` at minimum. A profile can also
+the default `model` with no variant, so render `single-h` at minimum. A profile can also
 set the default `model` and built-in agents such as `compaction`; `qwen4`
 moves all of them to Qwen4 35B.
 

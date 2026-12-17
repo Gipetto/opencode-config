@@ -77,6 +77,12 @@ permissions:
     resource: "rg *"
     effect: allow
   - action: shell
+    resource: "node --test *"
+    effect: allow
+  - action: shell
+    resource: "yq *"
+    effect: allow
+  - action: shell
     resource: "gh *"
     effect: deny
   - action: shell
