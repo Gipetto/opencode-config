@@ -524,7 +524,7 @@ export const flushStoredJournal = async ({ store, sessionID, options, runKin, no
   let attempted = 0
   for (const item of journal.messages) {
     for (const chunk of item.chunks) {
-      if (attempted >= maxChunks) return { attempted, failed: false }
+      if (attempted >= maxChunks) return { attempted, failed: false, incomplete: true }
       if (chunk.state !== "pending") continue
       if (respectBackoff && chunk.nextAttemptAt > now) continue
       // Checked before any mutation, so a deferral needs no extra write: the
@@ -573,8 +573,13 @@ export const drainStoredJournals = async ({ store, options, runKin, enqueue, qui
   const journals = (await store.list({ includeLive: true })).sort((a, b) => a.mtimeMs - b.mtimeMs)
   let attempted = 0
   let drained = 0
+  let incomplete = false
   for (const { sessionID } of journals) {
-    if (attempted >= limit || shouldStop()) break
+    if (shouldStop()) break
+    if (attempted >= limit) {
+      incomplete = true
+      break
+    }
     if (skip && skip.has(sessionID)) continue
     const journal = await store.read(sessionID)
     if (!journal) continue
@@ -586,13 +591,15 @@ export const drainStoredJournals = async ({ store, options, runKin, enqueue, qui
     }))
     attempted += result.attempted
     if (result.attempted > 0) drained++
-    if (result.deferred) break
-    if (result.failed || result.skipped) break
+    if (result.deferred || result.failed || result.skipped || result.incomplete) {
+      incomplete = true
+      break
+    }
   }
   if (attempted > 0) {
     console.warn(`${stamp()} journal drain attempted ${attempted} chunk(s) across ${drained} journal(s)`)
   }
-  return { attempted }
+  return { attempted, drained, incomplete }
 }
 
 const run = async (bin, args, input, timeoutMs, cwd, env) => {
@@ -729,10 +736,13 @@ export default Plugin.define({
       const messages = await serialize(sessionID)
       const journal = await store.read(sessionID)
       if (needsFlush(messages, journal, opt)) {
-        await capture(sessionID, false, undefined, "idle flush")
+        const result = await capture(sessionID, false, undefined, "idle flush")
+        await markCaptured(sessionID, messages)
+        return Boolean(result && result.deferred)
       }
       else note("idle gate closed", sessionID)
       await markCaptured(sessionID, messages)
+      return false
     }
     const persistIdleSession = async (sessionID) => {
       try {
@@ -749,23 +759,30 @@ export default Plugin.define({
       if (disposed) return
       const sessions = [...pendingIdle]
       pendingIdle.clear()
+      let captureDeferred = false
       for (const sessionID of sessions) {
         if (disposed) return
         try {
-          await captureIdleSession(sessionID)
+          if (await captureIdleSession(sessionID)) captureDeferred = true
         } catch (error) {
           console.error(stamp(), "debounced idle flush failed", sessionID, error)
         }
       }
+      let drainIncomplete = false
       try {
-        await drainStoredJournals({
+        const drain = await drainStoredJournals({
           store, options: opt, runKin: kinAttempt, enqueue,
           quietCheck: machineQuiet, skip: new Set(sessions),
           shouldStop: () => disposed || activeSignal.aborted,
         })
+        drainIncomplete = Boolean(drain && drain.incomplete)
       } catch (error) {
         console.error(stamp(), "journal drain failed", error)
       }
+      // The idle timer is armed only by idle events, so a pass that leaves work
+      // behind must re-arm it: a machine that goes quiet afterwards would never
+      // get another event to continue the backlog.
+      if ((captureDeferred || drainIncomplete) && !disposed && !activeSignal.aborted) armIdleFlush()
     }
     // Re-check the shared heartbeat on EVERY fire: if any location idled more
     // recently than the cooldown, re-arm for the remaining time instead of

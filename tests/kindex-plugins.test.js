@@ -6196,3 +6196,103 @@ test("A14 the journal drain reports what it attempted", async () => {
   assert.equal(parkedWarns.length, 0,
     `criterion A14: a drain pass that attempted nothing must write no summary line at all — a line that also appears on an empty run cannot serve as the "something happened" signal (warn lines=${JSON.stringify(parkedWarns)})`)
 })
+
+test("A15 a drain that stops early re-arms the idle timer", async () => {
+  // Regression this catches: the idle timer is armed from exactly one place, the
+  // session.execution.succeeded handler, and flushPendingIdle never re-arms it. So one idle
+  // event buys exactly one capture pass, whether that pass drained everything, stopped at
+  // its maxChunks budget, or deferred because the machine got busy. With 6 due chunks and
+  // maxChunks 2 the backlog needs 3 passes to clear, and a machine left alone overnight
+  // produces one idle event. Falsifier: after ONE pushed idle event, fewer than all 6
+  // foreign chunks ever reach kin — the first pass stops at its 2-chunk budget and nothing
+  // re-arms the timer, so the remaining 4 wait for an idle event that never comes. Today
+  // the first premise passes and the criterion assert goes red at 2 of 6.
+  //
+  // Premise guards: exactly one event is ever pushed (the feed is the only event channel),
+  // and the fixture's ctx.session.context throws for any sessionID other than its own, so a
+  // drain that tried to read a live foreign session would spawn nothing at all. The foreign
+  // bodies can therefore only arrive via the drain, and only after the single event.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-drain-a15-state-"))
+  const directory = join(root, "drain-a15-proj")
+  const ownSession = "drain-a15-own"
+  const workspaceID = "ws-drain-a15"
+  const ownMessage = "drain a15 own session idle capture, distinct from every foreign chunk body"
+  let fixture = null
+  try {
+    const store = createJournalStore(stateRoot, directory)
+    const foreignJournals = []
+    for (const sessionID of ["drain-a15-foreign-a", "drain-a15-foreign-b"]) {
+      foreignJournals.push(await foreignJournal(store, sessionID, sessionID, 3))
+    }
+    const foreignBodies = foreignJournals.flatMap((seeded) => seeded.bodies)
+    assert.ok(await waitFor(async () => (await store.list({ includeLive: true })).length === 2, 100, 5),
+      `criterion A15 premise: both seeded foreign journals must be listable in ${store.dir}, or the drain can attempt nothing`)
+
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=a15",
+      stateRoot, directory, workspaceID, sessionID: ownSession,
+      messages: [userMessage("u1", ownMessage)],
+      idleCooldownMs: 60,
+      extraOptions: { maxChunks: 2 },
+    })
+    // The one and only idle event this test ever produces.
+    fixture.feed.push(idleEvent(ownSession, directory, workspaceID))
+
+    // Premise: the single event's first pass really ran — foreign chunks reached kin —
+    // otherwise a silent zero below would look like the early-stop bug.
+    const firstPass = await waitFor(async () => kinCallsFor(fixture.spawned, foreignBodies).length >= 1, 3_000, 10)
+    assert.equal(firstPass, true,
+      `criterion A15 premise: the single idle event must at least start a drain pass that attempts foreign chunks, or the count below proves nothing (foreign kin calls=${kinCallsFor(fixture.spawned, foreignBodies).length}, all spawns=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+
+    // One event only: the feed.push above is the sole event this test produces, and the
+    // foreign bodies can only arrive via the drain — the fixture session's own capture
+    // carries ownMessage and nothing else. Pinning it at one also catches a re-arm that
+    // re-ran the live-session capture instead of continuing the drain.
+    assert.equal(kinCallsFor(fixture.spawned, [ownMessage]).length, 1,
+      `criterion A15 premise: exactly one idle event must produce exactly one own-session capture — a second one means something re-ran the live capture rather than the drain (own kin calls=${kinCallsFor(fixture.spawned, [ownMessage]).length})`)
+
+    // The criterion: with no further event, the early-stopping pass must have re-armed the
+    // timer so successive quiet windows continue the drain until all 6 chunks are attempted.
+    const drained = await waitFor(async () => kinCallsFor(fixture.spawned, foreignBodies).length >= 6, 3_000, 10)
+    assert.equal(drained, true,
+      `criterion A15: a drain pass that stops at its maxChunks budget must re-arm the idle timer so the next quiet window continues the drain without any new idle event — with one idle event buying one pass, only maxChunks (2) chunks are ever attempted and the other 4 wait for an idle event a quiet machine never produces (foreign kin calls=${kinCallsFor(fixture.spawned, foreignBodies).length} of ${foreignBodies.length})`)
+    assert.equal(kinCallsFor(fixture.spawned, foreignBodies).length, 6,
+      `criterion A15: exactly the 6 seeded foreign chunks may reach kin on this one event (foreign kin calls=${kinCallsFor(fixture.spawned, foreignBodies).length})`)
+
+    // Case 2 — the last journal in the backlog exhausts the budget. The drain's
+    // incomplete flag is set by a top-of-loop budget check, which needs a NEXT journal
+    // to iterate onto. With one journal holding 5 due chunks and limit 2, that journal
+    // is the only one the loop examines: flushStoredJournal stops because attempted
+    // reached its maxChunks, the loop then ends normally, and an implementation whose
+    // only incomplete signal is the top-of-loop check reports incomplete false.
+    // Falsifier: result.incomplete === false here — the pass that exhausted the budget
+    // on the last journal does not re-arm, so as a backlog drains down to one journal
+    // (the normal case) its remaining chunks wait for an idle event a quiet machine
+    // never produces. Direct requireDrain call: runKin is injected, so no fixture and no
+    // spawn fake; the result object is the channel the idle flush reads.
+    const singleRoot = await mkdtemp(join(tempRoot, "kindex-a15-single-state-"))
+    const singleStore = createJournalStore(singleRoot, "/repo-a15-single")
+    await foreignJournal(singleStore, "drain-a15-single", "drain-a15-single", 5)
+    let singleResult
+    try {
+      assert.ok(await waitFor(async () => (await singleStore.list({ includeLive: true })).length === 1, 100, 5),
+        `criterion A15 premise: the single seeded journal must be listable in ${singleStore.dir}, or the drain can attempt nothing`)
+      singleResult = await requireDrain()({
+        store: singleStore, options: DRAIN_OPTIONS,
+        runKin: async () => ({ status: "success", stdout: "# Kindex: staged 1", exit: 0, durationMs: 10, staged: 1 }),
+        enqueue: (_id, task) => task(),
+        limit: 2,
+      })
+    } finally {
+      resetKinLockForTests()
+    }
+    assert.equal(singleResult.attempted, 2,
+      `criterion A15 premise: the single-journal pass must attempt exactly its 2-chunk budget, or the incomplete flag below is not a budget-exhaustion signal (attempted=${singleResult.attempted})`)
+    assert.equal(singleResult.incomplete, true,
+      `criterion A15: when the last journal in the backlog exhausts the pass budget, drainStoredJournals must still report incomplete: true so the pass re-arms — an implementation that only sets incomplete at the top of the loop misses this, and the remaining chunks wait for an idle event that a quiet machine never produces (attempted=${singleResult.attempted}, incomplete=${singleResult.incomplete})`)
+  } finally {
+    try { await fixture?.cleanup() } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
