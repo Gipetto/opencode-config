@@ -21,7 +21,9 @@ Registered in opencode.json with options:
   "captureOnIdle": true,
   "captureOnCompact": false,
   "idleCooldownMs": 900000,
-  "maxFlushChunks": 8,
+  "primeTokens": 1500,
+  "maxFlushChunks": 16,
+  "toolOutputChars": 400,
   "maxChunks": 64,
   "abandonAfterChunks": 2000
 }]
@@ -39,7 +41,9 @@ Registered in opencode.json with options:
   model, and running it during a session competes with the agents for the one
   server and evicts the main model's prefix cache. The cooldown is
   machine-wide: every location shares one `.last-idle` heartbeat under the
-  state root. `captureOnCompact: false`, so compaction injects memory but does
+  state root. A capture pass also re-checks that heartbeat between kin calls
+  and stops early, without penalising the chunks it did not reach, as soon as
+  the machine stops being quiet. `captureOnCompact: false`, so compaction injects memory but does
   not capture; chunks left pending are picked up by the next idle flush or
   sweep. Subagent sessions are captured by the idle path and by deletion.
 
@@ -47,12 +51,12 @@ Registered in opencode.json with options:
 
 | Trigger | Action |
 | --- | --- |
-| `context` hook (first time per session) | `kin prime --for hook --tokens 500` (5s timeout); stdout appended to the system prompt. Disable with `prime: false` |
+| `context` hook (first time per session) | `kin prime --for hook --tokens 1500` (5s timeout); stdout appended to the system prompt. Disable with `prime: false` |
 | `compaction` hook | `kin context --topic <first user message> --level summarized --tokens 800 --format raw` (8s timeout), pushed as a "Durable project memory from Kindex" block. With the deployed `captureOnCompact: false` it performs no capture; when capture is enabled it runs first, bounded to `interactiveLockWaitMs` and skipping on lock contention |
-| `session.execution.succeeded` event | Gated capture of older turns, excluding the last 2 user turns (up to 8 chunks, 120s each) — see the flush gate. With `idleCooldownMs` > 0 the capture is deferred behind a machine-wide cooldown: each location-matched idle writes a shared `.last-idle` heartbeat under the state root, and the local timer fires only after no location has seen an idle for the full window. OpenCode 2.4.5 never emits `session.idle`; the `session.idle` handler is dead. |
+| `session.execution.succeeded` event | Gated capture of older turns, excluding the last 2 user turns (up to `maxChunks` chunks at `chunkTimeoutMs` each — 64 and 240s as deployed) — see the flush gate. With `idleCooldownMs` > 0 the capture is deferred behind a machine-wide cooldown: each location-matched idle writes a shared `.last-idle` heartbeat under the state root, and the local timer fires only after no location has seen an idle for the full window. The capture pass re-checks that heartbeat between kin calls and stops early if the machine stops being quiet, leaving the chunks it did not reach unpenalised. OpenCode 2.4.5 never emits `session.idle`; the `session.idle` handler is dead. |
 | `session.deleted` event | Drains the stored journal via `kin compact-hook`; the journal file is removed only if the drain succeeds |
 | `session.compaction.ended` event | Logged in debug mode only |
-| Plugin startup | Sweeps stale journals left by other processes: up to 50, oldest first; journals older than 12h also capture recent turns |
+| Plugin startup | Sweeps stale journals left by other processes: up to 50, oldest first; journals older than 12h also capture recent turns, exempt from the quiet gate because this is the last chance to capture them, while journals under 12h go through the quiet gate and defer like any other background capture |
 
 Events are processed only when their directory and workspace match the
 configured location. Captures are serialized per session through an internal
@@ -209,3 +213,15 @@ seconds of model time and 34 seconds of wall time, which is why
   crosses the gate, on a session deletion, or on a restart. Accepted
   deliberately — counting unattempted chunks toward the gate would let freshly
   persisted content trigger capture instead of waiting for the size gate.
+- **`toolOutputChars` is effectively write-once.** A journal item's dedup key is
+  message id plus a hash of the serialized text, so lowering the cap re-keys every
+  message whose tool output was longer than the new value. The plugin cannot tell
+  "same message, rendered differently" from "new message", so it re-captures them.
+  Deploying the 400-char cap re-captured 55 messages: both copies went to kin, 21
+  minutes of avoidable model time, and 249 duplicate candidates in the review queue
+  (measured 2026-12-17 across 75 journals). The re-captured population grows with
+  journal history, so the same edit costs more the later it is made. kin does not
+  deduplicate staged candidates — three identical passes into one store staged 15
+  candidates carrying 15 distinct `payload_digest` values, because the model rewrites
+  each candidate slightly differently on every call — so the duplicates arrive as
+  near-duplicates needing human triage, not identical rows that could be collapsed.

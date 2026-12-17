@@ -20,6 +20,7 @@ await writeFile(process.env.KINDEX_POLICY_PATH, "policy one")
 
 const [{
   serializeMessage, messageKey, needsFlush, createJournalStore, flushJournal, flushStoredJournal,
+  chunkText,
 }, { default: memoryPlugin }] = await Promise.all([
   import("../plugins/kindex-compaction/index.js"),
   import("../plugins/kindex-memory/index.js"),
@@ -4843,6 +4844,456 @@ test("the startup sweep still drains a journal whose only chunk is in backoff", 
     try {
       await cleanup?.()
     } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// ── capture cost: toolOutputChars wiring ──────────────────────────────────────
+// Measured 2026-12-16: one kin compact-hook call costs 13-20s and that cost is FLAT
+// against payload size (3400 chars 19.6s, 6800 16.2s, 13600 12.6s). Chunk COUNT is the
+// only cost driver, so unbounded tool output is pure multiplied cost. toolOutputChars was
+// declared in DEFAULTS and documented but never read, so every serializeMessage call site
+// ran with toolCap = Infinity.
+
+const toolMessage = (body) => ({
+  id: "a-toolcap", type: "assistant", content: [
+    { type: "text", text: "reading the log" },
+    { type: "tool", name: "read", state: {
+      status: "completed", input: { path: "/var/log/app.log" },
+      content: [{ type: "text", text: body }],
+    } },
+  ],
+})
+
+test("toolOutputChars bounds the completed tool result that reaches a chunk", async () => {
+  const store = createJournalStore(sharedStateHome, "/repo-toolcap-flush")
+  const body = "TOOLBODY-".repeat(900)
+  const handed = []
+  await flushJournal({
+    store, sessionID: "toolcap-flush-session", messages: [toolMessage(body)],
+    options: { ...options, chunkChars: 20000, maxFlushChunks: 4, toolOutputChars: 400 },
+    includeRecent: true,
+    runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+  })
+  assert.ok(handed.length > 0, "premise: the capture must reach kin")
+  const sent = handed.join("\n")
+  const line = sent.split("\n").find((item) => item.startsWith("[Tool result]:"))
+  assert.ok(line, "the tool result must still be captured, only shorter")
+  assert.equal(line.length, "[Tool result]:".length + 1 + 400,
+    `the tool result body must be exactly toolOutputChars long, got ${line.length - 15}`)
+  assert.equal(sent.includes(body), false, "the full tool output must not be sent to kin")
+  // keep-properties: the cap applies to the result body and nothing else.
+  assert.ok(sent.includes("[Assistant]: reading the log"), "assistant text must survive the cap")
+  assert.ok(sent.includes("[Tool call]: read("), "the tool call and its input must survive the cap")
+})
+
+test("the size gate scores the capped tool result instead of tripping on tool noise", async () => {
+  const body = "X".repeat(50000)
+  const messages = [toolMessage(body)]
+  const journal = { version: 1, messages: [] }
+  const gate = { ...options, minCaptureChars: 6000 }
+  // Premise: uncapped, this single message is 50k chars and trips the 6000-char gate.
+  assert.equal(needsFlush(messages, journal, gate), true,
+    "premise: without the cap one tool result trips the gate on tool noise alone")
+  // Capped at 400 the same message is ~460 chars, well under the gate.
+  assert.equal(needsFlush(messages, journal, { ...gate, toolOutputChars: 400 }), false,
+    "a capped tool result must not trip the size gate")
+})
+
+test("the idle watermark still matches its own key when tool output is capped", async () => {
+  // flushJournal stores messageKey(message, text) and markCaptured recomputes it to decide
+  // what is already captured. If the two serialize with different caps the keys diverge and
+  // the message is never marked captured: it keeps counting toward the gate and is re-sent
+  // on every window, forever. Red if only one of the two sites honours toolOutputChars.
+  const projectDirectory = join(root, "toolcap-wm-proj")
+  const stateHome = await mkdtemp(join(tempRoot, "toolcap-wm-"))
+  const body = "TOOLBODY-".repeat(900)
+  const spawned = spawnRecorder("staged", 0)
+  const ctx = {
+    options: {
+      ...options, chunkChars: 20000, maxFlushChunks: 4, toolOutputChars: 400,
+      minCaptureChars: 0, dropRecentTurns: 0, prime: false, stateRoot: stateHome,
+    },
+    location: { directory: projectDirectory, workspaceID: "ws-toolcap", project: { directory: projectDirectory } },
+    session: {
+      async context() { return [toolMessage(body)] },
+      async hook() {},
+    },
+    event: { subscribe: (opts) => feedWith("toolcap-wm-session", projectDirectory, "ws-toolcap") },
+  }
+  const oldError = console.error
+  console.error = () => {}
+  try {
+    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const store = createJournalStore(stateHome, projectDirectory)
+    assert.ok(await waitFor(async () => {
+      const journal = await store.read("toolcap-wm-session")
+      return journal.messages.length > 0 && journal.messages.every((item) => item.captured)
+    }), "the watermark must mark the captured message; a divergent cap leaves it unmarked")
+    await cleanup?.()
+  } finally {
+    console.error = oldError
+    delete globalThis.Bun
+    resetKinLockForTests()
+  }
+})
+
+test("the deployed capture config pins the tool-output cap", async () => {
+  // Guards one invariant: toolOutputChars is present and positive in the deployed entry.
+  // The original defect was that the option was documented and listed in DEFAULTS but read
+  // by nothing, so it was silently dead. Deleting the key here reproduces that from the other
+  // direction: the cap stops applying in production while every behavioural test that
+  // exercises it passes its own explicit option and stays green.
+  //
+  // Numeric thresholds on chunkChars and maxFlushChunks were removed. They pinned tuning
+  // knobs, not invariants, and the knobs move: chunkChars 12000 was reverted to the plugin
+  // default once measurement showed candidates staged per kin call saturate at 4-6 regardless
+  // of input size, so packing more text into one call captures proportionally less of it.
+  const config = JSON.parse(await readFile(new URL("../opencode.json", import.meta.url), "utf8"))
+  const entry = config.plugin.find((item) => Array.isArray(item) && item[0] === "./plugins/kindex-compaction")
+  assert.ok(entry, "premise: the kindex-compaction plugin entry must exist in opencode.json")
+  const deployed = entry[1]
+  assert.ok("toolOutputChars" in deployed && deployed.toolOutputChars > 0,
+    `toolOutputChars must be present and positive in the deployed entry, got ` +
+    `${JSON.stringify(deployed.toolOutputChars)}. An absent key means the tool-output cap ` +
+    `silently stops applying in production while the unit tests that exercise the cap stay ` +
+    `green, because they pass toolOutputChars themselves.`)
+})
+
+// ── yield between kin calls (ACCEPTANCE.md) ───────────────────────────────────
+// One kin compact-hook child costs ~16s alone and ~27s under load, so a multi-chunk
+// capture pass must be able to stop between calls once the machine gets busy. The
+// gate may only ever act BETWEEN kin calls, and a deferral may not cost a chunk
+// anything: no attempt, no backoff, no lost content.
+
+// Deliberately NOT the shared `options` fixture: chunkChars is small enough that one
+// message splits into several chunks, and maxChunks is the limit the idle path reads,
+// so the pass has more due chunks than it is allowed to spend.
+const YIELD_CHUNK_CHARS = 600
+const YIELD_MAX_CHUNKS = 8
+const yieldOptions = () => ({ ...options, chunkChars: YIELD_CHUNK_CHARS, maxChunks: YIELD_MAX_CHUNKS })
+const yieldPayload = (tag) => `${tag} `.repeat(400)
+const yieldChunks = (payload) => chunkText(serializeMessage(userMessage("u1", payload)),
+  YIELD_CHUNK_CHARS - "session".length - 4)
+
+test("A1 stops the pass between chunks when quietCheck reports the machine busy", async () => {
+  // Regression this catches: flushJournal keeps its single pre-pass quiet check and runs
+  // the whole limit back-to-back. Red if a quietCheck that resolves false returns without
+  // deferred: true, reports failed: true (a deferral is not a capture failure), or keeps
+  // calling runKin after the machine went busy.
+  const store = createJournalStore(sharedStateHome, "/repo-yield-a1")
+  const handed = []
+  const result = await flushJournal({
+    store, sessionID: "yield-a1-session", messages: [userMessage("u1", yieldPayload("yield-a1"))],
+    options: yieldOptions(), includeRecent: false,
+    runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+    quietCheck: async () => handed.length === 0,
+  })
+  assert.equal(result.deferred, true,
+    `criterion A1: a busy machine mid-pass must report deferred: true (got ${JSON.stringify(result.deferred)})`)
+  assert.equal(result.failed, false,
+    "criterion A1: deferring must not be reported as a capture failure")
+  assert.equal(handed.length, 1,
+    `criterion A1: no kin call may start after quietCheck reports the machine busy (runKin calls=${handed.length})`)
+  assert.ok(handed.length < yieldChunks(yieldPayload("yield-a1")).length,
+    "premise: the fixture must leave due chunks the pass did not reach")
+  // The gate must be consulted between calls, not just once before the pass: with no
+  // quietCheck argument today, a first call would never happen either.
+  assert.equal(result.attempted, 1,
+    `criterion A1: the chunk whose call completed must count as attempted (attempted=${result.attempted})`)
+})
+
+test("A2 leaves every unstarted chunk untouched in the persisted journal", async () => {
+  // Regression this catches: the deferral exiting through the failure path or after the
+  // chunk was already marked inflight. An incremented attempts pushes the chunk into
+  // exponential backoff (1000 * 2 ** attempts, capped at an hour) and silently delays
+  // capture; a cleared nextAttemptAt or a written kinDurationMs/kinExit/kinStaged/
+  // lastAttemptAt is the same attempt bookkeeping leaking onto a chunk that never ran.
+  const store = createJournalStore(sharedStateHome, "/repo-yield-a2")
+  const payload = yieldPayload("yield-a2")
+  const seeded = [
+    { body: "already attempted, waiting out its backoff", state: "pending", attempts: 2,
+      nextAttemptAt: Date.now() + 3_600_000, firstSeenAt: Date.now() },
+    { body: "due and quiet, gets its kin call", state: "pending", attempts: 1,
+      nextAttemptAt: 0, firstSeenAt: Date.now() },
+    { body: "due but never started", state: "pending", attempts: 3,
+      nextAttemptAt: 0, firstSeenAt: Date.now() },
+  ]
+  await seedJournal(store, "yield-a2-session", [{
+    key: "yield-a2-key", id: "u-yield-a2", source: "yield a2 backlog", topic: "yield a2",
+    captured: false, chunks: seeded.map((chunk) => ({ ...chunk })),
+  }])
+  const handed = []
+  const result = await flushJournal({
+    store, sessionID: "yield-a2-session", messages: [], options: yieldOptions(), includeRecent: false,
+    runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+    quietCheck: async () => handed.length === 0,
+  })
+  assert.equal(result.deferred, true, "premise: the pass must have deferred")
+  assert.equal(handed.length, 1, "premise: exactly one kin call ran before the deferral")
+
+  const persisted = (await store.read("yield-a2-session")).messages[0].chunks
+  assert.equal(persisted.length, 3, "premise: the deferral must not drop journal entries")
+  const untouched = persisted[2]
+  assert.equal(untouched.state, "pending",
+    `criterion A2: an unstarted chunk must stay pending (found ${untouched.state})`)
+  assert.equal(untouched.attempts, 3,
+    `criterion A2: an unstarted chunk must keep its attempts (found ${untouched.attempts}, expected 3)`)
+  assert.equal(untouched.nextAttemptAt, 0,
+    `criterion A2: an unstarted chunk must keep its nextAttemptAt (found ${untouched.nextAttemptAt})`)
+  for (const field of ["kinDurationMs", "kinExit", "kinStaged", "lastAttemptAt"]) {
+    assert.ok(!(field in untouched),
+      `criterion A2: an unstarted chunk must gain no ${field} field (found ${JSON.stringify(untouched[field])})`)
+  }
+  // keep-property: the chunk that DID get its kin call keeps the attempt record it earned.
+  assert.equal(persisted[1].attempts, 2,
+    "keep-property: the chunk that completed its kin call must still record the attempt")
+  // keep-property: a chunk in backoff is still not attempted, and the deferral must not
+  // have spent its backoff window for it.
+  assert.equal(persisted[0].attempts, 2,
+    "keep-property: a chunk waiting out its backoff must not be attempted by a deferred pass")
+})
+
+test("A3 never interrupts an in-flight kin call and consults quietCheck only between calls", async () => {
+  // Regression this catches: a gate that re-checks inside the kin child (or aborts the
+  // spawn), so a 16s call already paid for is killed and its chunk is lost mid-capture.
+  // Red if more than one runKin call happens for a true-then-false quietCheck, if the
+  // first call is left unsettled (inflight in the persisted journal) when the pass
+  // returns, or if any later due chunk is touched.
+  const store = createJournalStore(sharedStateHome, "/repo-yield-a3")
+  const payload = yieldPayload("yield-a3")
+  // This test alone needs a limit below the fixture's chunk count: yieldPayload makes
+  // exactly YIELD_MAX_CHUNKS chunks, so with the shared limit the pass would reach every
+  // chunk on its own and the early stop would prove nothing about the gate. One local
+  // constant feeds the premise guard and the loop bound so they cannot drift apart.
+  const LIMIT = 4
+  const handed = []
+  const result = await flushJournal({
+    store, sessionID: "yield-a3-session", messages: [userMessage("u1", payload)],
+    options: { ...yieldOptions(), maxChunks: LIMIT }, includeRecent: false,
+    runKin: async (text) => {
+      handed.push(text)
+      return { status: "success", stdout: "staged" }
+    },
+    quietCheck: async () => handed.length === 0,
+  })
+  assert.equal(handed.length, 1,
+    `criterion A3: a quietCheck that goes busy after the first call must allow exactly one kin call (calls=${handed.length})`)
+  assert.equal(result.deferred, true, "premise: the pass must report the deferral")
+  assert.equal(result.attempted, 1,
+    `criterion A3: the completed call must count as attempted (attempted=${result.attempted})`)
+
+  const journal = (await store.read("yield-a3-session")).messages[0]
+  assert.equal(journal.chunks[0].state, "staged",
+    `criterion A3: the in-flight call must run to completion and settle its chunk (found ${journal.chunks[0].state})`)
+  assert.ok(journal.chunks.length > LIMIT,
+    `premise: the payload must leave due chunks beyond the pass's limit (chunks=${journal.chunks.length}, limit=${LIMIT})`)
+  // Only the chunks the limit alone would have reached are in scope: a chunk the limit
+  // excludes is untouched with or without the gate, so asserting on it proves nothing.
+  for (const chunk of journal.chunks.slice(1, LIMIT)) {
+    assert.equal(chunk.state, "pending",
+      `criterion A3: a later due chunk must stay pending (found ${chunk.state})`)
+    assert.equal(chunk.attempts, 0,
+      `criterion A3: a later due chunk must not be attempted (attempts=${chunk.attempts})`)
+  }
+  // The premise's own guard: with more chunks than the limit, the pass can only stop
+  // early through the gate, so a missing quietCheck call shows up as a full pass here.
+  assert.equal(journal.chunks.filter((chunk) => chunk.attempts > 0).length, 1,
+    "criterion A3: exactly one chunk may be attempted once the gate closes")
+})
+
+test("A4 exempts the compaction path from the quiet gate", async () => {
+  // Regression this catches: the gate applied to the includeRecent path too, so a
+  // compaction-triggered capture defers and the summariser runs with knowledge it has
+  // not captured yet. Red if any due chunk is skipped, or deferred is truthy, while
+  // includeRecent is true and quietCheck always reports busy.
+  const store = createJournalStore(sharedStateHome, "/repo-yield-a4")
+  const payload = yieldPayload("yield-a4")
+  const handed = []
+  let quietChecks = 0
+  const result = await flushJournal({
+    store, sessionID: "yield-a4-session", messages: [userMessage("u1", payload)],
+    options: { ...yieldOptions(), maxFlushChunks: 3 }, includeRecent: true,
+    runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+    quietCheck: async () => { quietChecks++; return false },
+  })
+  assert.equal(quietChecks, 0,
+    `criterion A4: the compaction path must not consult the quiet gate at all (quietCheck calls=${quietChecks})`)
+  assert.equal(handed.length, 3,
+    `criterion A4: a compaction pass must attempt every due chunk up to maxFlushChunks despite a busy machine (calls=${handed.length})`)
+  assert.ok(!result.deferred,
+    `criterion A4: a compaction pass must not report a deferral (got ${JSON.stringify(result.deferred)})`)
+  assert.equal(result.attempted, 3,
+    `criterion A4: every attempted compaction chunk must be counted (attempted=${result.attempted})`)
+})
+
+test("A5 keeps today's behaviour when no quietCheck is supplied", async () => {
+  // Regression this catches: quietCheck defaulting to "busy", so every caller that has
+  // not been updated stops capturing. Red if a call with no quietCheck argument attempts
+  // fewer than maxChunks due chunks or reports deferred.
+  const store = createJournalStore(sharedStateHome, "/repo-yield-a5")
+  const payload = yieldPayload("yield-a5")
+  const handed = []
+  const result = await flushJournal({
+    store, sessionID: "yield-a5-session", messages: [userMessage("u1", payload)],
+    options: yieldOptions(), includeRecent: false,
+    runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+  })
+  assert.equal(handed.length, YIELD_MAX_CHUNKS,
+    `criterion A5: with no quietCheck the pass must attempt maxChunks chunks as it does today (calls=${handed.length})`)
+  assert.equal(result.attempted, YIELD_MAX_CHUNKS,
+    `criterion A5: every chunk must be counted (attempted=${result.attempted})`)
+  assert.ok(!result.deferred,
+    `criterion A5: a pass with no quietCheck must not report a deferral (got ${JSON.stringify(result.deferred)})`)
+})
+
+test("A6 deferring before the first chunk costs nothing and the next pass captures it all", async () => {
+  // Regression this catches: a deferral that consumes the pass's limit or marks chunks
+  // tried, so the next flush skips them and the content is never captured. Red if the
+  // busy-from-the-start pass calls runKin, reports attempted !== 0, or the following
+  // permissive pass attempts anything other than exactly the chunks the first pass skipped.
+  const store = createJournalStore(sharedStateHome, "/repo-yield-a6")
+  const payload = yieldPayload("yield-a6")
+  const handed = []
+  const deferred = await flushJournal({
+    store, sessionID: "yield-a6-session", messages: [userMessage("u1", payload)],
+    options: yieldOptions(), includeRecent: false,
+    runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+    quietCheck: async () => false,
+  })
+  assert.equal(handed.length, 0,
+    `criterion A6: a machine that is already busy must spawn no kin child (calls=${handed.length})`)
+  assert.equal(deferred.attempted, 0,
+    `criterion A6: a pass that never started a chunk must report attempted 0 (got ${deferred.attempted})`)
+  assert.equal(deferred.deferred, true, "premise: the first pass must report the deferral")
+
+  const resumed = []
+  const second = await flushJournal({
+    store, sessionID: "yield-a6-session", messages: [userMessage("u1", payload)],
+    options: yieldOptions(), includeRecent: false,
+    runKin: async (text) => { resumed.push(text); return { status: "success", stdout: "staged" } },
+    quietCheck: async () => true,
+  })
+  assert.equal(resumed.length, YIELD_MAX_CHUNKS,
+    `criterion A6: the next pass must attempt exactly the chunks the deferred pass skipped (calls=${resumed.length}, expected ${YIELD_MAX_CHUNKS})`)
+  // The oracle cannot be the first pass's own payloads: that pass made zero kin calls, so
+  // its array is provably empty. A control run with no quietCheck is what "exactly what a
+  // normal pass would have done" means. Its own store path and session id, so it shares no
+  // journal state with the deferred/resumed pair.
+  const control = []
+  await flushJournal({
+    store: createJournalStore(sharedStateHome, "/repo-yield-a6-control"),
+    sessionID: "yield-a6-control-session", messages: [userMessage("u1", payload)],
+    options: yieldOptions(), includeRecent: false,
+    runKin: async (text) => { control.push(text); return { status: "success", stdout: "staged" } },
+  })
+  assert.equal(control.length, YIELD_MAX_CHUNKS,
+    `premise: the control pass must attempt every chunk with no quietCheck (calls=${control.length})`)
+  assert.deepEqual(resumed, control,
+    "criterion A6: a deferral that loses, reorders or re-chunks content leaves the resumed pass short of what a normal pass captures")
+  assert.ok(!second.deferred,
+    `criterion A6: a pass with a permissive quietCheck must not report a deferral (got ${JSON.stringify(second.deferred)})`)
+  assert.equal(second.failed, false, "criterion A6: the resumed pass must not report a failure")
+})
+
+test("A7 logs one warn line naming the session and the chunks already attempted", async () => {
+  // Regression this catches: a deferral that is invisible without debug, so a capture
+  // backlog that never drains looks identical to a working one. Red if the deferred pass
+  // logs nothing at warn level with debug off, logs more than one line, or omits the
+  // session id or the attempted count.
+  const store = createJournalStore(sharedStateHome, "/repo-yield-a7")
+  const payload = yieldPayload("yield-a7")
+  const handed = []
+  const lines = []
+  const realWarn = console.warn
+  console.warn = (...args) => lines.push(args.map(String).join(" "))
+  try {
+    const result = await flushJournal({
+      store, sessionID: "yield-a7-session", messages: [userMessage("u1", payload)],
+      options: yieldOptions(), includeRecent: false,
+      runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+      quietCheck: async () => handed.length === 0,
+    })
+    assert.equal(result.deferred, true, "premise: the pass must have deferred")
+    assert.equal(handed.length, 1, "premise: exactly one chunk must have been attempted")
+    const deferrals = lines.filter((line) => line.includes("yield-a7-session") && /\b1\b/.test(line))
+    assert.equal(deferrals.length, 1,
+      `criterion A7: a deferred pass must emit exactly one warn line naming the session and the attempted count (warn lines=${JSON.stringify(lines)})`)
+  } finally {
+    console.warn = realWarn
+  }
+})
+
+test("A8 the idle capture path defers while the shared heartbeat is fresh and never at cooldown 0", async () => {
+  // Regression this catches: the wiring passing no quietCheck (or one that ignores the
+  // heartbeat), so a background capture keeps spawning kin children under a live turn.
+  // Harness note: the plugin's runKin is private, so this reaches the wiring through the
+  // real spawn seam and observes the deferral as kin children that were never spawned
+  // plus a journal whose chunks are untouched — the closest the harness allows.
+  // Red if a compact-hook child is spawned while the heartbeat is younger than
+  // idleCooldownMs, if a seeded heartbeat (the no-idle-event case) stops the capture at
+  // all, or if idleCooldownMs 0 defers.
+  const directory = join(root, "yield-wire-proj")
+  const sessionID = "yield-wire-session"
+  const COOLDOWN_MS = 20_000
+  const backlog = [userMessage("u-seed", "yield wiring backlog awaiting a quiet machine")]
+  const backlogText = serializeMessage(backlog[0])
+  const perInstance = async (stateRoot, instance, idleCooldownMs) => {
+    const store = createJournalStore(stateRoot, directory)
+    await seedJournal(store, sessionID, [{
+      key: messageKey(backlog[0], backlogText), id: "u-seed", source: backlogText,
+      topic: "yield wiring", captured: false,
+      chunks: [{ body: backlogText, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: Date.now() }],
+    }])
+    const spawned = spawnRecorder()
+    const fixture = await idleCooldownFixture({
+      moduleUrl: `../plugins/kindex-compaction/index.js?instance=${instance}`,
+      stateRoot, directory, workspaceID: `ws-${instance}`, sessionID,
+      messages: [], idleCooldownMs,
+    })
+    return { store, spawned, fixture }
+  }
+  let busy
+  let quiet
+  let zero
+  try {
+    // Case 1: heartbeat written less than idleCooldownMs ago -> the pass must defer.
+    // No idle event is fed, so the only capture trigger is the startup sweep, and the
+    // only thing that can stop it is the heartbeat check the wiring supplies.
+    const busyRoot = await mkdtemp(join(tempRoot, "kindex-yield-busy-state-"))
+    busy = await perInstance(busyRoot, "yield-wire-busy", COOLDOWN_MS)
+    await mkdir(dirname(heartbeatFile(busyRoot)), { recursive: true })
+    await writeFile(heartbeatFile(busyRoot), String(Date.now()))
+    await sleep(300)
+    assert.equal(compactHookCalls(busy.spawned), 0,
+      `criterion A8: no kin compact-hook child may start while the shared heartbeat is younger than idleCooldownMs (spawned=${busy.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    const busyChunks = (await busy.store.read(sessionID)).messages[0].chunks
+    assert.equal(busyChunks[0].state, "pending",
+      `criterion A8: a deferred chunk must stay pending (found ${busyChunks[0].state})`)
+    assert.equal(busyChunks[0].attempts, 0,
+      `criterion A8: a deferred chunk must not be attempted (attempts=${busyChunks[0].attempts})`)
+
+    // Case 2: no heartbeat file at all -> quiet, so the same capture must run.
+    const quietRoot = await mkdtemp(join(tempRoot, "kindex-yield-quiet-state-"))
+    quiet = await perInstance(quietRoot, "yield-wire-quiet", COOLDOWN_MS)
+    assert.equal(await heartbeatExists(quietRoot), false, "premise: a missing heartbeat file is the quiet case")
+    const captured = await waitFor(async () => compactHookCalls(quiet.spawned) > 0, 400, 10)
+    assert.equal(captured, true,
+      `criterion A8: a missing heartbeat file must be treated as quiet and the capture must run (spawned=${quiet.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+
+    // Case 3: idleCooldownMs 0 -> the gate is off, so a fresh heartbeat must not defer.
+    const zeroRoot = await mkdtemp(join(tempRoot, "kindex-yield-zero-state-"))
+    zero = await perInstance(zeroRoot, "yield-wire-zero", 0)
+    await mkdir(dirname(heartbeatFile(zeroRoot)), { recursive: true })
+    await writeFile(heartbeatFile(zeroRoot), String(Date.now()))
+    const uncapped = await waitFor(async () => compactHookCalls(zero.spawned) > 0, 400, 10)
+    assert.equal(uncapped, true,
+      `criterion A8: idleCooldownMs 0 must never defer a capture, even with a fresh heartbeat (spawned=${zero.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+  } finally {
+    for (const instance of [busy, quiet, zero]) {
+      try { await instance?.fixture?.cleanup() } catch {}
+    }
     resetKinLockForTests()
     delete globalThis.Bun
   }
