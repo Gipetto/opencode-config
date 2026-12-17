@@ -53,14 +53,33 @@ Registered in opencode.json with options:
 | --- | --- |
 | `context` hook (first time per session) | `kin prime --for hook --tokens 1500` (5s timeout); stdout appended to the system prompt. Disable with `prime: false` |
 | `compaction` hook | `kin context --topic <first user message> --level summarized --tokens 800 --format raw` (8s timeout), pushed as a "Durable project memory from Kindex" block. With the deployed `captureOnCompact: false` it performs no capture; when capture is enabled it runs first, bounded to `interactiveLockWaitMs` and skipping on lock contention |
-| `session.execution.succeeded` event | Gated capture of older turns, excluding the last 2 user turns (up to `maxChunks` chunks at `chunkTimeoutMs` each — 64 and 240s as deployed) — see the flush gate. With `idleCooldownMs` > 0 the capture is deferred behind a machine-wide cooldown: each location-matched idle writes a shared `.last-idle` heartbeat under the state root, and the local timer fires only after no location has seen an idle for the full window. The capture pass re-checks that heartbeat between kin calls and stops early if the machine stops being quiet, leaving the chunks it did not reach unpenalised. OpenCode 2.4.5 never emits `session.idle`; the `session.idle` handler is dead. |
+| `session.execution.succeeded` event | Gated capture of older turns, excluding the last 2 user turns (up to `maxChunks` chunks at `chunkTimeoutMs` each — 64 and 240s as deployed) — see the flush gate. With `idleCooldownMs` > 0 the capture is deferred behind a machine-wide cooldown: each location-matched idle writes a shared `.last-idle` heartbeat under the state root, and the local timer fires only after no location has seen an idle for the full window. The capture pass re-checks that heartbeat between kin calls and stops early if the machine stops being quiet, leaving the chunks it did not reach unpenalised. After the sessions that idled, the same flush drains every other stored journal with due pending chunks (see the journal drain). OpenCode 2.4.5 never emits `session.idle`; the `session.idle` handler is dead. |
 | `session.deleted` event | Drains the stored journal via `kin compact-hook`; the journal file is removed only if the drain succeeds |
 | `session.compaction.ended` event | Logged in debug mode only |
-| Plugin startup | Sweeps stale journals left by other processes: up to 50, oldest first; journals older than 12h also capture recent turns, exempt from the quiet gate because this is the last chance to capture them, while journals under 12h go through the quiet gate and defer like any other background capture |
+| Plugin startup | Sweeps stale journals left by other processes: up to 50, oldest first; journals older than 12h also capture recent turns, exempt from the quiet gate because this is the last chance to capture them, while journals under 12h go through the quiet gate and defer like any other background capture. Journals this process wrote are invisible to the sweep; the idle journal drain reaches them |
 
 Events are processed only when their directory and workspace match the
 configured location. Captures are serialized per session through an internal
 queue.
+
+## Journal drain
+
+Idle events reach only the sessions that fire them, so a journal whose session
+never idles would never be captured. After the idle flush drains the sessions
+that idled, it drains the rest: every stored journal in this location, oldest
+modified first, that holds a pending chunk past its `nextAttemptAt`. Journals
+already drained in that pass are skipped, and each remaining one goes through
+the same per-session queue.
+
+- Capped at `maxChunks` chunks per pass, counted across every journal it visits.
+  Chunks the pass does not reach are left untouched — no attempt count, no
+  backoff.
+- Yields between kin calls to the same machine-quiet gate as the idle capture: a
+  fresh heartbeat stops the pass before the next kin call.
+- Reads only the journal store, never a live session, so a journal is reachable
+  without its session being live.
+- Does not run when `idleCooldownMs` is 0: that path captures immediately on
+  the idle event and writes no heartbeat.
 
 Capture runs `kin compact-hook` with a stdin payload of
 `<topic>\n\n<chunk text>`, cwd set to the project directory.
@@ -137,7 +156,8 @@ removed only on `session.deleted`, after a successful drain.
 `kinBin` "kin" · `configPath` null · `env` {} · `chunkChars` 3400 ·
 `chunkTimeoutMs` 120000 · `compactChunkTimeoutMs` 90000 · `sweepStaleMs`
 43200000 (12h) · `toolOutputChars` 1500 · `dropRecentTurns` 2 ·
-`captureOnIdle` true · `minCaptureChars` 6000 · `maxChunks` 8 ·
+`captureOnIdle` true · `minCaptureChars` 6000 · `maxChunks` 8 (also the per-pass
+cap for the idle journal drain) ·
 `idleCooldownMs` 0 ·
 `captureOnCompact` true · `maxFlushChunks` 3 · `contextLevel` "summarized" ·
 `contextTokens` 800 · `contextTimeoutMs` 8000 · `trustedOnly` false ·

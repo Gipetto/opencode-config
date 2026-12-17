@@ -5298,3 +5298,533 @@ test("A8 the idle capture path defers while the shared heartbeat is fresh and ne
     delete globalThis.Bun
   }
 })
+
+// ── global idle journal drain (ACCEPTANCE.md) ─────────────────────────────────
+// A session whose journal holds due pending chunks but that never fires its own
+// session.execution.succeeded is invisible to the pendingIdle drain, so its backlog
+// sits forever. The idle flush must also drain every stored journal with due
+// chunks, through flushStoredJournal, which needs no live session.
+
+// A drainStoredJournals harness. The exported symbol does not exist yet, so every
+// test that uses it fails at the premise assert rather than at a TypeError deep in
+// the implementation.
+const drainStoredJournals = compactionPlugin.drainStoredJournals ?? null
+const requireDrain = () => {
+  assert.ok(drainStoredJournals,
+    'criterion A5/A6/A7: plugins/kindex-compaction/index.js must export drainStoredJournals({ store, options, runKin, enqueue, quietCheck, skip, limit, now, shouldStop }) — without it the idle flush drains only this process\'s pendingIdle set, so a session that never fires its own idle event keeps its pending chunks forever')
+  return drainStoredJournals
+}
+
+// A journal with one due pending chunk per message, written straight to disk so the
+// writing process's liveSessions set never sees it (that is the foreign-journal case
+// the drain exists for). Returns the journal file path (so a test can pin its mtime)
+// plus the bodies it actually wrote: a test that asserts on a hand-written string this
+// helper never writes can only ever count zero kin calls.
+const foreignJournal = async (store, sessionID, tag, chunkCount) => {
+  const bodies = Array.from({ length: chunkCount },
+    (_, index) => `${tag} pending chunk ${index} awaiting a global idle journal drain`)
+  await seedJournal(store, sessionID, bodies.map((body, index) => ({
+    key: `${tag}-key-${index}`, id: `${tag}-msg-${index}`, source: body, topic: `${tag} backlog`,
+    captured: false,
+    chunks: [{ body, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: Date.now() }],
+  })))
+  return {
+    sessionID,
+    bodies,
+    file: join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`),
+  }
+}
+
+// Spawns whose stdin carries one of the given chunk bodies. The recorder is
+// process-global, so filtering by payload is what keeps a foreign journal's kin
+// calls separate from the fixture session's own capture.
+const kinCallsFor = (spawned, bodies) => spawned.filter(({ args, input }) =>
+  args.includes("compact-hook") && bodies.some((body) => (input || "").includes(body)))
+
+const chunkFields = (chunk) => Object.keys(chunk).sort().join(",")
+const DRAIN_OPTIONS = { ...options, maxChunks: 8, abandonAfterMs: 365 * DAY_MS, abandonAfterChunks: 1_000_000 }
+
+test("A1 flushStoredJournal skips a pending chunk that is still waiting out its backoff", async () => {
+  // Falsifier: the loop at index.js:522-526 tests only chunk.state !== "pending", with
+  // no nextAttemptAt check (flushJournal has one at index.js:474). Red if the chunk in
+  // backoff is handed to kin, or if two kin calls run for the journal.
+  const store = createJournalStore(sharedStateHome, "/repo-drain-a1")
+  const now = Date.now()
+  const inBackoff = "chunk deliberately parked in backoff, must not be retried this pass"
+  const due = "chunk due right now, the only one this pass may send to kin"
+  await seedJournal(store, "drain-a1-session", [
+    { key: "drain-a1-backoff", id: "u-backoff", source: inBackoff, topic: "drain a1", captured: false,
+      chunks: [{ body: inBackoff, state: "pending", attempts: 2, nextAttemptAt: now + 60_000, firstSeenAt: now - 60_000 }] },
+    { key: "drain-a1-due", id: "u-due", source: due, topic: "drain a1", captured: false,
+      chunks: [{ body: due, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: now - 60_000 }] },
+  ])
+  const handed = []
+  try {
+    const result = await flushStoredJournal({
+      store, sessionID: "drain-a1-session", options: DRAIN_OPTIONS,
+      runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+      now,
+    })
+    assert.equal(handed.length, 1,
+      `criterion A1: exactly one kin call may run when one of two pending chunks is in backoff (kin calls=${handed.length})`)
+    assert.ok(handed[0]?.includes(due),
+      `criterion A1: the kin call must be the due chunk, not the one parked in backoff (handed=${JSON.stringify(handed)})`)
+    assert.equal(result.attempted, 1,
+      `criterion A1: the backoff-skipped chunk must not count as attempted (attempted=${result.attempted})`)
+    const journal = await store.read("drain-a1-session")
+    const parked = journal.messages[0].chunks[0]
+    assert.equal(parked.state, "pending",
+      `criterion A1: a chunk waiting out its backoff must stay pending (found ${parked.state})`)
+    assert.equal(parked.attempts, 2,
+      `criterion A1: a chunk waiting out its backoff must not be attempted (attempts=${parked.attempts})`)
+    assert.equal(parked.nextAttemptAt, now + 60_000,
+      `criterion A1: skipping a chunk in backoff must not rewrite its backoff window (found ${parked.nextAttemptAt})`)
+  } finally {
+    resetKinLockForTests()
+  }
+})
+
+test("A2 flushStoredJournal stops at an explicit maxChunks and leaves the rest unpenalised", async () => {
+  // Falsifier: flushStoredJournal takes no maxChunks today and loops to the end of the
+  // journal, and its loop has no budget line at all. Red if more than one kin call runs
+  // for maxChunks: 1, if attempted is not 1, or if either unreached chunk gains an
+  // attempt, a backoff, a state change, or any attempt-record field.
+  const store = createJournalStore(sharedStateHome, "/repo-drain-a2")
+  const now = Date.now()
+  const bodies = [0, 1, 2].map((index) => `drain a2 due chunk number ${index} in a three chunk backlog`)
+  await seedJournal(store, "drain-a2-session", bodies.map((body, index) => ({
+    key: `drain-a2-key-${index}`, id: `u-a2-${index}`, source: body, topic: "drain a2", captured: false,
+    chunks: [{ body, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: now - 60_000 }],
+  })))
+  const handed = []
+  try {
+    const result = await flushStoredJournal({
+      store, sessionID: "drain-a2-session", options: DRAIN_OPTIONS,
+      runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+      now, maxChunks: 1,
+    })
+    assert.equal(handed.length, 1,
+      `criterion A2: maxChunks: 1 must allow exactly one kin call (kin calls=${handed.length})`)
+    assert.equal(result.attempted, 1,
+      `criterion A2: attempted must count the one chunk that ran (attempted=${result.attempted})`)
+    const journal = await store.read("drain-a2-session")
+    for (const index of [1, 2]) {
+      const chunk = journal.messages[index].chunks[0]
+      assert.equal(chunk.state, "pending",
+        `criterion A2: a chunk beyond maxChunks must stay pending (chunk ${index}: ${chunk.state})`)
+      assert.equal(chunk.attempts, 0,
+        `criterion A2: a chunk beyond maxChunks must not be attempted (chunk ${index}: attempts=${chunk.attempts})`)
+      assert.equal(chunk.nextAttemptAt, 0,
+        `criterion A2: a chunk beyond maxChunks must keep its nextAttemptAt (chunk ${index}: ${chunk.nextAttemptAt})`)
+      assert.equal(chunkFields(chunk), "attempts,body,firstSeenAt,nextAttemptAt,state",
+        `criterion A2: a chunk beyond maxChunks must gain no attempt-record fields (chunk ${index}: ${chunkFields(chunk)})`)
+    }
+  } finally {
+    resetKinLockForTests()
+  }
+})
+
+test("A3 flushStoredJournal yields to quietCheck and never interrupts a started kin call", async () => {
+  // Falsifier: flushStoredJournal takes no quietCheck today, so a background drain
+  // spawns kin children straight through a live turn. Red if a busy-from-the-start gate
+  // still calls runKin or omits deferred: true, if a true-then-false gate allows a
+  // second kin call, or if any chunk is mutated by a pass that never started it.
+  const now = Date.now()
+  const bodies = [0, 1, 2].map((index) => `drain a3 due chunk number ${index} for the machine quiet gate`)
+  const seed = async (sessionID) => {
+    const store = createJournalStore(sharedStateHome, `/repo-drain-a3-${sessionID}`)
+    await seedJournal(store, sessionID, bodies.map((body, index) => ({
+      key: `drain-a3-key-${index}`, id: `u-a3-${index}`, source: body, topic: "drain a3", captured: false,
+      chunks: [{ body, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: now - 60_000 }],
+    })))
+    return store
+  }
+  const runKin = (handed) => async (text) => {
+    handed.push(text)
+    return { status: "success", stdout: "staged" }
+  }
+  try {
+    // Case 1: the machine is already busy -> nothing may start and nothing is mutated.
+    const busyStore = await seed("drain-a3-busy")
+    const busyHanded = []
+    const busy = await flushStoredJournal({
+      store: busyStore, sessionID: "drain-a3-busy", options: DRAIN_OPTIONS,
+      runKin: runKin(busyHanded), now, quietCheck: async () => false,
+    })
+    assert.equal(busyHanded.length, 0,
+      `criterion A3: a machine that is already busy must spawn no kin child (kin calls=${busyHanded.length})`)
+    assert.equal(busy.attempted, 0,
+      `criterion A3: a pass that never started a chunk must report attempted 0 (attempted=${busy.attempted})`)
+    assert.equal(busy.deferred, true,
+      `criterion A3: a pass stopped by the quiet gate before its first kin call must report deferred: true (got ${JSON.stringify(busy.deferred)})`)
+    const busyJournal = await busyStore.read("drain-a3-busy")
+    for (const index of [0, 1, 2]) {
+      const chunk = busyJournal.messages[index].chunks[0]
+      assert.equal(chunk.state, "pending",
+        `criterion A3: a deferred pass must leave chunk ${index} pending (found ${chunk.state})`)
+      assert.equal(chunk.attempts, 0,
+        `criterion A3: a deferred pass must not attempt chunk ${index} (attempts=${chunk.attempts})`)
+      assert.equal(chunk.nextAttemptAt, 0,
+        `criterion A3: a deferred pass must not set a backoff on chunk ${index} (found ${chunk.nextAttemptAt})`)
+      assert.equal(chunkFields(chunk), "attempts,body,firstSeenAt,nextAttemptAt,state",
+        `criterion A3: a deferred pass must not mutate chunk ${index} at all (fields=${chunkFields(chunk)})`)
+    }
+
+    // Case 2: quiet for the first call, busy for the second -> exactly one call, and it
+    // runs to completion rather than being killed mid-flight.
+    const midStore = await seed("drain-a3-mid")
+    const midHanded = []
+    const mid = await flushStoredJournal({
+      store: midStore, sessionID: "drain-a3-mid", options: DRAIN_OPTIONS,
+      runKin: runKin(midHanded), now, quietCheck: async () => midHanded.length === 0,
+    })
+    assert.equal(midHanded.length, 1,
+      `criterion A3: a quietCheck that goes busy after the first call must allow exactly one kin call (kin calls=${midHanded.length})`)
+    assert.equal(mid.attempted, 1,
+      `criterion A3: the completed call must count as attempted (attempted=${mid.attempted})`)
+    assert.equal(mid.deferred, true,
+      `criterion A3: a pass stopped between calls must report deferred: true (got ${JSON.stringify(mid.deferred)})`)
+    const midJournal = await midStore.read("drain-a3-mid")
+    assert.equal(midJournal.messages[0].chunks[0].state, "staged",
+      `criterion A3: a kin call that started must run to completion and settle its chunk (found ${midJournal.messages[0].chunks[0].state})`)
+    for (const index of [1, 2]) {
+      const chunk = midJournal.messages[index].chunks[0]
+      assert.equal(chunk.state, "pending",
+        `criterion A3: a chunk after the gate closed must stay pending (chunk ${index}: ${chunk.state})`)
+      assert.equal(chunk.attempts, 0,
+        `criterion A3: a chunk after the gate closed must not be attempted (chunk ${index}: attempts=${chunk.attempts})`)
+    }
+  } finally {
+    resetKinLockForTests()
+  }
+})
+
+test("A4 the deleted-session drain still drains every due chunk with no maxChunks or quietCheck", async () => {
+  // Falsifier: maxChunks defaulting to options.maxChunks, or quietCheck defaulting to
+  // "busy", so the session.deleted drain (index.js:857, which passes neither) stops
+  // capturing whole journals in one pass or defers on a busy machine. Red if fewer than
+  // all 5 due chunks are handed to kin, or if the result reports a deferral.
+  const store = createJournalStore(sharedStateHome, "/repo-drain-a4")
+  const now = Date.now()
+  const bodies = [0, 1, 2, 3, 4].map((index) => `drain a4 due chunk number ${index} of a deleted session's journal`)
+  await seedJournal(store, "drain-a4-session", bodies.map((body, index) => ({
+    key: `drain-a4-key-${index}`, id: `u-a4-${index}`, source: body, topic: "drain a4", captured: false,
+    chunks: [{ body, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: now - 60_000 }],
+  })))
+  const handed = []
+  try {
+    // Exactly the argument list index.js:857 uses: no maxChunks, no quietCheck, and an
+    // options object whose maxChunks is far below the chunk count.
+    const result = await flushStoredJournal({
+      store, sessionID: "drain-a4-session",
+      options: { ...DRAIN_OPTIONS, maxChunks: 2 },
+      runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+      now,
+    })
+    assert.equal(handed.length, bodies.length,
+      `criterion A4: the deleted-session drain must attempt every due chunk in one call even with options.maxChunks 2 (kin calls=${handed.length}, expected ${bodies.length})`)
+    for (const body of bodies) {
+      assert.ok(handed.some((text) => text.includes(body)),
+        `criterion A4: the deleted-session drain dropped chunk "${body}" instead of draining it`)
+    }
+    assert.equal(result.attempted, bodies.length,
+      `criterion A4: every drained chunk must be counted (attempted=${result.attempted})`)
+    assert.ok(!result.deferred,
+      `criterion A4: the deleted-session drain must never report a deferral, it is the last chance to capture (got ${JSON.stringify(result.deferred)})`)
+    assert.equal(result.failed, false, "criterion A4: a successful drain must not report a failure")
+  } finally {
+    resetKinLockForTests()
+  }
+})
+
+test("A5 the idle flush drains a foreign journal for a session that never fired its own idle event", async () => {
+  // Falsifier: flushPendingIdle drains only this process's pendingIdle set, so a journal
+  // written by another process is never touched. Red if no kin call carries one of the
+  // bodies foreignJournal seeded, or if the fixture session's own capture stops. Red in a
+  // different way if the drain tries to read the foreign session's live context: the
+  // fixture's ctx.session.context throws for any other sessionID, so the spawn never
+  // happens and the same assert goes red.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-drain-a5-state-"))
+  const directory = join(root, "drain-a5-proj")
+  const ownMessage = "drain a5 own session idle capture, a recorder that sees nothing is not evidence of a missing drain"
+  const spawned = spawnRecorder()
+  try {
+    const store = createJournalStore(stateRoot, directory)
+    const foreign = await foreignJournal(store, "drain-a5-foreign", "drain-a5-foreign", 1)
+    assert.ok(await waitFor(async () => {
+      const listed = await store.list({ includeLive: true })
+      return listed.some(({ sessionID }) => sessionID === foreign.sessionID)
+    }, 100, 5), `premise: the seeded foreign journal must be listable in ${store.dir}`)
+
+    const fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=drain-a5",
+      stateRoot, directory, workspaceID: "ws-drain-a5", sessionID: "drain-a5-own",
+      messages: [userMessage("u1", ownMessage)], idleCooldownMs: 100,
+    })
+    fixture.feed.push(idleEvent("drain-a5-own", directory, "ws-drain-a5"))
+    // Premise for the criterion below: this recorder does see the fixture session's own
+    // idle capture. Without it, a matcher that matches nothing would report a missing
+    // drain that never happened.
+    const own = await waitFor(async () => kinCallsFor(fixture.spawned, [ownMessage]).length > 0, 400, 10)
+    assert.equal(own, true,
+      `premise: this recorder must observe the fixture session's own idle capture before its absence can prove anything (own-session kin calls=${kinCallsFor(fixture.spawned, [ownMessage]).length}, all spawns=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    const drained = await waitFor(async () => kinCallsFor(fixture.spawned, foreign.bodies).length > 0, 400, 10)
+    assert.equal(drained, true,
+      `criterion A5: the idle flush must drain a stored journal whose session never fired its own idle event (foreign kin calls=${kinCallsFor(fixture.spawned, foreign.bodies).length}, all spawns=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    assert.ok(kinCallsFor(fixture.spawned, [ownMessage]).length > 0,
+      "criterion A5: the journal drain must not replace the fixture session's own idle capture")
+    await fixture.cleanup()
+  } finally {
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+test("A6 the journal drain stops between kin calls when a fresh idle heartbeat lands", async () => {
+  // Falsifier: drainStoredJournals passing no quietCheck, so a background drain keeps
+  // handing kin children to a machine that just went busy. Red if a second foreign
+  // kin call is recorded after the heartbeat, or if an unreached chunk gains an attempt,
+  // a backoff, a state change, or an attempt-record field.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-drain-a6-state-"))
+  const directory = join(root, "drain-a6-proj")
+  const store = createJournalStore(stateRoot, directory)
+  const ownSession = "drain-a6-own"
+  await seedJournal(store, ownSession, [
+    { key: "drain-a6-own-key", id: "u-a6-own", source: "drain a6 own session journal, skipped by this drain",
+      topic: "drain a6 own", captured: false,
+      chunks: [{ body: "drain a6 own session journal, skipped by this drain",
+        state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: Date.now() }] },
+  ])
+  const foreignJournals = []
+  for (const sessionID of ["drain-a6-foreign-a", "drain-a6-foreign-b"]) {
+    foreignJournals.push(await foreignJournal(store, sessionID, sessionID, 3))
+  }
+  // Newest mtime first, so the drain's first kin call is the FIRST chunk of the journal
+  // it drains first: the heartbeat lands there, and quietCheck is consulted again before
+  // that journal's second chunk. With the oldest-first ordering the heartbeat would land
+  // on the last chunk of the oldest journal, quietCheck would never be consulted again,
+  // and the test would count 3 calls for a drain that yielded exactly when it should have.
+  for (const [index, seeded] of [...foreignJournals].reverse().entries()) {
+    const at = new Date(1_700_000_000_000 + index * 1000)
+    await utimes(seeded.file, at, at)
+  }
+  // Records the text of every kin call this drain makes. An injected runKin never
+  // reaches Bun.spawn, so a spawn recorder would structurally count zero; the payload
+  // handed to runKin is the only channel this test can observe.
+  const kinCalls = []
+  try {
+    assert.ok(await waitFor(async () => {
+      const listed = await store.list({ includeLive: true })
+      return listed.length === foreignJournals.length + 1
+    }, 100, 5), `premise: both seeded foreign journals and the own-session journal must be listable in ${store.dir}`)
+    let heartbeatWritten = false
+    const foreignBodies = foreignJournals.flatMap((seeded) => seeded.bodies)
+    const result = await requireDrain()({
+      store, options: DRAIN_OPTIONS,
+      runKin: async (text) => {
+        kinCalls.push(text)
+        if (!heartbeatWritten) {
+          heartbeatWritten = true
+          await mkdir(dirname(heartbeatFile(stateRoot)), { recursive: true })
+          await writeFile(heartbeatFile(stateRoot), String(Date.now()))
+        }
+        return { status: "success", stdout: "staged" }
+      },
+      enqueue: (_sessionID, task) => task(),
+      quietCheck: async () => !heartbeatWritten,
+      // The own-session journal is not part of this criterion: the drain is called
+      // directly, so there is no own-session idle capture to observe, and the criterion
+      // counts only the foreign journals' calls.
+      skip: new Set([ownSession]),
+      now: Date.now(),
+    })
+    const calls = kinCalls.filter((text) => foreignBodies.some((body) => text.includes(body)))
+    // Premise for the criterion below: this recorder does see a real kin call carrying
+    // one of the bodies foreignJournal wrote, and exactly one of them. Without it, a
+    // matcher that matched nothing would report zero foreign calls and a drain that
+    // never ran would look correct.
+    assert.equal(calls.length, 1,
+      `premise: this recorder must observe exactly one kin call carrying a foreign journal's chunk body before a foreign count of one can prove anything (recorded kin calls=${kinCalls.length}, foreign kin calls=${calls.length})`)
+    assert.equal(calls.length, 1,
+      `criterion A6: the drain must stop before the next kin call once a fresh .last-idle heartbeat lands (foreign kin calls=${calls.length})`)
+    assert.equal(heartbeatWritten, true, "premise: the drain must have made its first kin call, which writes the fresh heartbeat")
+    assert.equal(result.attempted, 1,
+      `criterion A6: a drain that yields mid-pass must report the one chunk it reached and no more (attempted=${result.attempted})`)
+    // The journal whose first chunk was reached is the one with the newest foreign mtime;
+    // its untouched chunks plus the other journal's full backlog are what the yielded pass
+    // must leave alone.
+    let reached = 0
+    for (const { sessionID } of foreignJournals) {
+      const journal = await store.read(sessionID)
+      const unreached = journal.messages.flatMap((item) => item.chunks).filter((chunk) =>
+        !calls.some((text) => text.includes(chunk.body)))
+      reached += journal.messages.flatMap((item) => item.chunks).length - unreached.length
+      assert.ok(unreached.length > 0, `premise: ${sessionID} must still have chunks the yielded pass did not reach`)
+      for (const chunk of unreached) {
+        assert.equal(chunk.state, "pending",
+          `criterion A6: a chunk the yielded pass did not reach must stay pending in ${sessionID} (found ${chunk.state})`)
+        assert.equal(chunk.attempts, 0,
+          `criterion A6: a chunk the yielded pass did not reach must not be attempted in ${sessionID} (attempts=${chunk.attempts})`)
+        assert.equal(chunk.nextAttemptAt, 0,
+          `criterion A6: a chunk the yielded pass did not reach must earn no backoff in ${sessionID} (found ${chunk.nextAttemptAt})`)
+      }
+    }
+    assert.equal(reached, 1,
+      `criterion A6: exactly one foreign chunk may have been handed to kin, the one before the heartbeat landed (reached=${reached})`)
+  } finally {
+    resetKinLockForTests()
+  }
+})
+
+test("A7 one idle flush drains at most maxChunks foreign chunks across all journals", async () => {
+  // Falsifier: drainStoredJournals with no budget, or a budget that resets per journal,
+  // so one idle window hands kin 15 chunks back-to-back. Red if more than 2 foreign
+  // kin calls are recorded in one pass, or if the pass reports more attempted than its
+  // limit, or if a chunk beyond the budget loses its pending state or gains an attempt.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-drain-a7-state-"))
+  const directory = join(root, "drain-a7-proj")
+  const store = createJournalStore(stateRoot, directory)
+  const ownSession = "drain-a7-own"
+  await seedJournal(store, ownSession, [
+    { key: "drain-a7-own-key", id: "u-a7-own", source: "drain a7 own session journal, skipped by this drain",
+      topic: "drain a7 own", captured: false,
+      chunks: [{ body: "drain a7 own session journal, skipped by this drain",
+        state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: Date.now() }] },
+  ])
+  const foreignJournals = []
+  for (const sessionID of ["drain-a7-foreign-1", "drain-a7-foreign-2", "drain-a7-foreign-3"]) {
+    const seeded = await foreignJournal(store, sessionID, sessionID, 5)
+    // Distinct, ordered mtimes so the oldest-first ordering is deterministic. The
+    // own-session journal keeps the newest mtime, so it is last in the drain's order.
+    const at = new Date(1_700_000_000_000 + foreignJournals.length * 1000)
+    await utimes(seeded.file, at, at)
+    foreignJournals.push(seeded)
+  }
+  // Records the text of every kin call this drain makes. An injected runKin never
+  // reaches Bun.spawn, so a spawn recorder would structurally count zero; the payload
+  // handed to runKin is the only channel this test can observe.
+  const kinCalls = []
+  try {
+    assert.ok(await waitFor(async () => (await store.list({ includeLive: true })).length === foreignJournals.length + 1, 100, 5),
+      `premise: all three seeded foreign journals and the own-session journal must be listable in ${store.dir}`)
+    const LIMIT = 2
+    const foreignBodies = foreignJournals.flatMap((seeded) => seeded.bodies)
+    const result = await requireDrain()({
+      store, options: { ...DRAIN_OPTIONS, maxChunks: LIMIT },
+      runKin: async (text) => {
+        kinCalls.push(text)
+        return { status: "success", stdout: "staged" }
+      },
+      enqueue: (_sessionID, task) => task(),
+      // The own-session journal is not part of this criterion: the drain is called
+      // directly, so there is no own-session idle capture to observe, and the criterion
+      // counts only foreign calls.
+      skip: new Set([ownSession]),
+      now: Date.now(),
+    })
+    const calls = kinCalls.filter((text) => foreignBodies.some((body) => text.includes(body)))
+    // Premise for the criterion below: this recorder does see kin calls carrying the
+    // bodies foreignJournal wrote. Without it, a matcher that matched nothing would
+    // report zero calls and an absent drain would look like a satisfied cap.
+    assert.ok(calls.length > 0,
+      `premise: this recorder must observe at least one kin call carrying a foreign journal's chunk body before a capped count can prove anything (recorded kin calls=${kinCalls.length})`)
+    assert.equal(calls.length, LIMIT,
+      `criterion A7: one idle journal drain must spend at most maxChunks (${LIMIT}) kin calls across all journals (foreign kin calls=${calls.length})`)
+    assert.equal(result.attempted, LIMIT,
+      `criterion A7: the drain must report the chunks it attempted, capped by its limit (attempted=${result.attempted})`)
+    const untouched = []
+    for (const { sessionID } of foreignJournals) {
+      const journal = await store.read(sessionID)
+      untouched.push(...journal.messages.flatMap((item) => item.chunks).filter((chunk) =>
+        !calls.some((text) => text.includes(chunk.body))))
+    }
+    assert.equal(untouched.length, foreignBodies.length - LIMIT,
+      `criterion A7: the chunks beyond the per-pass budget must be left for the next pass (untouched=${untouched.length}, expected ${foreignBodies.length - LIMIT})`)
+    for (const chunk of untouched) {
+      assert.equal(chunk.state, "pending",
+        `criterion A7: a chunk beyond the per-pass budget must stay pending (found ${chunk.state})`)
+      assert.equal(chunk.attempts, 0,
+        `criterion A7: a chunk beyond the per-pass budget must not be attempted (attempts=${chunk.attempts})`)
+      assert.equal(chunk.nextAttemptAt, 0,
+        `criterion A7: a chunk beyond the per-pass budget must earn no backoff (found ${chunk.nextAttemptAt})`)
+    }
+  } finally {
+    resetKinLockForTests()
+  }
+})
+
+test("A8 store.list hides journals this process wrote by default and reveals them with includeLive", async () => {
+  // Falsifier: list() gaining includeLive with a default of true, which would make the
+  // startup sweep re-capture this process's own live sessions. Red if the default list
+  // includes the session this store wrote, or if list({ includeLive: true }) omits it.
+  const store = createJournalStore(sharedStateHome, "/repo-drain-a8")
+  const sessionID = "drain-a8-live-session"
+  const body = "drain a8 journal written through store dot write by this very process"
+  await seedJournal(store, sessionID, [{
+    key: "drain-a8-key", id: "u-a8", source: body, topic: "drain a8", captured: false,
+    chunks: [{ body, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: Date.now() }],
+  }])
+  await store.write(sessionID, await store.read(sessionID))
+  const defaultList = await store.list()
+  assert.equal(defaultList.some(({ sessionID: listed }) => listed === sessionID), false,
+    `criterion A8: list() must keep hiding a journal this process wrote (listed=${JSON.stringify(defaultList.map(({ sessionID: listed }) => listed))})`)
+  const withLive = await store.list({ includeLive: true })
+  assert.ok(withLive.some(({ sessionID: listed }) => listed === sessionID),
+    `criterion A8: list({ includeLive: true }) must reveal a journal this process wrote (listed=${JSON.stringify(withLive.map(({ sessionID: listed }) => listed))})`)
+  assert.ok(withLive.some(({ mtimeMs }) => typeof mtimeMs === "number"),
+    "criterion A8: includeLive must keep the existing list entry shape, mtimeMs included, because the drain orders journals by it")
+})
+
+test("A9 idleCooldownMs 0 captures immediately and runs no journal-drain pass", async () => {
+  // Falsifier: the drain wired in unconditionally rather than behind the cooldown path,
+  // so the default configuration starts background kin children outside any quiet
+  // window. Red if the immediate capture stops, if a .last-idle heartbeat appears, or if
+  // a foreign journal's chunk is handed to kin.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-drain-a9-state-"))
+  const directory = join(root, "drain-a9-proj")
+  const spawned = spawnRecorder()
+  try {
+    const store = createJournalStore(stateRoot, directory)
+    const seeded = await foreignJournal(store, "drain-a9-foreign", "drain-a9-foreign", 1)
+    const fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=drain-a9",
+      stateRoot, directory, workspaceID: "ws-drain-a9", sessionID: "drain-a9-own",
+      messages: [userMessage("u1", "drain a9 immediate capture at cooldown zero")], idleCooldownMs: 0,
+    })
+    fixture.feed.push(idleEvent("drain-a9-own", directory, "ws-drain-a9"))
+    const captured = await waitFor(async () => compactHookCalls(fixture.spawned) > 0, 400, 10)
+    assert.equal(captured, true,
+      "criterion A9: idleCooldownMs 0 must still capture on session.execution.succeeded immediately")
+    assert.equal(await heartbeatExists(stateRoot), false,
+      "criterion A9: idleCooldownMs 0 must not write the shared .last-idle heartbeat file")
+    assert.equal(kinCallsFor(fixture.spawned, seeded.bodies).length, 0,
+      `criterion A9: idleCooldownMs 0 must run no journal-drain pass, so a foreign journal's chunks stay untouched (foreign kin calls=${kinCallsFor(fixture.spawned, seeded.bodies).length})`)
+    const foreignChunks = (await store.read("drain-a9-foreign")).messages[0].chunks
+    assert.equal(foreignChunks[0].state, "pending",
+      `criterion A9: a foreign chunk must stay pending through a cooldown 0 idle (found ${foreignChunks[0].state})`)
+    assert.equal(foreignChunks[0].attempts, 0,
+      `criterion A9: a foreign chunk must not be attempted by a cooldown 0 idle (attempts=${foreignChunks[0].attempts})`)
+    await fixture.cleanup()
+  } finally {
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+test("A10 the plugin README documents the global idle journal drain", async () => {
+  // Falsifier: the drain ships without documentation, so the next reader cannot tell a
+  // 15-kin-call idle window from a bug. Red if README.md never names the drain, or names
+  // it without the trigger, the per-pass maxChunks cap, or the machine-quiet yield.
+  const readme = await readFile(new URL("../plugins/kindex-compaction/README.md", import.meta.url), "utf8")
+  const sentences = readme.replace(/\s+/g, " ").split(/(?<=[.!?]) /)
+  const about = sentences.filter((line) => /journal/i.test(line) && /drain/i.test(line))
+  assert.ok(about.length > 0,
+    "criterion A10: README.md must have at least one sentence about draining stored journals")
+  const joined = about.join(" ")
+  assert.ok(/idle/i.test(joined),
+    `criterion A10: the journal-drain sentence must name what triggers it (the idle flush); found ${JSON.stringify(about)}`)
+  assert.ok(/maxChunks/.test(joined),
+    `criterion A10: the journal-drain sentence must state the per-pass cap on maxChunks; found ${JSON.stringify(about)}`)
+  assert.ok(/quiet|heartbeat/i.test(joined),
+    `criterion A10: the journal-drain sentence must state that it yields to the machine-quiet gate; found ${JSON.stringify(about)}`)
+})
