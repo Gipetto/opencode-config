@@ -24,7 +24,7 @@ echo
 
 find "$STATE_ROOT" -name '*.json' -print0 2>/dev/null | xargs -0 -r jq -r --argjson cut "$CUTOFF" '
   .messages[]? | .chunks[]? | select((.firstSeenAt // 0) >= $cut)
-  | [(.state // "?"), (.kinDurationMs // "n"), ((.body // "") | length)] | @tsv' \
+  | [(.state // "?"), (.kinDurationMs // "n"), ((.body // "") | length), (.kinStaged // -1)] | @tsv' \
   | sort -t "$(printf '\t')" -k2,2n > "${TMPDIR:-/tmp}/capture-stats.$$.tsv"
 
 awk -F'\t' -v ceiling="$CEILING" '
@@ -32,6 +32,8 @@ awk -F'\t' -v ceiling="$CEILING" '
     if ($2 != "n") { d[++m] = $2; total += $2
       if ($2 >= 120000) { over120++; over120ms += $2 }
       if (ceiling ~ /^[0-9]+$/ && $2 >= ceiling * 0.95) atCeiling++ }
+    if ($4 >= 0) { k = ($4 >= 6 ? 6 : $4); yc[k]++; yt[k] += $2
+      if ($2 >= 120000) { ln++; lt += $2; lc += ($4 < 0 ? 0 : $4) } }
     if ($3 == 0) empty++ }
   END {
     printf "chunks            %d\n", n
@@ -45,6 +47,20 @@ awk -F'\t' -v ceiling="$CEILING" '
       over120, 100*over120/m, over120ms/60000, 100*over120ms/total
     if (ceiling ~ /^[0-9]+$/) printf "at ceiling        %d runs within 5%% of %s ms (timeouts)\n", atCeiling, ceiling
     printf "empty bodies      %d (cleared after capture, or historical)\n", empty
+
+    # Yield per run is the actionable axis: duration rises with candidates staged,
+    # so the long tail is mostly the model doing real work. The waste sits at the
+    # low-yield end, where a whole kin call is spent for one or two candidates.
+    print("\nmodel time by candidates staged per run")
+    printf "  %-6s %6s %9s %6s %11s %13s\n", "staged", "runs", "minutes", "%time", "candidates", "sec/candidate"
+    for (k = 1; k <= 6; k++) {
+      if (yc[k] == 0) continue
+      c = (k == 6 ? 6 : k) * yc[k]
+      printf "  %-6s %6d %9.1f %5.1f%% %11d %13.1f\n", (k == 6 ? "6+" : k), yc[k], yt[k]/60000,
+        100*yt[k]/total, c, yt[k]/c/1000
+    }
+    printf "  %-6s %6d %9.1f %5.1f%% %11d %13s\n", "long>120s", ln, lt/60000, 100*lt/total, lc,
+      (lc ? sprintf("%.1f", lt/lc/1000) : "-")
   }' "${TMPDIR:-/tmp}/capture-stats.$$.tsv"
 
 rm -f "${TMPDIR:-/tmp}/capture-stats.$$.tsv"
