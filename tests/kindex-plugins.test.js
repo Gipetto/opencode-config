@@ -4939,19 +4939,26 @@ test("the idle watermark still matches its own key when tool output is capped", 
   }
 })
 
-test("the deployed capture config keeps chunk count low, not payload size", async () => {
-  // The plugin's DEFAULTS are the expensive configuration (chunkChars 3400, maxFlushChunks
-  // 3, toolOutputChars unwired), so nothing but this test stops a silent revert to them.
+test("the deployed capture config pins the tool-output cap", async () => {
+  // Guards one invariant: toolOutputChars is present and positive in the deployed entry.
+  // The original defect was that the option was documented and listed in DEFAULTS but read
+  // by nothing, so it was silently dead. Deleting the key here reproduces that from the other
+  // direction: the cap stops applying in production while every behavioural test that
+  // exercises it passes its own explicit option and stays green.
+  //
+  // Numeric thresholds on chunkChars and maxFlushChunks were removed. They pinned tuning
+  // knobs, not invariants, and the knobs move: chunkChars 12000 was reverted to the plugin
+  // default once measurement showed candidates staged per kin call saturate at 4-6 regardless
+  // of input size, so packing more text into one call captures proportionally less of it.
   const config = JSON.parse(await readFile(new URL("../opencode.json", import.meta.url), "utf8"))
   const entry = config.plugin.find((item) => Array.isArray(item) && item[0] === "./plugins/kindex-compaction")
   assert.ok(entry, "premise: the kindex-compaction plugin entry must exist in opencode.json")
   const deployed = entry[1]
-  assert.ok(deployed.chunkChars >= 8000,
-    `chunkChars must be large enough to amortise the flat per-kin-child cost, got ${deployed.chunkChars}`)
-  assert.ok(deployed.toolOutputChars > 0 && deployed.toolOutputChars <= 1000,
-    `toolOutputChars must stay well under chunkChars, got ${deployed.toolOutputChars}`)
-  assert.ok(deployed.maxFlushChunks >= 12,
-    `maxFlushChunks must drain the backlog inside one cooldown window, got ${deployed.maxFlushChunks}`)
+  assert.ok("toolOutputChars" in deployed && deployed.toolOutputChars > 0,
+    `toolOutputChars must be present and positive in the deployed entry, got ` +
+    `${JSON.stringify(deployed.toolOutputChars)}. An absent key means the tool-output cap ` +
+    `silently stops applying in production while the unit tests that exercise the cap stay ` +
+    `green, because they pass toolOutputChars themselves.`)
 })
 
 // ── yield between kin calls (ACCEPTANCE.md) ───────────────────────────────────

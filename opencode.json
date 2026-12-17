@@ -285,8 +285,7 @@
         "idleCooldownMs": 900000,
         "primeTokens": 1500,
         "maxFlushChunks": 16,
-      "chunkChars": 12000,
-      "toolOutputChars": 400,
+        "toolOutputChars": 400,
         "maxChunks": 64,
         "abandonAfterChunks": 2000
       }
