@@ -6347,6 +6347,36 @@ test("A15 a drain that stops early re-arms the idle timer", async () => {
       resetKinLockForTests()
       delete globalThis.Bun
     }
+
+    // Case 4 — the negative direction: a pass that drains everything must report nothing
+    // left. flushPendingIdle re-arms the idle timer if and only if the drain's incomplete
+    // flag is true, so incomplete === false after a full drain is the falsifiable form of
+    // "a pass that finishes all due work does not re-arm". Cases 1-3 pin the positive
+    // direction only; nothing pins the negative. Falsifier: make incomplete unconditionally
+    // true and this case goes red — every quiet window would then run a capture pass on a
+    // machine with an empty backlog, forever.
+    // Direct requireDrain call: runKin is injected, so no fixture and no spawn fake. limit
+    // 16 exceeds the 3 due chunks, so the budget cannot be what stops the loop.
+    const fullStateRoot = await mkdtemp(join(tempRoot, "kindex-drain-a15-full-state-"))
+    const fullStore = createJournalStore(fullStateRoot, join(root, "drain-a15-full-proj"))
+    let fullResult
+    try {
+      await foreignJournal(fullStore, "drain-a15-full", "drain-a15-full", 3)
+      assert.ok(await waitFor(async () => (await fullStore.list({ includeLive: true })).length === 1, 100, 5),
+        `criterion A15 premise: the seeded journal must be listable in ${fullStore.dir}, or the drain can attempt nothing`)
+      fullResult = await requireDrain()({
+        store: fullStore, options: DRAIN_OPTIONS,
+        runKin: async () => ({ status: "success", stdout: "# Kindex: staged 1", exit: 0, durationMs: 10, staged: 1 }),
+        enqueue: (_id, task) => task(),
+        limit: 16,
+      })
+    } finally {
+      resetKinLockForTests()
+    }
+    assert.equal(fullResult.attempted, 3,
+      `criterion A15 premise: the pass must attempt all 3 seeded chunks, or incomplete=false below could just mean a zero-work pass (attempted=${fullResult.attempted})`)
+    assert.equal(fullResult.incomplete, false,
+      `criterion A15: a drain pass that attempts every due chunk must report incomplete: false — the idle timer re-arms on exactly that flag, so reporting work remaining after an empty backlog means a capture pass every quiet window forever on an idle machine that has nothing to do (attempted=${fullResult.attempted}, incomplete=${fullResult.incomplete})`)
   } finally {
     try { await fixture?.cleanup() } catch {}
     resetKinLockForTests()
