@@ -213,3 +213,15 @@ seconds of model time and 34 seconds of wall time, which is why
   crosses the gate, on a session deletion, or on a restart. Accepted
   deliberately — counting unattempted chunks toward the gate would let freshly
   persisted content trigger capture instead of waiting for the size gate.
+- **`toolOutputChars` is effectively write-once.** A journal item's dedup key is
+  message id plus a hash of the serialized text, so lowering the cap re-keys every
+  message whose tool output was longer than the new value. The plugin cannot tell
+  "same message, rendered differently" from "new message", so it re-captures them.
+  Deploying the 400-char cap re-captured 55 messages: both copies went to kin, 21
+  minutes of avoidable model time, and 249 duplicate candidates in the review queue
+  (measured 2026-12-17 across 75 journals). The re-captured population grows with
+  journal history, so the same edit costs more the later it is made. kin does not
+  deduplicate staged candidates — three identical passes into one store staged 15
+  candidates carrying 15 distinct `payload_digest` values, because the model rewrites
+  each candidate slightly differently on every call — so the duplicates arrive as
+  near-duplicates needing human triage, not identical rows that could be collapsed.
