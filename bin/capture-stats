@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Read-only report of what kindex capture actually costs, straight from the
+# plugin's own journals. flushJournal records kinDurationMs on every chunk
+# (plugins/kindex-compaction/index.js:314), so these are observed wall-clock
+# numbers rather than synthetic probes.
+#
+# usage: bin/capture-stats [days]   days limits the lookback by chunk firstSeenAt
+set -euo pipefail
+
+STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/kindex-compaction"
+DAYS="${1:-0}"
+case "$DAYS" in (*[!0-9]*|'') echo "capture-stats: days must be a non-negative integer" >&2; exit 2;; esac
+
+[ -d "$STATE_ROOT" ] || { echo "capture-stats: no journal directory at $STATE_ROOT" >&2; exit 1; }
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CEILING=$(jq -r '[.plugin[] | select(type=="array") | .[1] | .chunkTimeoutMs] | first // "unset"' "$REPO/opencode.json" 2>/dev/null || echo "unset")
+CUTOFF=$(( ($(date +%s) - DAYS * 86400) * 1000 ))
+[ "$DAYS" -eq 0 ] && CUTOFF=0
+
+echo "journals: $STATE_ROOT"
+echo "lookback: $([ "$DAYS" -eq 0 ] && echo "all history" || echo "$DAYS days")   deployed chunkTimeoutMs: $CEILING"
+echo
+
+find "$STATE_ROOT" -name '*.json' -print0 2>/dev/null | xargs -0 -r jq -r --argjson cut "$CUTOFF" '
+  .messages[]? | .chunks[]? | select((.firstSeenAt // 0) >= $cut)
+  | [(.state // "?"), (.kinDurationMs // "n"), ((.body // "") | length)] | @tsv' \
+  | sort -t "$(printf '\t')" -k2,2n > "${TMPDIR:-/tmp}/capture-stats.$$.tsv"
+
+awk -F'\t' -v ceiling="$CEILING" '
+  { states[$1]++; n++
+    if ($2 != "n") { d[++m] = $2; total += $2
+      if ($2 >= 120000) { over120++; over120ms += $2 }
+      if (ceiling ~ /^[0-9]+$/ && $2 >= ceiling * 0.95) atCeiling++ }
+    if ($3 == 0) empty++ }
+  END {
+    printf "chunks            %d\n", n
+    for (s in states) printf "  %-12s %d\n", s, states[s]
+    if (m == 0) { print "\nno recorded kin durations in this window"; exit }
+    printf "\nkin runs recorded %d\n", m
+    printf "  p50  %6.1f s\n  p90  %6.1f s\n  p99  %6.1f s\n  max  %6.1f s\n  mean %6.1f s\n",
+      d[int(m*0.5)+1]/1000, d[int(m*0.9)+1]/1000, d[int(m*0.99)+1]/1000, d[m]/1000, total/m/1000
+    printf "total model time  %.1f minutes\n", total/60000
+    printf "over 120s         %d runs (%.1f%%), %.1f min = %.0f%% of all model time\n",
+      over120, 100*over120/m, over120ms/60000, 100*over120ms/total
+    if (ceiling ~ /^[0-9]+$/) printf "at ceiling        %d runs within 5%% of %s ms (timeouts)\n", atCeiling, ceiling
+    printf "empty bodies      %d (cleared after capture, or historical)\n", empty
+  }' "${TMPDIR:-/tmp}/capture-stats.$$.tsv"
+
+rm -f "${TMPDIR:-/tmp}/capture-stats.$$.tsv"

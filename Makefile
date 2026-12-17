@@ -1,4 +1,4 @@
-.PHONY: init install check update personal-skills render test
+.PHONY: init install check update personal-skills render test capture-stats
 
 PROFILE ?= single-h
 
@@ -15,6 +15,9 @@ test:                      # run the repo's node:test suites
 	# both flags mandatory, not tuning: without --test-force-exit the suite never
 	# exits; --test-timeout bounds a hung test to 3m instead of hanging the job
 	node --test --test-timeout=180000 --test-force-exit tests/*.test.js
+
+capture-stats:             # report observed kindex capture durations from the plugin journals
+	bin/capture-stats
 
 update:                    # after any flake/pin change: bump inputs, pre-warm
 	nix flake update
