@@ -64,3 +64,27 @@ awk -F'\t' -v ceiling="$CEILING" '
   }' "${TMPDIR:-/tmp}/capture-stats.$$.tsv"
 
 rm -f "${TMPDIR:-/tmp}/capture-stats.$$.tsv"
+
+# Pending-backlog age is the only durable starvation signal: the plugin's warn
+# lines go to server stderr, which nothing here captures, and a chunk left
+# pending past abandonAfterMs is abandoned. Separate pipeline so the report
+# above stays untouched.
+echo
+ABANDON=$(jq -r '[.plugin[] | select(type=="array") | .[1] | .abandonAfterMs] | first // "unset"' "$REPO/opencode.json" 2>/dev/null || echo "unset")
+case "$ABANDON" in (''|*[!0-9]*|0) ABANDON=604800000; ABANDON_SRC="plugin default";; (*) ABANDON_SRC="deployed";; esac
+NOW=$(( $(date +%s) * 1000 ))
+
+find "$STATE_ROOT" -name '*.json' -print0 2>/dev/null | xargs -0 -r jq -r --argjson cut "$CUTOFF" '
+  .messages[]? | .chunks[]? | select(.state == "pending" and ((.firstSeenAt // 0) >= $cut))
+  | [(.firstSeenAt // 0)] | @tsv' \
+  | awk -F'\t' -v abandon="$ABANDON" -v now="$NOW" -v src="$ABANDON_SRC" '
+  { p++; age = now - $1; if (age < 0) age = 0; if (age > oldest) oldest = age
+    if (age >= abandon / 2) half++
+    if (age >= abandon * 9 / 10) near++ }
+  END {
+    printf "pending backlog   %d chunk(s)  (abandonAfterMs %s ms, %s)\n", p, abandon, src
+    if (p == 0) { print "  none waiting in this window"; exit }
+    printf "  oldest waiting    %.2f days\n", oldest / 86400000
+    printf "  past half window  %d chunk(s)\n", half
+    printf "  within 10%% of drop %d chunk(s)\n", near
+  }'
