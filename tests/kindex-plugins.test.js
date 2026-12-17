@@ -5828,3 +5828,98 @@ test("A10 the plugin README documents the global idle journal drain", async () =
   assert.ok(/quiet|heartbeat/i.test(joined),
     `criterion A10: the journal-drain sentence must state that it yields to the machine-quiet gate; found ${JSON.stringify(about)}`)
 })
+
+test("A11 flushStoredJournal treats a lock-busy kin result as a skip, not a capture", async () => {
+  // Falsifier: flushStoredJournal has no result.status === "skipped" branch, so a
+  // lock-busy kin result falls through to chunk.state = stateAfter(result) at
+  // index.js:551, and stateAfter (index.js:199) maps a non-failure with staged null
+  // to "unparseable" — a terminal state that silently discards the capture. Red if
+  // the skipped chunk is anything but pending with attempts 0, if it gains a
+  // nextAttemptAt or lastError, if the result omits skipped: true, or if a later
+  // chunk in the same journal is attempted. Part 2 is red while the skipped result
+  // is never returned: drainStoredJournals' result.skipped break (index.js:577) can
+  // only fire once flushStoredJournal reports the skip, so today the second journal
+  // is drained and its chunk reaches runKin.
+  const store = createJournalStore(sharedStateHome, "/repo-drain-a11")
+  const now = Date.now()
+  const skippedBody = "drain a11 chunk that hit the kin lock, must be retried untouched later"
+  const laterBody = "drain a11 chunk after the lock-busy one, must not be attempted this pass"
+  await seedJournal(store, "drain-a11-session", [
+    { key: "drain-a11-skipped", id: "u-a11-skipped", source: skippedBody, topic: "drain a11", captured: false,
+      chunks: [{ body: skippedBody, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: now - 60_000 }] },
+    { key: "drain-a11-later", id: "u-a11-later", source: laterBody, topic: "drain a11", captured: false,
+      chunks: [{ body: laterBody, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: now - 60_000 }] },
+  ])
+  const handed = []
+  try {
+    const result = await flushStoredJournal({
+      store, sessionID: "drain-a11-session", options: DRAIN_OPTIONS,
+      runKin: async (text) => {
+        handed.push(text)
+        return { status: "skipped", exit: null, durationMs: 0, staged: null }
+      },
+      now,
+    })
+    assert.equal(handed.length, 1,
+      `criterion A11: a lock-busy kin result must stop the pass, so exactly one kin call may run (kin calls=${handed.length})`)
+    assert.ok(handed[0]?.includes(skippedBody),
+      `premise: the one kin call must be the seeded first chunk, or the skip assertions below prove nothing (handed=${JSON.stringify(handed)})`)
+    assert.equal(result.skipped, true,
+      `criterion A11: a lock-busy kin result must be reported as skipped: true (got ${JSON.stringify(result.skipped)})`)
+    assert.equal(result.failed, false,
+      `criterion A11: lock contention is not the chunk's failure, so failed must stay false (got ${JSON.stringify(result.failed)})`)
+    const journal = await store.read("drain-a11-session")
+    const chunk = journal.messages[0].chunks[0]
+    assert.equal(chunk.state, "pending",
+      `criterion A11: a chunk whose kin run hit the lock must stay pending, never reach the terminal "unparseable" that stateAfter gives a non-failure with no staged count (found ${chunk.state})`)
+    assert.equal(chunk.attempts, 0,
+      `criterion A11: a lock-busy kin result must revert the attempt it took (attempts=${chunk.attempts})`)
+    assert.ok(!chunk.nextAttemptAt,
+      `criterion A11: a skip earns no penalty, so nextAttemptAt must stay unset (found ${JSON.stringify(chunk.nextAttemptAt)})`)
+    assert.ok(!("lastError" in chunk),
+      `criterion A11: a lock-busy kin result is not the chunk's error, so it must not gain lastError (found ${JSON.stringify(chunk.lastError)})`)
+    const later = journal.messages[1].chunks[0]
+    assert.equal(later.state, "pending",
+      `criterion A11: no chunk after a lock-busy skip may be attempted (found ${later.state})`)
+    assert.equal(later.attempts, 0,
+      `criterion A11: no chunk after a lock-busy skip may gain an attempt (attempts=${later.attempts})`)
+    assert.equal(chunkFields(later), "attempts,body,firstSeenAt,nextAttemptAt,state",
+      `criterion A11: the chunk after a lock-busy skip must be untouched (fields=${chunkFields(later)})`)
+
+    // Part 2: the drain must stop on a skip too, so the second journal is never
+    // attempted. Without flushStoredJournal returning skipped, the result.skipped
+    // break in drainStoredJournals is dead code and this drain walks into journal B.
+    const drainStore = createJournalStore(sharedStateHome, "/repo-drain-a11-drain")
+    const first = await foreignJournal(drainStore, "drain-a11-drain-a", "drain-a11-drain-a", 1)
+    const second = await foreignJournal(drainStore, "drain-a11-drain-b", "drain-a11-drain-b", 1)
+    // Oldest-first ordering: journal A must be the one the drain reaches first.
+    const atA = new Date(1_700_000_000_000)
+    await utimes(first.file, atA, atA)
+    const atB = new Date(1_700_000_001_000)
+    await utimes(second.file, atB, atB)
+    const drainCalls = []
+    assert.ok(await waitFor(async () => (await drainStore.list({ includeLive: true })).length === 2, 100, 5),
+      `premise: both seeded journals must be listable in ${drainStore.dir}`)
+    await requireDrain()({
+      store: drainStore, options: DRAIN_OPTIONS,
+      runKin: async (text) => {
+        drainCalls.push(text)
+        return { status: "skipped", exit: null, durationMs: 0, staged: null }
+      },
+      enqueue: (_sessionID, task) => task(),
+      now,
+    })
+    assert.equal(drainCalls.filter((text) => first.bodies.some((body) => text.includes(body))).length, 1,
+      `premise: the drain must reach journal A's chunk before its absence from journal B can prove anything (journal A kin calls=${drainCalls.filter((text) => first.bodies.some((body) => text.includes(body))).length})`)
+    assert.equal(drainCalls.filter((text) => second.bodies.some((body) => text.includes(body))).length, 0,
+      `criterion A11: drainStoredJournals must stop on a skipped result, so no chunk from the second journal is attempted (journal B kin calls=${drainCalls.filter((text) => second.bodies.some((body) => text.includes(body))).length})`)
+    const secondJournal = await drainStore.read(second.sessionID)
+    const secondChunk = secondJournal.messages[0].chunks[0]
+    assert.equal(secondChunk.state, "pending",
+      `criterion A11: the second journal's chunk must stay pending after a drain that stopped on a skip (found ${secondChunk.state})`)
+    assert.equal(secondChunk.attempts, 0,
+      `criterion A11: the second journal's chunk must not be attempted after a drain that stopped on a skip (attempts=${secondChunk.attempts})`)
+  } finally {
+    resetKinLockForTests()
+  }
+})

@@ -539,6 +539,16 @@ export const flushStoredJournal = async ({ store, sessionID, options, runKin, no
       attempted++
       const result = await runKin(`${item.topic}\n\n${chunk.body}`,
         options.compactChunkTimeoutMs ?? options.chunkTimeoutMs)
+      if (result.status === "skipped") {
+        // Lock contention is not the chunk's failure: revert the attempt and the
+        // inflight mark, no backoff, so a later flush retries it untouched.
+        // nextAttemptAt is left as-is on purpose — a skip earns no penalty.
+        chunk.state = "pending"
+        chunk.attempts--
+        await store.write(sessionID, journal)
+        console.warn(`${stamp()} capture skipped for session ${sessionID}; kin lock busy`)
+        return { attempted, failed: false, skipped: true }
+      }
       recordAttempt(chunk, result, now)
       if (result.status === "failure") {
         chunk.state = "pending"
@@ -900,12 +910,15 @@ export default Plugin.define({
                   console.warn(`${stamp()} tail capture failed for deleted session ${sessionID}; draining journal`, error.message)
                 }
               }
-              const { failed } = await enqueue(sessionID, () =>
+              const { failed, skipped } = await enqueue(sessionID, () =>
                 // Last chance for this journal: it is removed as soon as this
                 // returns without failure, so a chunk still in backoff has no
                 // later pass and skipping it would drop it silently.
                 flushStoredJournal({ store, sessionID, options: opt, runKin: kinAttempt, respectBackoff: false }))
-              if (failed) {
+              if (failed || skipped) {
+                // On a skip the chunk is back to pending and the idle journal drain
+                // can reach this journal later, so removing it here would drop a
+                // capture that never ran.
                 console.warn(`${stamp()} tail capture failed for deleted session ${sessionID}; journal retained`)
                 continue
               }
