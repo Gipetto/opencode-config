@@ -30,7 +30,11 @@ export const matchesLocation = (location, expected) => Boolean(
   (location.workspaceID ?? null) === (expected.workspaceID ?? null),
 )
 
-export const serializeMessage = (message, toolCap = Infinity) => {
+export const serializeMessage = (message, options) => {
+  // The cap must come from the caller's options: flushJournal stores messageKey(message,
+  // text) and markCaptured recomputes it, so two sites reading different values would give
+  // the same message two keys and it would never be marked captured.
+  const toolCap = options?.toolOutputChars ?? Infinity
   if (message.type === "user") return message.text ? `[User]: ${message.text}` : ""
   if (message.type === "compaction") {
     return message.status === "completed" && message.summary ? `[Previous summary]: ${message.summary}` : ""
@@ -292,7 +296,7 @@ export const needsFlush = (messages, journal, options) => {
     .map((item) => item.key))
   let added = 0
   for (const message of latestBoundary(messages)) {
-    const text = serializeMessage(message)
+    const text = serializeMessage(message, options)
     if (!text || existing.has(messageKey(message, text))) continue
     added += text.length
   }
@@ -427,7 +431,7 @@ export const flushJournal = async ({ store, sessionID, messages, options, runKin
   const collected = collectTerminalBodies(journal, sessionID, boundaryIds)
   const candidates = includeRecent ? source : idleMessages(source, options.dropRecentTurns)
   for (const message of candidates) {
-    const text = serializeMessage(message)
+    const text = serializeMessage(message, options)
     if (!text) continue
     const key = messageKey(message, text)
     if (existing.has(key)) continue
@@ -639,7 +643,7 @@ export default Plugin.define({
       const journal = await store.read(sessionID)
       const keys = new Set()
       for (const message of latestBoundary(messages)) {
-        const text = serializeMessage(message)
+        const text = serializeMessage(message, opt)
         if (text) keys.add(messageKey(message, text))
       }
       let marked = 0

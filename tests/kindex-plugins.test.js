@@ -4847,3 +4847,108 @@ test("the startup sweep still drains a journal whose only chunk is in backoff", 
     delete globalThis.Bun
   }
 })
+
+// ── capture cost: toolOutputChars wiring ──────────────────────────────────────
+// Measured 2026-12-16: one kin compact-hook call costs 13-20s and that cost is FLAT
+// against payload size (3400 chars 19.6s, 6800 16.2s, 13600 12.6s). Chunk COUNT is the
+// only cost driver, so unbounded tool output is pure multiplied cost. toolOutputChars was
+// declared in DEFAULTS and documented but never read, so every serializeMessage call site
+// ran with toolCap = Infinity.
+
+const toolMessage = (body) => ({
+  id: "a-toolcap", type: "assistant", content: [
+    { type: "text", text: "reading the log" },
+    { type: "tool", name: "read", state: {
+      status: "completed", input: { path: "/var/log/app.log" },
+      content: [{ type: "text", text: body }],
+    } },
+  ],
+})
+
+test("toolOutputChars bounds the completed tool result that reaches a chunk", async () => {
+  const store = createJournalStore(sharedStateHome, "/repo-toolcap-flush")
+  const body = "TOOLBODY-".repeat(900)
+  const handed = []
+  await flushJournal({
+    store, sessionID: "toolcap-flush-session", messages: [toolMessage(body)],
+    options: { ...options, chunkChars: 20000, maxFlushChunks: 4, toolOutputChars: 400 },
+    includeRecent: true,
+    runKin: async (text) => { handed.push(text); return { status: "success", stdout: "staged" } },
+  })
+  assert.ok(handed.length > 0, "premise: the capture must reach kin")
+  const sent = handed.join("\n")
+  const line = sent.split("\n").find((item) => item.startsWith("[Tool result]:"))
+  assert.ok(line, "the tool result must still be captured, only shorter")
+  assert.equal(line.length, "[Tool result]:".length + 1 + 400,
+    `the tool result body must be exactly toolOutputChars long, got ${line.length - 15}`)
+  assert.equal(sent.includes(body), false, "the full tool output must not be sent to kin")
+  // keep-properties: the cap applies to the result body and nothing else.
+  assert.ok(sent.includes("[Assistant]: reading the log"), "assistant text must survive the cap")
+  assert.ok(sent.includes("[Tool call]: read("), "the tool call and its input must survive the cap")
+})
+
+test("the size gate scores the capped tool result instead of tripping on tool noise", async () => {
+  const body = "X".repeat(50000)
+  const messages = [toolMessage(body)]
+  const journal = { version: 1, messages: [] }
+  const gate = { ...options, minCaptureChars: 6000 }
+  // Premise: uncapped, this single message is 50k chars and trips the 6000-char gate.
+  assert.equal(needsFlush(messages, journal, gate), true,
+    "premise: without the cap one tool result trips the gate on tool noise alone")
+  // Capped at 400 the same message is ~460 chars, well under the gate.
+  assert.equal(needsFlush(messages, journal, { ...gate, toolOutputChars: 400 }), false,
+    "a capped tool result must not trip the size gate")
+})
+
+test("the idle watermark still matches its own key when tool output is capped", async () => {
+  // flushJournal stores messageKey(message, text) and markCaptured recomputes it to decide
+  // what is already captured. If the two serialize with different caps the keys diverge and
+  // the message is never marked captured: it keeps counting toward the gate and is re-sent
+  // on every window, forever. Red if only one of the two sites honours toolOutputChars.
+  const projectDirectory = join(root, "toolcap-wm-proj")
+  const stateHome = await mkdtemp(join(tempRoot, "toolcap-wm-"))
+  const body = "TOOLBODY-".repeat(900)
+  const spawned = spawnRecorder("staged", 0)
+  const ctx = {
+    options: {
+      ...options, chunkChars: 20000, maxFlushChunks: 4, toolOutputChars: 400,
+      minCaptureChars: 0, dropRecentTurns: 0, prime: false, stateRoot: stateHome,
+    },
+    location: { directory: projectDirectory, workspaceID: "ws-toolcap", project: { directory: projectDirectory } },
+    session: {
+      async context() { return [toolMessage(body)] },
+      async hook() {},
+    },
+    event: { subscribe: (opts) => feedWith("toolcap-wm-session", projectDirectory, "ws-toolcap") },
+  }
+  const oldError = console.error
+  console.error = () => {}
+  try {
+    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const store = createJournalStore(stateHome, projectDirectory)
+    assert.ok(await waitFor(async () => {
+      const journal = await store.read("toolcap-wm-session")
+      return journal.messages.length > 0 && journal.messages.every((item) => item.captured)
+    }), "the watermark must mark the captured message; a divergent cap leaves it unmarked")
+    await cleanup?.()
+  } finally {
+    console.error = oldError
+    delete globalThis.Bun
+    resetKinLockForTests()
+  }
+})
+
+test("the deployed capture config keeps chunk count low, not payload size", async () => {
+  // The plugin's DEFAULTS are the expensive configuration (chunkChars 3400, maxFlushChunks
+  // 3, toolOutputChars unwired), so nothing but this test stops a silent revert to them.
+  const config = JSON.parse(await readFile(new URL("../opencode.json", import.meta.url), "utf8"))
+  const entry = config.plugin.find((item) => Array.isArray(item) && item[0] === "./plugins/kindex-compaction")
+  assert.ok(entry, "premise: the kindex-compaction plugin entry must exist in opencode.json")
+  const deployed = entry[1]
+  assert.ok(deployed.chunkChars >= 8000,
+    `chunkChars must be large enough to amortise the flat per-kin-child cost, got ${deployed.chunkChars}`)
+  assert.ok(deployed.toolOutputChars > 0 && deployed.toolOutputChars <= 1000,
+    `toolOutputChars must stay well under chunkChars, got ${deployed.toolOutputChars}`)
+  assert.ok(deployed.maxFlushChunks >= 12,
+    `maxFlushChunks must drain the backlog inside one cooldown window, got ${deployed.maxFlushChunks}`)
+})

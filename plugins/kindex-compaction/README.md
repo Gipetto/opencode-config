@@ -21,7 +21,10 @@ Registered in opencode.json with options:
   "captureOnIdle": true,
   "captureOnCompact": false,
   "idleCooldownMs": 900000,
-  "maxFlushChunks": 8,
+  "primeTokens": 1500,
+  "maxFlushChunks": 16,
+  "chunkChars": 12000,
+  "toolOutputChars": 400,
   "maxChunks": 64,
   "abandonAfterChunks": 2000
 }]
