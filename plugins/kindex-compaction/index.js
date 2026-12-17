@@ -599,7 +599,7 @@ export const drainStoredJournals = async ({ store, options, runKin, enqueue, qui
   if (attempted > 0) {
     console.warn(`${stamp()} journal drain attempted ${attempted} chunk(s) across ${drained} journal(s)`)
   }
-  return { attempted, drained, incomplete }
+  return { attempted, incomplete }
 }
 
 const run = async (bin, args, input, timeoutMs, cwd, env) => {
@@ -738,7 +738,9 @@ export default Plugin.define({
       if (needsFlush(messages, journal, opt)) {
         const result = await capture(sessionID, false, undefined, "idle flush")
         await markCaptured(sessionID, messages)
-        return Boolean(result && result.deferred)
+        // A capture that deferred, failed, or was skipped leaves its chunk
+        // pending, so the pass still has work due and must re-arm the idle timer.
+        return Boolean(result && (result.deferred || result.failed || result.skipped))
       }
       else note("idle gate closed", sessionID)
       await markCaptured(sessionID, messages)
@@ -759,11 +761,11 @@ export default Plugin.define({
       if (disposed) return
       const sessions = [...pendingIdle]
       pendingIdle.clear()
-      let captureDeferred = false
+      let captureIncomplete = false
       for (const sessionID of sessions) {
         if (disposed) return
         try {
-          if (await captureIdleSession(sessionID)) captureDeferred = true
+          if (await captureIdleSession(sessionID)) captureIncomplete = true
         } catch (error) {
           console.error(stamp(), "debounced idle flush failed", sessionID, error)
         }
@@ -782,7 +784,7 @@ export default Plugin.define({
       // The idle timer is armed only by idle events, so a pass that leaves work
       // behind must re-arm it: a machine that goes quiet afterwards would never
       // get another event to continue the backlog.
-      if ((captureDeferred || drainIncomplete) && !disposed && !activeSignal.aborted) armIdleFlush()
+      if ((captureIncomplete || drainIncomplete) && !disposed && !activeSignal.aborted) armIdleFlush()
     }
     // Re-check the shared heartbeat on EVERY fire: if any location idled more
     // recently than the cooldown, re-arm for the remaining time instead of

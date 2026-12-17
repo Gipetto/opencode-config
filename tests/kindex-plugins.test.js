@@ -6290,6 +6290,63 @@ test("A15 a drain that stops early re-arms the idle timer", async () => {
       `criterion A15 premise: the single-journal pass must attempt exactly its 2-chunk budget, or the incomplete flag below is not a budget-exhaustion signal (attempted=${singleResult.attempted})`)
     assert.equal(singleResult.incomplete, true,
       `criterion A15: when the last journal in the backlog exhausts the pass budget, drainStoredJournals must still report incomplete: true so the pass re-arms — an implementation that only sets incomplete at the top of the loop misses this, and the remaining chunks wait for an idle event that a quiet machine never produces (attempted=${singleResult.attempted}, incomplete=${singleResult.incomplete})`)
+
+    // Case 3 — the pass whose session capture FAILED also re-arms. A failed capture puts the
+    // chunk back to pending with an exponential backoff (nextAttemptAt = now + 2s on the first
+    // attempt) and the drain skips that session for the rest of the pass, so the pass ends with
+    // nothing else due. Without a re-arm the chunk waits for a NEW idle event: the same stall
+    // cases 1 and 2 pin, reached by a different exit. A kin child that fails because the model
+    // server was briefly down should be retried on the next quiet window, not the next keystroke.
+    // Falsifier: after ONE pushed idle event, fewer than 2 compact-hook attempts ever happen —
+    // the first fails, nothing re-arms, and the second never runs.
+    //
+    // Premise guards: exactly one event is ever pushed, and the always-failing fake Bun is
+    // installed BEFORE the fixture so the fixture wraps it and still records into its own
+    // fixture.spawned. The own-session capture is the only capture this session can make (the
+    // fixture's ctx.session.context throws for any other sessionID), so both attempts can only
+    // be the retry of this one chunk.
+    const failStateRoot = await mkdtemp(join(tempRoot, "kindex-drain-a15-fail-state-"))
+    const failDirectory = join(root, "drain-a15-fail-proj")
+    const failSession = "drain-a15-fail-own"
+    const failMessage = "drain a15 failed capture retry, distinct from every other case body"
+    let failFixture = null
+    try {
+      globalThis.Bun = {
+        spawn() {
+          return {
+            stdout: readableStream(""),
+            stderr: readableStream("boom"),
+            exited: Promise.resolve(1),
+            kill() {},
+          }
+        },
+      }
+      failFixture = await idleCooldownFixture({
+        moduleUrl: "../plugins/kindex-compaction/index.js?instance=a15-fail",
+        stateRoot: failStateRoot, directory: failDirectory,
+        workspaceID: "ws-drain-a15-fail", sessionID: failSession,
+        messages: [userMessage("u1", failMessage)],
+        idleCooldownMs: 2_500,
+      })
+      // The one and only idle event this case ever produces.
+      failFixture.feed.push(idleEvent(failSession, failDirectory, "ws-drain-a15-fail"))
+
+      const attempts = () => compactHookCalls(failFixture.spawned)
+      // Timing chain: the first pass runs one cooldown (~2.5s) after the event and fails; the
+      // chunk backs off ~2s; the re-armed timer fires one cooldown later (~2.5s), by which time
+      // the backoff has expired, so the retry happens with no further idle event. The cooldown
+      // must stay LONGER than the first backoff, because a pass that finds nothing due
+      // deliberately does not re-arm. The 2000 x 10ms waitFor budget covers the ~5s chain.
+      const retried = await waitFor(async () => attempts() >= 2, 2_000, 10)
+      assert.ok(attempts() >= 1,
+        `criterion A15 premise: the single idle event must at least attempt the capture once, or the retry count below is a silent zero (compact-hook attempts=${attempts()}, all spawns=${failFixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+      assert.equal(retried, true,
+        `criterion A15: a drain pass whose session capture failed must re-arm the idle timer so the chunk is retried once its backoff expires — with one idle event buying one pass, the failed chunk stays pending until a new idle event arrives, and a quiet machine never produces one (compact-hook attempts=${attempts()})`)
+    } finally {
+      try { await failFixture?.cleanup() } catch {}
+      resetKinLockForTests()
+      delete globalThis.Bun
+    }
   } finally {
     try { await fixture?.cleanup() } catch {}
     resetKinLockForTests()
