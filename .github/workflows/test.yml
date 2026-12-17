@@ -1,0 +1,23 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Runs unreviewed PR code: read-only is all this job needs.
+permissions:
+  contents: read
+
+# No dependency-install step: tests/plugin-loader.js rewrites @opencode/plugin
+# to a local shim, so node_modules is never needed. Suite runs through
+# `make test` so its mandatory node --test flags live in one place.
+jobs:
+  node-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: make test

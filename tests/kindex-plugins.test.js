@@ -3,7 +3,7 @@ import { access, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/pr
 import { mkdtemp } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, dirname } from "node:path"
 import { test } from "node:test"
 
 import "./plugin-loader.js"
@@ -28,6 +28,9 @@ const [{
 const compactionPlugin = await import("../plugins/kindex-compaction/index.js")
 const purgeJournal = compactionPlugin.purgeJournal ?? null
 const sweepOnce = compactionPlugin.sweepOnce ?? null
+// kinChain is module-scope state: a kin call that never settles poisons every later test's
+// call, so any test that gates a kin child must reset it in its finally.
+const resetKinLockForTests = compactionPlugin.resetKinLockForTests
 
 const options = {
   dropRecentTurns: 0,
@@ -227,15 +230,16 @@ test("continues handling idle events after one transient session-context failure
   try {
     const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
     const store = createJournalStore(sharedStateHome, root)
+    // The idle trigger is session.execution.succeeded (OpenCode 2.4.5 never emits session.idle).
     feed.push({
-      type: "session.idle",
+      type: "session.execution.succeeded",
       data: { sessionID: "transient-session" },
       location: { directory: root, workspaceID: "workspace-test" },
     })
     for (let i = 0; i < 20 && contextCalls < 1; i++) await new Promise((resolve) => setTimeout(resolve, 1))
 
     feed.push({
-      type: "session.idle",
+      type: "session.execution.succeeded",
       data: { sessionID: "transient-session" },
       location: { directory: root, workspaceID: "workspace-test" },
     })
@@ -425,7 +429,7 @@ test("routes idle events by workspace and resolves missing ownership from the se
   try {
     const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
     const emit = (sessionID, location) => feed.push({
-      type: "session.idle",
+      type: "session.execution.succeeded",
       data: { sessionID },
       ...(location ? { location } : {}),
     })
@@ -463,8 +467,20 @@ test("routes idle events by workspace and resolves missing ownership from the se
   }
 })
 
-test("waits for active idle capture and journals new messages before compaction continues", async () => {
+test("compaction does not wait for an in-flight idle capture before it returns", async () => {
+  // Superseded contract (the old "waits for active idle capture and journals new messages
+  // before compaction continues"): compaction blocked on the capture's kin child. The
+  // deployed contract is captureOnCompact false: compaction never captures inline, so it
+  // returns promptly even while another capture for the same session is still running
+  // (capture() queues per session, so an inline capture would block behind the in-flight
+  // one). Red if compaction again captures inline — i.e. it does not return while the
+  // gated child is still open. The bounded interactive-lock wait is covered by
+  // "a compaction capture skips instead of waiting when the machine-wide kin lock is held".
   const messages = [userMessage("u1", "first pending message"), userMessage("u2", "recent message")]
+  // Private state root: without it this instance inherits XDG_STATE_HOME = root/state and
+  // shares root/state/opencode/kindex-compaction/.kin-lock with the later "re-probes kin
+  // availability" test, whose memory plugin skips kin context while that directory exists.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-queued-capture-state-"))
   const hooks = new Map()
   const queue = []
   const waiters = []
@@ -501,8 +517,22 @@ test("waits for active idle capture and journals new messages before compaction 
       minCaptureChars: 0,
       dropRecentTurns: 1,
       chunkTimeoutMs: 5000,
+      // Deployed contract: compaction must not capture inline, so it returns without
+      // touching the session capture queue at all.
+      captureOnCompact: false,
+      // Small so the hook returns quickly if capture is ever attempted; the default
+      // (20000) would outlast the race bound below.
+      interactiveLockWaitMs: 200,
+      stateRoot,
     },
-    location: { directory: root, workspaceID: "workspace-test", project: { directory: root } },
+    // Own directory, so the journal this test writes for "queued-session" stays private:
+    // the journal store is keyed by location.directory, and a sibling test that uses the
+    // shared `root` would otherwise have its startup sweep consume this test's journal.
+    location: {
+      directory: join(root, "queued-capture"),
+      workspaceID: "workspace-test",
+      project: { directory: join(root, "queued-capture") },
+    },
     session: {
       async context() { return messages },
       async hook(name, callback) { hooks.set(name, callback) },
@@ -524,12 +554,14 @@ test("waits for active idle capture and journals new messages before compaction 
     },
   }
 
+  let cleanup
+  let hookCall
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
     const idle = {
-      type: "session.idle",
+      type: "session.execution.succeeded",
       data: { sessionID: "queued-session" },
-      location: { directory: root, workspaceID: "workspace-test" },
+      location: { directory: join(root, "queued-capture"), workspaceID: "workspace-test" },
     }
     const waiting = waiters.shift()
     if (waiting) waiting({ value: idle, done: false })
@@ -537,21 +569,34 @@ test("waits for active idle capture and journals new messages before compaction 
     await kinStarted
 
     messages.push(userMessage("u3", "arrived during active capture"))
-    let compactionFinished = false
-    const compaction = hooks.get("compaction")({
+    // Contract: with captureOnCompact false the hook performs no capture, so it returns
+    // while the other capture's kin child is still open.
+    hookCall = hooks.get("compaction")({
       sessionID: "queued-session",
       system: [],
-    }).then(() => { compactionFinished = true })
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    assert.equal(compactionFinished, false)
+    })
+    hookCall.catch(() => {})
+    const outcome = await Promise.race([
+      hookCall.then(() => "hook"),
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 2000)),
+    ])
+    assert.equal(outcome, "hook",
+      "criterion: compaction must return promptly while another capture for the same session is still running — it must not capture inline when captureOnCompact is false")
+    assert.equal(held, true,
+      "criterion: the gated idle capture's compact-hook child must still be unresolved when compaction returned")
 
     releaseKin(0)
-    await compaction
-    const store = createJournalStore(sharedStateHome, root)
-    const journal = await store.read("queued-session")
-    assert.ok(journal.messages.some((item) => item.source.includes("arrived during active capture")))
+    await hookCall
     await cleanup()
   } finally {
+    // The finally is the only place that can release the gated kin child on a throw.
+    // Leaving it pending parks a task on the module-scope kinChain forever and every
+    // later test's kin call silently never runs. releaseKin must come first: nothing
+    // before it may be able to throw.
+    releaseKin(0)
+    hookCall?.catch(() => {})
+    await cleanup?.()
+    resetKinLockForTests()
     delete globalThis.Bun
   }
 })
@@ -642,28 +687,46 @@ test("scores the idle gate against the new delta and pending retries instead of 
   assert.equal(needsFlush([long, ...boundary], { version: 1, messages: [] }, gate), false)
 })
 
-test("routes compaction captures through the short chunk timeout and idle captures through the long one", async () => {
+test("routes idle captures through chunkTimeoutMs and compact captures through compactChunkTimeoutMs", async () => {
+  // chunkTimeoutMs is the deployed value, read from opencode.json (kindex-compaction
+  // options). compactChunkTimeoutMs is deliberately different so the two branches of the
+  // selection in flushJournal hand kin distinguishable numbers; its value carries no
+  // meaning beyond "not 240000".
+  const DEPLOYED_CHUNK_TIMEOUT_MS = 240000
+  const COMPACT_CHUNK_TIMEOUT_MS = 60_000
+  // Superseded half of "routes compaction captures through the short chunk timeout and
+  // idle captures through the long one": with captureOnCompact false there is no
+  // compaction-triggered flush left to route. The idle half is the keep-property.
+  //
+  // This pins the ROUTING RULE, not the deployed outcome. Deployment sets both options to
+  // 240000, so a misrouting is currently harmless in production — which is exactly why the
+  // branch needs a test: with equal values nothing would notice it rotting, and the moment
+  // the two diverge the misroute becomes real. Distinct fixture values make the branch
+  // observable.
+  // Red if either side stops passing its own option to kin — an inverted branch, a
+  // hardcoded default, or a different option (contextTimeoutMs, primeTimeoutMs) leaking
+  // onto either capture.
   const store = createJournalStore(sharedStateHome, "/repo-timeouts")
-  const opts = { ...options, chunkTimeoutMs: 120000, compactChunkTimeoutMs: 10000 }
-  const legacy = { ...options, chunkTimeoutMs: 120000 }
+  const opts = {
+    ...options,
+    chunkTimeoutMs: DEPLOYED_CHUNK_TIMEOUT_MS,
+    compactChunkTimeoutMs: COMPACT_CHUNK_TIMEOUT_MS,
+  }
   const timeouts = []
   const runKin = async (text, timeoutMs) => { timeouts.push(timeoutMs); return { status: "success" } }
 
   await flushJournal({
-    store, sessionID: "timeout-session", messages: [userMessage("u1", "compaction capture")],
-    options: opts, includeRecent: true, runKin,
-  })
-  await flushJournal({
     store, sessionID: "timeout-session",
-    messages: [userMessage("u1", "compaction capture"), userMessage("u2", "idle capture")],
+    messages: [userMessage("u1", "idle capture")],
     options: opts, includeRecent: false, runKin,
   })
   await flushJournal({
-    store, sessionID: "legacy-session", messages: [userMessage("u1", "no knob set")],
-    options: legacy, includeRecent: true, runKin,
+    store, sessionID: "timeout-session",
+    messages: [userMessage("u2", "compact capture")],
+    options: opts, includeRecent: true, runKin,
   })
 
-  assert.deepEqual(timeouts, [10000, 120000, 120000])
+  assert.deepEqual(timeouts, [DEPLOYED_CHUNK_TIMEOUT_MS, COMPACT_CHUNK_TIMEOUT_MS])
 })
 
 test("prunes captured payloads below the live boundary but keeps dedup keys", async () => {
@@ -971,7 +1034,7 @@ test("a success without a staged line leaves the chunk unparseable", async () =>
   const spawned = spawnRecorder("hook output without the staged line", 0)
   const feed = eventFeed()
   feed.push({
-    type: "session.idle", data: { sessionID: "unparseable-stdout-session" },
+    type: "session.execution.succeeded", data: { sessionID: "unparseable-stdout-session" },
     location: { directory: projectDirectory, workspaceID: "ws-unparseable" },
   })
   const ctx = {
@@ -1051,14 +1114,15 @@ test("retains the payload of an unparseable chunk through later flushes", async 
   const retained = (await store.read("empty-retain-session")).messages.find((item) => item.id === "u-old")
 
   assert.equal(retained.chunks[0].state, "unparseable")
-  // The real GC rule (ACCEPTANCE criterion 3, same rule as staged): collectTerminalBodies
-  // deletes the terminal chunk's body and, once every sibling is terminal, the message
-  // source too. The payload survives the prune pass in the flush result's in-memory
-  // journal; the on-disk steady state is body-GC'd. Red if the flush result loses the
-  // payload mid-pass or the committed journal keeps a terminal body forever.
+  // ACCEPTANCE criterion 1: "unparseable" is out of TERMINAL_BODY_STATES because a
+  // zero-capture run is an upstream extraction truncation, not a verdict on the content.
+  // collectTerminalBodies must skip the chunk's body, and because not every sibling is
+  // terminal, the message source stays too. Red if "unparseable" is added back to the
+  // set literal — the prune pass then deletes both the body and the source.
   assert.equal(first.journal.messages[0].chunks[0].body.includes(payload), true)
-  assert.equal(retained.chunks[0].body, undefined)
-  assert.equal(retained.source, undefined)
+  assert.equal(retained.chunks[0].body.includes(payload), true)
+  assert.ok(retained.source !== undefined,
+    "an unparseable chunk's message source was pruned, but zero-capture is not a verdict")
 })
 
 test("does not retry an unparseable chunk on a subsequent flush", async () => {
@@ -1102,8 +1166,8 @@ const spawnRecorder = (stdout = "staged", code = 0) => {
   const spawned = []
   globalThis.Bun = {
     spawn(args, spawnOptions) {
-      spawned.push({ args, cwd: spawnOptions?.cwd, input: spawnOptions?.stdin == null
-        ? null : new TextDecoder().decode(spawnOptions.stdin) })
+      spawned.push({ args, cwd: spawnOptions?.cwd, input:
+        spawnOptions?.stdin instanceof Uint8Array ? new TextDecoder().decode(spawnOptions.stdin) : null })
       return {
         stdout: readableStream(stdout),
         stderr: readableStream(code === 0 ? "" : "kin down"),
@@ -1147,9 +1211,19 @@ const waitForDrain = async (store, sessionID, label) => {
 
 const DAY_MS = 24 * 3600 * 1000
 
+// Holds the machine-wide .kin-lock the way a competing OpenCode process would: the
+// directory exists and stays gone-until-released, so a caller waiting on it gives up
+// after its own wait budget instead of acquiring it.
+const holdKinLock = async (stateRoot) => {
+  const lockDir = compactionPlugin.kinLockDirFor(stateRoot)
+  await mkdir(dirname(lockDir), { recursive: true })
+  await mkdir(lockDir)
+  return () => rm(lockDir, { recursive: true, force: true })
+}
+
 test("idle gate ignores a pending backlog and stays closed across a fresh store instance", async () => {
   // Regression this catches: an idle gate that treats "thousands of chunks pending" as
-  // work to do. Red if a session.idle for an already-captured session issues any
+  // work to do. Red if a session.execution.succeeded for an already-captured session issues any
   // compact-hook spawn, or if the captured-content watermark lives only in memory so a
   // fresh store/module instance re-captures the same content.
   const projectDirectory = join(root, "gate-backlog-proj")
@@ -1175,7 +1249,7 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
   const spawned = spawnRecorder()
   const feed = eventFeed()
   feed.push({
-    type: "session.idle", data: { sessionID: "gate-captured-marker" },
+    type: "session.execution.succeeded", data: { sessionID: "gate-captured-marker" },
     location: { directory: projectDirectory, workspaceID: "ws-gate" },
   })
   const ctx = {
@@ -1210,15 +1284,19 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
 })
 
 test("idle still runs a bounded retry pass for already-due pending chunks", async () => {
-  // Regression this catches: an idle gate so strict it silently stops real capture.
-  // Red if a session with no new content but already-due pending chunks performs zero
-  // kin work, or if that retry pass exceeds the per-event cap.
+  // Regression this catches: an idle gate so strict it silently stops real capture, or a
+  // retry pass that ignores the per-event cap and replays the whole backlog in one event.
+  // Red if a session with no new content but already-due pending chunks performs zero kin
+  // work, or if the pass size is anything other than exactly options.maxChunks.
   const store = createJournalStore(sharedStateHome, "/repo-gate-retry")
   const message = userMessage("u1", "due retry payload")
   const text = serializeMessage(message)
+  // Seeded deliberately ABOVE the cap: with fewer due chunks than options.maxChunks the
+  // equality below is unreachable, and a pass that ignored the cap could not be told
+  // apart from a correct one.
   await seedJournal(store, "gate-retry-session", [{
     key: messageKey(message, text), id: "u1", source: text, topic: "due retry payload",
-    chunks: Array.from({ length: 6 }, (_, index) => ({
+    chunks: Array.from({ length: 12 }, (_, index) => ({
       body: `due chunk ${index}`, state: "pending", attempts: 1, nextAttemptAt: 0,
       firstSeenAt: Date.now(),
     })),
@@ -1226,16 +1304,17 @@ test("idle still runs a bounded retry pass for already-due pending chunks", asyn
   const calls = []
   const result = await flushJournal({
     store, sessionID: "gate-retry-session", messages: [message],
-    options: { ...options, minCaptureChars: 0 },
+    options,
     includeRecent: false, runKin: async (input) => { calls.push(input); return { status: "success", staged: 1 } },
   })
-  // The fixture makes six chunks due, so six is the correct pass size; asserting the full
-  // cap here would fail on correct behavior. What must hold is that the retry pass runs at
-  // all and stays inside the per-event cap.
-  assert.ok(calls.length > 0, "a session with no new content performed no kin retry work")
-  assert.ok(result.attempted > 0, "the retry pass reported zero attempts")
-  assert.ok(calls.length <= options.maxChunks, `the retry pass exceeded the per-event cap: ${calls.length}`)
-  assert.ok(result.attempted <= options.maxChunks, `the retry pass exceeded the per-event cap: ${result.attempted}`)
+  // 12 chunks are due and options.maxChunks is 8, so the correct pass size is exactly the
+  // cap. Equality is the only assertion here that can fail: the premise (the retry pass
+  // ran at all) plus the exact cap bound together mean a pass that skipped work, ran the
+  // full backlog, or off-by-one'd past the limit all go red.
+  assert.equal(calls.length, options.maxChunks,
+    `the retry pass must attempt exactly the per-event cap (12 chunks due, cap ${options.maxChunks}), got ${calls.length}`)
+  assert.equal(result.attempted, options.maxChunks,
+    `the retry pass must report exactly the per-event cap, got ${result.attempted}`)
 })
 
 test("the stale-journal sweep runs at most once per process", async () => {
@@ -1294,6 +1373,68 @@ test("the stale-journal sweep runs at most once per process", async () => {
   } finally {
     delete globalThis.Bun
   }
+})
+
+test("the startup sweep processes at most the 50 oldest journals", async () => {
+  // Regression this catches: the per-sweep journal cap at index.js:176
+  // (.sort(by mtime).slice(0, 50)). Deleting that slice killed zero tests before this one
+  // existed, so an unbounded sweep — which replays the entire week-old backlog through
+  // the LLM on every process start — passes green.
+  //
+  // Both halves must hold, and each has its own falsifier:
+  //   - 51 journals handed to capture  -> the cap was removed or raised.
+  //   - the 50 captured are not the 50 oldest -> the sort direction or the slice side was
+  //     flipped, i.e. a cap that starves the OLDEST backlog instead of the newest. That is
+  //     a different bug, so the set equality below is required, not just the count.
+  //
+  // Journals are seeded with seedJournal (a direct file write), never through this
+  // process's store.write: liveSessions (index.js:73) hides anything this process wrote
+  // from store.list, so a write-seeded journal would make the sweep see nothing and the
+  // test would pass vacuously. The location directory is used by no other test because
+  // sweptLocations (index.js:80) marks a location swept for the life of the process.
+  const projectDirectory = join(root, "sweep-cap-proj")
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-sweep-cap-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
+  const TOTAL = 51
+  const CAP = 50
+  // Distinct, strictly increasing mtimes, all older than sweepStaleMs below, so the
+  // ordering under test is the file mtime and nothing else can reorder the list.
+  const base = Date.now() - 3 * DAY_MS
+  const files = []
+  for (let i = 0; i < TOTAL; i++) {
+    const sessionID = `sweep-cap-session-${i}`
+    const file = await seedJournal(store, sessionID, [{
+      key: `sweep-cap-${i}`, id: "u-tail", source: `backlog tail ${i}`, topic: "sweep cap",
+      chunks: [{ body: `backlog tail ${i}`, state: "pending", attempts: 0, nextAttemptAt: 0 }],
+    }])
+    // Oldest mtime first, so session 0 is the oldest journal and TOTAL-1 the newest.
+    const mtime = new Date(base + i * 1000)
+    await utimes(file, mtime, mtime)
+    files.push({ sessionID, mtimeMs: mtime.getTime() })
+  }
+
+  const captured = []
+  const opt = { ...options, dropRecentTurns: 0, prime: false, sweepStaleMs: 60_000 }
+  // No try/finally: this sweep is awaited inline, touches no timers, and replaces no
+  // globalThis.Bun, so there is nothing to release if an assertion throws.
+  const ctx = {
+    options: opt,
+    location: { directory: projectDirectory, workspaceID: "ws-sweep-cap", project: { directory: projectDirectory } },
+    capture: async (sessionID) => { captured.push(sessionID) },
+  }
+  assert.ok(sweepOnce, "sweepOnce must be exported — the sweep cap is only observable through it")
+  const result = await sweepOnce({ ctx, store })
+  assert.equal(result.swept, true, "test premise: the location must sweep on its first pass")
+  // Premise: store.list actually saw the seeded backlog. Without this, a seeding
+  // mistake (e.g. a write-seeded journal hidden by liveSessions) would satisfy both
+  // assertions below with zero captures.
+  assert.equal((await store.list()).length, TOTAL,
+    "test premise: the sweep must see more journals than the cap, or the cap is unobservable")
+  assert.ok(captured.length <= CAP,
+    `the sweep handed ${captured.length} journals to capture; the cap is ${CAP}`)
+  const oldest = files.slice(0, CAP).map(({ sessionID }) => sessionID).sort()
+  assert.deepEqual(captured.slice().sort(), oldest,
+    "the sweep must capture the 50 oldest journals; a different set means the cap keeps the wrong end of the backlog")
 })
 
 test("a pending chunk past the age threshold is abandoned without silencing its journal", async () => {
@@ -1510,18 +1651,26 @@ test("abandonment never gates the reset of an aged inflight chunk", async () => 
     "kin ran for a chunk of this journal instead of the aged pending one being abandoned")
 })
 
-test("unparseable chunk bodies are garbage-collected under the staged rule", async () => {
-  // Criterion 3 (body GC). Regression this catches: body GC whose terminal set still only
-  // recognises the old success state, so unparseable backlog keeps its payloads forever.
-  // Red if the unparseable chunk keeps its body, or if the pending sibling loses its body.
+test("unparseable chunk bodies survive because zero-capture is not a verdict", async () => {
+  // ACCEPTANCE criterion 1 (body retention) + criterion 3 (staged still pruned).
+  // Regression this catches: "unparseable" back in TERMINAL_BODY_STATES, so a run that
+  // staged nothing — an upstream extraction truncation, not a verdict — destroys the only
+  // copy of material a fixed extractor could still capture. Red if the unparseable chunk
+  // loses its body, or if the staged sibling keeps its body, or if the pending sibling
+  // loses its body.
   const store = createJournalStore(sharedStateHome, "/repo-body-gc-unparseable")
-  const payload = "body that must be collected from the unparseable chunk"
+  const payload = "body that must survive on the unparseable chunk"
+  const stagedPayload = "body that must be collected from the staged chunk"
   const first = await flushJournal({
     store, sessionID: "body-gc-unparseable-session", messages: [userMessage("u1", payload)],
     options, includeRecent: true,
     runKin: async () => ({ status: "success", exit: 0, durationMs: 10, stdout: "hook output without the staged line", staged: null }),
   })
   assert.equal(first.journal.messages[0].chunks[0].state, "unparseable")
+  // A staged sibling pins the other half of the rule: still terminal, still pruned.
+  first.journal.messages[0].chunks.push({
+    body: stagedPayload, state: "staged", attempts: 1, nextAttemptAt: 0,
+  })
   // Held in backoff so it stays pending across the flush: this test is about body GC not
   // touching a still-pending chunk, not about whether the sibling is due.
   first.journal.messages[0].chunks.push({
@@ -1538,10 +1687,13 @@ test("unparseable chunk bodies are garbage-collected under the staged rule", asy
   const pruned = (await store.read("body-gc-unparseable-session")).messages.find((item) => item.id === "u1")
 
   assert.equal(pruned.chunks[0].state, "unparseable")
-  assert.equal(pruned.chunks[0].body, undefined,
-    "an unparseable chunk kept its body, so unparseable backlog holds its payloads forever")
-  assert.equal(pruned.chunks[1].state, "pending")
-  assert.equal(pruned.chunks[1].body, payload,
+  assert.ok(String(pruned.chunks[0].body).includes(payload),
+    "an unparseable chunk's body was pruned, but a zero-capture run is not a verdict on the content")
+  assert.equal(pruned.chunks[1].state, "staged")
+  assert.equal(pruned.chunks[1].body, undefined,
+    "a staged chunk kept its body, so the terminal prune rule was lost")
+  assert.equal(pruned.chunks[2].state, "pending")
+  assert.equal(pruned.chunks[2].body, payload,
     "body GC collected the body of a chunk that is still pending")
 })
 
@@ -1592,8 +1744,9 @@ test("staged chunk bodies are garbage-collected even beside a pending sibling", 
   })
   assert.equal(first.journal.messages[0].chunks[0].state, "staged")
   // The sibling must be PENDING: collectTerminalBodies collects every terminal chunk of a
-  // message, so an all-terminal message keeps nothing — an unparseable sibling is GC'd by
-  // design, which made the old fixture's retention expectation wrong. The discriminating
+  // message, so an all-terminal message keeps nothing — an unparseable sibling is retained
+  // by design (zero-capture is not a verdict, ACCEPTANCE criterion 1), which made the old
+  // fixture's retention expectation wrong. The discriminating
   // behavior is per-chunk GC beside a still-live sibling: the staged body goes, the
   // pending body stays. Red if GC waits for all-terminal (staged body pinned) or sweeps
   // the pending sibling's body.
@@ -1707,7 +1860,7 @@ test("purge resets an aged inflight chunk and a later flush cannot resurrect the
 
   await flushJournal({
     store, sessionID: "purge-session", messages: [],
-    options: { ...options, minCaptureChars: 0 }, includeRecent: true,
+    options, includeRecent: true,
     runKin: async () => ({ status: "success", staged: 1 }), now: now + 60_000,
   })
   await assert.rejects(access(file), "a flush recreated the purged journal from a stale in-memory copy")
@@ -1770,7 +1923,7 @@ test("a chunk in backoff no longer blocks capture of newer messages", async () =
   const result = await flushJournal({
     store, sessionID: "backoff-skip-session",
     messages: [old, userMessage("u-new", "newer message behind a backed-off chunk")],
-    options: { ...options, minCaptureChars: 0 }, includeRecent: false,
+    options, includeRecent: false,
     runKin: async (input) => { calls.push(input); return { status: "success", staged: 1 } },
     now,
   })
@@ -1993,7 +2146,7 @@ test("the debug note for a kin attempt reports the new state names", async () =>
 
 const feedWith = (sessionID, directory, workspaceID) => {
   const feed = eventFeed()
-  feed.push({ type: "session.idle", data: { sessionID }, location: { directory, workspaceID } })
+  feed.push({ type: "session.execution.succeeded", data: { sessionID }, location: { directory, workspaceID } })
   return feed.subscribe({ signal: new AbortController().signal })
 }
 
@@ -2098,7 +2251,7 @@ test("kin invocations stay strictly one at a time under the throttle", async () 
 
     const live = await flushJournal({
       store, sessionID: "serial-live-session", messages: [userMessage("u1", "serial live payload")],
-      options: { ...options, minCaptureChars: 0 }, includeRecent: false, runKin: gatedKin,
+      options, includeRecent: false, runKin: gatedKin,
     })
     assert.equal(live.attempted, 1)
     assert.equal(maxActive, 1)
@@ -2181,17 +2334,53 @@ test("the chunk kill timer bounds a kin call that never returns", async () => {
 })
 
 test("never runs two kin children at once across plugin instances", async () => {
-  const lockState = await mkdtemp(join(tempRoot, "kindex-lock-state-"))
+  // What this polices is the MODULE-SCOPE kinChain (index.js:84, withGlobalKinLock at
+  // index.js:114). Red if withGlobalKinLock stops chaining tasks on kinChain — then both
+  // instances reach the gated spawn at once and peak becomes 2.
+  //
+  // Two traps here can each make peak === 1 hold while kinChain is dead, so both are
+  // closed and both have a premise assertion below:
+  //   1. A SHARED HOOK REGISTRY. One Map for both setups means instance B's setup()
+  //      overwrites instance A's "compaction" entry, so both hook invocations drive B.
+  //      The symptom is one instance handling two session ids — every spawn carries B's
+  //      payload — while the test believes it proved cross-instance serialisation. Hence
+  //      one registry per instance.
+  //   2. A SHARED STATE ROOT. The capture path also takes a cross-process file lock at
+  //      index.js:612 (withKinFileLock on the .kin-lock directory derived from stateRoot
+  //      at index.js:584). One stateRoot for both instances means that lock alone holds
+  //      the peak to 1, so the test stays green with kinChain neutered. Hence one state
+  //      root per instance, which also keeps this test independent of the file-lock test
+  //      below, whose whole subject is a shared .kin-lock.
+  // With both closed, the only thing left that can serialise these two instances is the
+  // module-scope kinChain, shared because both setups come from the same module in the
+  // same process (the separate-module-instance case is the file-lock test that follows,
+  // which imports the plugin twice).
+  //
+  // The peak alone is not proof: a plugin that spawned nothing would also report
+  // peak === 1. So after the gates drain this asserts BOTH sessions' payloads reached
+  // the spawn recorder, i.e. two kin calls happened and never overlapped.
+  // One state root per instance: a shared one lets the cross-process .kin-lock at
+  // index.js:612 serialise the two instances on its own, leaving kinChain unexercised.
+  const [lockStateA, lockStateB] = await Promise.all([
+    mkdtemp(join(tempRoot, "kindex-lockchain-a-state-")),
+    mkdtemp(join(tempRoot, "kindex-lockchain-b-state-")),
+  ])
   compactionPlugin.resetKinLockForTests()
+  // A bespoke fake, not spawnRecorder: its exited is Promise.resolve(code), so the child
+  // settles immediately and the peak is always 1. Measuring a peak needs the child held
+  // open until the gate below releases.
+  const spawned = []
   let active = 0
   let peak = 0
   let release
   const gate = new Promise((resolve) => { release = resolve })
   globalThis.Bun = {
-    spawn(args) {
+    spawn(args, spawnOptions) {
       if (!args.includes("compact-hook")) {
         return { stdout: { text: async () => "" }, stderr: { text: async () => "" }, exited: Promise.resolve(0), kill() {} }
       }
+      spawned.push(spawnOptions?.stdin instanceof Uint8Array
+        ? new TextDecoder().decode(spawnOptions.stdin) : null)
       active++
       peak = Math.max(peak, active)
       return {
@@ -2202,13 +2391,16 @@ test("never runs two kin children at once across plugin instances", async () => 
       }
     },
   }
-  const messages = [
+  // Distinct per-instance payloads: the shared "topic" first line is the only common
+  // substring, so a payload match proves which session's capture ran.
+  const messagesFor = (marker) => [
     userMessage("u1", "topic"),
-    userMessage("u2", "source-".repeat(1800)),
+    userMessage("u2", `${marker}-`.repeat(1800)),
   ]
-  const hooks = new Map()
-  const instance = (directory, sessionID) => ({
-    options: { ...options, chunkChars: 3400, maxFlushChunks: 8, prime: false, minCaptureChars: 0, dropRecentTurns: 0, chunkTimeoutMs: 5000, captureOnCompact: true, stateRoot: lockState },
+  // One hook registry per instance: a shared Map lets the second setup() overwrite the
+  // first's "compaction" entry, collapsing the test back to a single instance.
+  const instance = (directory, hooks, messages, stateRoot) => ({
+    options: { ...options, chunkChars: 3400, maxFlushChunks: 8, prime: false, minCaptureChars: 0, dropRecentTurns: 0, chunkTimeoutMs: 5000, captureOnCompact: true, stateRoot },
     location: { directory, workspaceID: "ws-lock", project: { directory } },
     session: {
       async context() { return messages },
@@ -2220,21 +2412,52 @@ test("never runs two kin children at once across plugin instances", async () => 
     mkdtemp(join(tempRoot, "kindex-lock-a-")),
     mkdtemp(join(tempRoot, "kindex-lock-b-")),
   ])
+  const messagesA = messagesFor("lock-payload-a")
+  const messagesB = messagesFor("lock-payload-b")
+  const hooksA = new Map()
+  const hooksB = new Map()
+  let a, b
   try {
-    const a = await compactionPlugin.default.setup(instance(dirs[0], "lock-session-a"))
-    const b = await compactionPlugin.default.setup(instance(dirs[1], "lock-session-b"))
-    const compaction = hooks.get("compaction")
-    const first = compaction({ sessionID: "lock-session-a", system: [] })
-    const second = compaction({ sessionID: "lock-session-b", system: [] })
+    a = await compactionPlugin.default.setup(instance(dirs[0], hooksA, messagesA, lockStateA))
+    b = await compactionPlugin.default.setup(instance(dirs[1], hooksB, messagesB, lockStateB))
+    // Both setups must have registered their own hook; if the registries collapsed the
+    // two instances would share one closure and the peak assertion would be vacuous.
+    // This is the strongest premise available here: both setups use the same module
+    // instance on purpose (the module-scope kinChain is what is under test), so
+    // module.default identity cannot distinguish them.
+    assert.notEqual(hooksA.get("compaction"), hooksB.get("compaction"),
+      "test premise: each plugin instance registered its own compaction hook")
+    // And the two must not share a lock directory, or the file lock at index.js:612 can
+    // hold peak to 1 by itself and kinChain goes unexercised.
+    assert.notEqual(lockStateA, lockStateB,
+      "test premise: each plugin instance has its own state root, so no .kin-lock directory is shared")
+    const first = hooksA.get("compaction")({ sessionID: "lock-session-a", system: [] })
+    const second = hooksB.get("compaction")({ sessionID: "lock-session-b", system: [] })
     await waitFor(() => active > 0)
     await new Promise((resolve) => setTimeout(resolve, 150))
     assert.equal(peak, 1, `criterion: two plugin instances must not overlap kin children (peak=${peak})`)
     release()
     await Promise.all([first, second])
     assert.equal(peak, 1, `criterion: kin children stay serialised for the whole capture (peak=${peak})`)
+    // The premise of the peak assertion: peak === 1 is only meaningful if two captures
+    // actually happened. The spawn count is chunk-driven (chunkChars 3400 over ~27k-char
+    // payloads yields ~8 chunks per session), so the proof is that BOTH sessions' payloads
+    // reached kin, not that the count equals two.
+    assert.ok(spawned.length >= 2,
+      `criterion: both sessions must reach kin (expected >= 2 compact-hook spawns, got ${spawned.length})`)
+    assert.ok(spawned.some((input) => typeof input === "string" && input.includes("lock-payload-a")),
+      `session A's capture (lock-payload-a) never reached the kin spawn, so peak=1 proves nothing (${spawned.length} spawns)`)
+    assert.ok(spawned.some((input) => typeof input === "string" && input.includes("lock-payload-b")),
+      `session B's capture (lock-payload-b) never reached the kin spawn, so peak=1 proves nothing (${spawned.length} spawns)`)
     await a()
     await b()
   } finally {
+    // The gate must be released even if the peak assertion throws, or the gated kin child
+    // stays pending on the module-scope kinChain for the rest of the run.
+    release()
+    await a?.()
+    await b?.()
+    resetKinLockForTests()
     delete globalThis.Bun
   }
 })
@@ -2242,6 +2465,13 @@ test("never runs two kin children at once across plugin instances", async () => 
 test("file lock serialises kin across separate module instances", async () => {
   // OpenCode loads the plugin once per location, so each location gets its own module
   // instance with its own kinChain. Only the shared lock directory can serialise them.
+  //
+  // The state root is shared by both instances on purpose — that is what makes the
+  // on-disk .kin-lock the only serialising agent here. The kinChain test above uses its
+  // own private state roots so the two cannot satisfy each other's premise.
+  //
+  // Red if withKinFileLock stops guarding the kin child (peak becomes 2), or if either
+  // session's capture never reaches kin, which would leave peak=1 vacuously true.
   const stateHome = await mkdtemp(join(tempRoot, "kindex-flock-state-"))
   const [first, second] = await Promise.all([
     import("../plugins/kindex-compaction/index.js?instance=a"),
@@ -2249,14 +2479,20 @@ test("file lock serialises kin across separate module instances", async () => {
   ])
   assert.notEqual(first.default, second.default, "test premise: two distinct module instances")
 
+  // A bespoke fake, not spawnRecorder: its exited is Promise.resolve(code), so the child
+  // settles immediately and the peak is always 1. Measuring a peak needs each child held
+  // open until its own gate releases.
+  const spawned = []
   let active = 0
   let peak = 0
   const gates = []
   globalThis.Bun = {
-    spawn(args) {
+    spawn(args, spawnOptions) {
       if (!args.includes("compact-hook")) {
         return { stdout: { text: async () => "" }, stderr: { text: async () => "" }, exited: Promise.resolve(0), kill() {} }
       }
+      spawned.push(spawnOptions?.stdin instanceof Uint8Array
+        ? new TextDecoder().decode(spawnOptions.stdin) : null)
       active++
       peak = Math.max(peak, active)
       return {
@@ -2268,11 +2504,13 @@ test("file lock serialises kin across separate module instances", async () => {
     },
   }
 
-  const messages = [
+  // Distinct per-instance payloads: the shared "topic" first line is the only common
+  // substring, so a payload match proves which module instance's capture ran.
+  const messagesFor = (marker) => [
     userMessage("u1", "topic"),
-    userMessage("u2", "source-".repeat(1800)),
+    userMessage("u2", `${marker}-`.repeat(1800)),
   ]
-  const instance = (directory, sink) => ({
+  const instance = (directory, sink, messages) => ({
     options: { ...options, chunkChars: 3400, maxFlushChunks: 8, prime: false, minCaptureChars: 0, dropRecentTurns: 0, chunkTimeoutMs: 5000, captureOnCompact: true, stateRoot: stateHome },
     location: { directory, workspaceID: "ws-flock", project: { directory } },
     session: {
@@ -2282,15 +2520,17 @@ test("file lock serialises kin across separate module instances", async () => {
     event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
   })
 
+  let cleanups = []
   try {
     const dirs = await Promise.all([
       mkdtemp(join(tempRoot, "kindex-flock-a-")),
       mkdtemp(join(tempRoot, "kindex-flock-b-")),
     ])
-    const cleanups = []
     const sinks = [new Map(), new Map()]
-    for (const [mod, dir, sink] of [[first, dirs[0], sinks[0]], [second, dirs[1], sinks[1]]]) {
-      cleanups.push(await mod.default.setup(instance(dir, sink)))
+    const messagesList = [messagesFor("flock-payload-a"), messagesFor("flock-payload-b")]
+    const pairs = [[first, dirs[0], sinks[0], messagesList[0]], [second, dirs[1], sinks[1], messagesList[1]]]
+    for (const [mod, dir, sink, messages] of pairs) {
+      cleanups.push(await mod.default.setup(instance(dir, sink, messages)))
     }
     const firstRun = sinks[0].get("compaction")({ sessionID: "flock-session-a", system: [] })
     await waitFor(() => active > 0)
@@ -2305,36 +2545,63 @@ test("file lock serialises kin across separate module instances", async () => {
     while (await drain()) { /* release each serialised child as it starts */ }
     await Promise.all([firstRun, secondRun])
     assert.equal(peak, 1, `criterion: kin children stay serialised for the whole capture (peak=${peak})`)
+    // The premise of the peak assertion: peak === 1 is only meaningful if two captures
+    // actually happened, from two separate module instances. The spawn count is
+    // chunk-driven (chunkChars 3400 over ~27k-char payloads yields ~8 chunks per
+    // instance), so the proof is that BOTH instances' payloads reached kin, not that the
+    // count equals two.
+    assert.ok(spawned.length >= 2,
+      `criterion: both module instances must reach kin (expected >= 2 compact-hook spawns, got ${spawned.length})`)
+    assert.ok(spawned.some((input) => typeof input === "string" && input.includes("flock-payload-a")),
+      `module instance A's capture (flock-payload-a) never reached the kin spawn, so peak=1 proves nothing (${spawned.length} spawns)`)
+    assert.ok(spawned.some((input) => typeof input === "string" && input.includes("flock-payload-b")),
+      `module instance B's capture (flock-payload-b) never reached the kin spawn, so peak=1 proves nothing (${spawned.length} spawns)`)
     await Promise.all(cleanups.map((cleanup) => cleanup?.()))
   } finally {
+    // Release every gated child even if an assertion above throws; a pending exited
+    // promise would otherwise stay on that module instance's kinChain forever.
+    while (gates.length) gates.shift()()
+    await Promise.all(cleanups.map((cleanup) => cleanup?.()))
+    resetKinLockForTests()
     delete globalThis.Bun
   }
 })
 
-test("interactive kin calls wait for the capture lock instead of overlapping it", async () => {
+test("captures never overlap even when an interactive call proceeds under lock contention", async () => {
   // contextBlock and prime run outside the per-session flush queue, so a second plugin
   // instance can start them while another instance is mid-capture.
+  //
+  // Decision (2026-12-15): the machine-wide .kin-lock is best-effort for INTERACTIVE
+  // read-only kin calls. withBoundedKinLock runs the task UNLOCKED once
+  // interactiveLockWaitMs expires, so a `kin context` memory injection or `kin prime`
+  // MAY overlap a background capture. That is deliberate and stays. What is guaranteed,
+  // and what this test asserts, is narrower: a CAPTURE never overlaps another capture.
+  // kinAttempt returns { status: "skipped" } on LOCK_UNACQUIRED instead of running
+  // unlocked, and the capture path does not use withBoundedKinLock, so a second
+  // compact-hook child can never be spawned while the first holds the lock.
   const stateHome = await mkdtemp(join(tempRoot, "kindex-interactive-state-"))
   const [captureMod, contextMod] = await Promise.all([
     import("../plugins/kindex-compaction/index.js?instance=interactive-a"),
     import("../plugins/kindex-compaction/index.js?instance=interactive-b"),
   ])
-  let active = 0
-  let peak = 0
+  const active = { "compact-hook": 0, context: 0 }
+  const peak = { "compact-hook": 0, context: 0 }
   const kinds = []
   const gates = []
+  let cleanups = []
   globalThis.Bun = {
     spawn(args) {
       if (args[1] === "--version") {
         return { stdout: { text: async () => "kin 1.2.3" }, stderr: { text: async () => "" }, exited: Promise.resolve(0), kill() {} }
       }
-      active++
-      peak = Math.max(peak, active)
-      kinds.push(args[1])
+      const kind = args[1]
+      active[kind]++
+      peak[kind] = Math.max(peak[kind], active[kind])
+      kinds.push(kind)
       return {
         stdout: { text: async () => (args.includes("compact-hook") ? "# Kindex: staged 1" : "durable context") },
         stderr: { text: async () => "" },
-        exited: new Promise((resolve) => gates.push(() => { active--; resolve(0) })),
+        exited: new Promise((resolve) => gates.push(() => { active[kind]--; resolve(0) })),
         kill() {},
       }
     },
@@ -2352,20 +2619,33 @@ test("interactive kin calls wait for the capture lock instead of overlapping it"
       mkdtemp(join(tempRoot, "kindex-interactive-b-")),
     ])
     const sinks = [new Map(), new Map()]
-    const cleanups = []
     for (const [mod, dir, sink] of [[captureMod, dirs[0], sinks[0]], [contextMod, dirs[1], sinks[1]]]) {
       cleanups.push(await mod.default.setup(instance(dir, sink)))
     }
     const capture = sinks[0].get("compaction")({ sessionID: "interactive-a", system: [] })
     await waitFor(() => kinds.includes("compact-hook"))
     const context = sinks[1].get("compaction")({ sessionID: "interactive-b", system: [] })
+    // Lock held by A's gated compact-hook child: B's capture attempt must skip, so the
+    // only way a `context` spawn appears is the interactive path proceeding unlocked.
     await waitFor(async () => kinds.includes("context"), 400, 25)
-    assert.equal(peak, 1, `criterion: a context call must not overlap another instance's capture (peak=${peak} kinds=${kinds.join(",")})`)
+    assert.ok(kinds.includes("context"),
+      `criterion: the interactive context call proceeds under lock contention instead of stalling (kinds=${kinds.join(",")})`)
+    assert.equal(peak["compact-hook"], 1,
+      `criterion: a capture must never overlap another capture (peak=${JSON.stringify(peak)} kinds=${kinds.join(",")})`)
+    assert.equal(kinds.filter((k) => k === "compact-hook").length, 1,
+      `criterion: instance B skips its capture while the lock is held instead of spawning a second compact-hook (kinds=${kinds.join(",")})`)
     while (await waitFor(async () => gates.length > 0, 400, 25)) gates.shift()()
     await Promise.all([capture, context])
-    assert.equal(peak, 1, `criterion: capture and context stay serialised throughout (peak=${peak} kinds=${kinds.join(",")})`)
+    assert.equal(peak["compact-hook"], 1,
+      `criterion: captures stay serialised for the whole run (peak=${JSON.stringify(peak)} kinds=${kinds.join(",")})`)
     await Promise.all(cleanups.map((cleanup) => cleanup?.()))
   } finally {
+    // A throw before the gates are drained would otherwise park a gated compact-hook
+    // child on the module-scope kinChain, and its spawn would land in a later test's
+    // recorder (this test's own capture-peak and compact-hook-count assertions included).
+    while (gates.length > 0) gates.shift()()
+    await Promise.all(cleanups.map((cleanup) => cleanup?.()))
+    resetKinLockForTests()
     delete globalThis.Bun
   }
 })
@@ -2402,6 +2682,2168 @@ test("memory plugin skips orientation while a capture holds the kin lock", async
       "criterion: orientation still runs when no capture holds the lock")
     assert.ok(released.system.some((entry) => String(entry.text).includes("Kindex orientation")))
   } finally {
+    delete globalThis.Bun
+  }
+})
+
+// --- machine-wide idle cooldown (ACCEPTANCE.md) -------------------------------------
+// Shared fixture builder for the cooldown tests. Each instance gets its own temp
+// project directory and a shared temp stateRoot, small cooldown, and a per-instance
+// spawn sink so one instance's kin calls never land in another instance's recorder.
+const idleCooldownFixture = async ({
+  moduleUrl = "../plugins/kindex-compaction/index.js",
+  stateRoot, directory, workspaceID, sessionID, messages,
+  idleCooldownMs, captureOnIdle = true, extraOptions = {}, contextFails = false,
+}) => {
+  const mod = await import(moduleUrl)
+  const feed = eventFeed()
+  const spawned = []
+  const hooks = new Map()
+  const ctx = {
+    options: {
+      ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
+      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, captureOnIdle,
+      stateRoot, idleCooldownMs, ...extraOptions,
+    },
+    location: { directory, workspaceID, project: { directory } },
+    session: {
+      async context({ sessionID: requested }) {
+        if (requested !== sessionID) throw new Error(`unexpected context read for ${requested}`)
+        // The gone-session seam: 2.4.5 raises SessionNotFoundError (HTTP 404) for a
+        // deleted session rather than returning an empty list.
+        if (contextFails) throw new Error("SessionNotFoundError: the requested session does not exist (HTTP 404)")
+        return messages
+      },
+      async get() { throw new Error("session lookup must not run for located idle events") },
+      async hook(name, callback) { hooks.set(name, callback) },
+    },
+    event: { subscribe: (opts) => feed.subscribe(opts) },
+  }
+  // Installs its own base fake Bun so a caller that never installed one still gets a
+  // working spawn seam; a pre-installed fake (the usual spawnRecorder() pattern) is kept
+  // and wrapped below so its recorder stays the source of truth.
+  const previousBun = globalThis.Bun
+  if (!previousBun) {
+    globalThis.Bun = {
+      spawn() {
+        return {
+          stdout: readableStream("staged"),
+          stderr: readableStream(""),
+          exited: Promise.resolve(0),
+          kill() {},
+        }
+      },
+    }
+  }
+  const realSpawn = globalThis.Bun.spawn
+  globalThis.Bun = {
+    spawn(args, spawnOptions) {
+      // Filter by this fixture's directory: globalThis.Bun is process-global, so a
+      // foreign instance's kin call must not pollute this instance's recorder.
+      if (spawnOptions?.cwd === directory) {
+        spawned.push({ args, cwd: spawnOptions.cwd, input: spawnOptions.stdin == null
+          ? null : new TextDecoder().decode(spawnOptions.stdin) })
+      }
+      return realSpawn(args, spawnOptions)
+    },
+  }
+  const cleanup = async () => {
+    await innerCleanup?.()
+    globalThis.Bun = previousBun
+  }
+  const innerCleanup = await mod.default.setup(ctx)
+  return { mod, feed, spawned, hooks, ctx, cleanup }
+}
+
+const idleEvent = (sessionID, directory, workspaceID) => ({
+  type: "session.execution.succeeded", data: { sessionID }, location: { directory, workspaceID },
+})
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const heartbeatFile = (stateRoot) => join(stateRoot, "opencode", "kindex-compaction", ".last-idle")
+
+const heartbeatExists = async (stateRoot) => {
+  try {
+    await stat(heartbeatFile(stateRoot))
+    return true
+  } catch {
+    return false
+  }
+}
+
+test("idle cooldown 0 captures immediately and never writes the heartbeat file", async () => {
+  // Regression this catches: the cooldown path becoming unconditional, so the default
+  // configuration defers every idle capture behind a timer. Red if idleCooldownMs 0
+  // delays the compact-hook spawn, or if a .last-idle heartbeat file appears at all.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-zero-state-"))
+  const directory = join(root, "idle-zero-proj")
+  const spawned = spawnRecorder()
+  try {
+    const fixture = await idleCooldownFixture({
+      stateRoot, directory, workspaceID: "ws-idle-zero", sessionID: "idle-zero-session",
+      messages: [userMessage("u1", "idle cooldown zero capture")], idleCooldownMs: 0,
+    })
+    fixture.feed.push(idleEvent("idle-zero-session", directory, "ws-idle-zero"))
+    const captured = await waitFor(async () => compactHookCalls(fixture.spawned) > 0)
+    assert.equal(captured, true,
+      "criterion: idleCooldownMs 0 must capture on session.execution.succeeded immediately, as it does today")
+    assert.equal(await heartbeatExists(stateRoot), false,
+      "criterion: idleCooldownMs 0 must not write the shared .last-idle heartbeat file")
+    await fixture.cleanup()
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("idle cooldown defers capture until the machine has been quiet for the cooldown", async () =>
+  // Regression this catches: a cooldown that still captures on the idle event itself.
+  // Red if any compact-hook spawn happens before idleCooldownMs has elapsed after the
+  // idle event, or if no capture ever runs once the heartbeat has aged past the window.
+  {
+    const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-defer-state-"))
+    const directory = join(root, "idle-defer-proj")
+    const spawned = spawnRecorder()
+    try {
+      const fixture = await idleCooldownFixture({
+        stateRoot, directory, workspaceID: "ws-idle-defer", sessionID: "idle-defer-session",
+        messages: [userMessage("u1", "idle cooldown deferred capture")], idleCooldownMs: 100,
+      })
+      const startedAt = Date.now()
+      fixture.feed.push(idleEvent("idle-defer-session", directory, "ws-idle-defer"))
+      await sleep(40)
+      assert.equal(compactHookCalls(fixture.spawned), 0,
+        "criterion: an idle event with cooldown > 0 must not capture before the cooldown elapses")
+      assert.equal(await heartbeatExists(stateRoot), true,
+        "criterion: the idle event must write the shared .last-idle heartbeat file")
+      const captured = await waitFor(async () => compactHookCalls(fixture.spawned) > 0)
+      assert.equal(captured, true,
+        "criterion: the cooldown fire must capture once the machine is quiet for the cooldown")
+      assert.ok(Date.now() - startedAt >= 100,
+        "criterion: the capture must not run earlier than idleCooldownMs after the idle event")
+      await fixture.cleanup()
+    } finally {
+      delete globalThis.Bun
+    }
+  })
+
+test("idle events closer together than the cooldown keep deferring the capture", async () => {
+  // Regression this catches: a timer that is started once and never reset, so the
+  // debounce collapses to a fixed delay. Red if capture fires while idle events are
+  // still arriving closer together than idleCooldownMs, or never fires after the gap.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-debounce-state-"))
+  const directory = join(root, "idle-debounce-proj")
+  const spawned = spawnRecorder()
+  // Cooldown and event spacing, named so the margin below the deadline is explicit.
+  const COOLDOWN_MS = 100
+  const GAP_MS = 50
+  try {
+    const fixture = await idleCooldownFixture({
+      stateRoot, directory, workspaceID: "ws-idle-debounce", sessionID: "idle-debounce-session",
+      messages: [userMessage("u1", "idle debounce capture")], idleCooldownMs: COOLDOWN_MS,
+    })
+    for (let round = 0; round < 3; round++) {
+      fixture.feed.push(idleEvent("idle-debounce-session", directory, "ws-idle-debounce"))
+      // Checked GAP_MS after the event, i.e. COOLDOWN_MS - GAP_MS = 50ms = one full gap
+      // BEFORE the cooldown deadline. The previous check sat at exactly GAP_MS = the
+      // deadline, so a timer firing on time made a correct plugin look broken on a loaded
+      // Linux runner. A negative assertion needs margin EARLIER than the deadline, not later.
+      await sleep(GAP_MS)
+      assert.equal(compactHookCalls(fixture.spawned), 0,
+        `criterion: idle events ${GAP_MS}ms apart must keep deferring the capture (round ${round}, checked ${GAP_MS}ms after the event, ${COOLDOWN_MS - GAP_MS}ms before the ${COOLDOWN_MS}ms cooldown deadline)`)
+    }
+    const captured = await waitFor(async () => compactHookCalls(fixture.spawned) > 0)
+    assert.equal(captured, true,
+      "criterion: capture must fire once idle events stop and a full cooldown passes")
+    await fixture.cleanup()
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("another instance's idle heartbeat defers this instance's cooldown fire", async () => {
+  // Regression this catches: a per-instance in-memory cooldown that ignores the shared
+  // heartbeat file. Red if instance A captures while instance B's idle heartbeat is
+  // still younger than the cooldown, i.e. the two instances do not share one timer.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-shared-state-"))
+  const dirA = join(root, "idle-shared-a")
+  const dirB = join(root, "idle-shared-b")
+  const messages = [userMessage("u1", "shared heartbeat capture")]
+  const spawned = spawnRecorder()
+  try {
+    const a = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-a",
+      stateRoot, directory: dirA, workspaceID: "ws-idle-shared", sessionID: "idle-shared-a",
+      messages, idleCooldownMs: 100,
+    })
+    const b = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-b",
+      stateRoot, directory: dirB, workspaceID: "ws-idle-shared", sessionID: "idle-shared-b",
+      messages, idleCooldownMs: 100,
+    })
+    a.feed.push(idleEvent("idle-shared-a", dirA, "ws-idle-shared"))
+    await sleep(50)
+    b.feed.push(idleEvent("idle-shared-b", dirB, "ws-idle-shared"))
+    await sleep(80)
+    assert.equal(compactHookCalls(a.spawned), 0,
+      "criterion: instance B's idle heartbeat must defer instance A's cooldown fire")
+    const captured = await waitFor(async () => compactHookCalls(a.spawned) > 0)
+    assert.equal(captured, true,
+      "criterion: instance A must capture once the shared heartbeat ages past the cooldown")
+    await Promise.all([a.cleanup(), b.cleanup()])
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("an idle event from another location is ignored and does not hold the heartbeat", async () => {
+  // Regression this catches: the heartbeat written, or the pending set filled, before the
+  // location filter, so another location's idle either captures here or holds this
+  // location's cooldown open forever. Red if a foreign-directory idle event captures for
+  // this location, writes the heartbeat, or stops this location's own idle from firing.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-foreign-state-"))
+  const directory = join(root, "idle-foreign-proj")
+  const spawned = spawnRecorder()
+  try {
+    const fixture = await idleCooldownFixture({
+      stateRoot, directory, workspaceID: "ws-idle-foreign", sessionID: "idle-foreign-session",
+      messages: [userMessage("u1", "foreign location probe")], idleCooldownMs: 60,
+    })
+    fixture.feed.push(idleEvent("idle-foreign-session", join(root, "idle-elsewhere"), "ws-idle-foreign"))
+    await sleep(40)
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      "criterion: an idle event from another directory must not capture for this location")
+    assert.equal(await heartbeatExists(stateRoot), false,
+      "criterion: an idle event from another location must not write the shared heartbeat file")
+    fixture.feed.push(idleEvent("idle-foreign-session", directory, "ws-idle-foreign"))
+    const captured = await waitFor(async () => compactHookCalls(fixture.spawned) > 0)
+    assert.equal(captured, true,
+      "criterion: a foreign location's idle must not hold this location's cooldown open forever")
+    await fixture.cleanup()
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("the cooldown fire still honours a closed needsFlush gate", async () => {
+  // Regression this catches: the debounce flush skipping the markCaptured watermark, or
+  // capturing a session whose gate is closed. Red if the cooldown fire spawns kin for a
+  // session whose needsFlush gate is closed, or never records the captured watermark.
+  // The gate is forced open first so a fire that skipped the watermark cannot pass.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-gate-state-"))
+  const directory = join(root, "idle-gate-proj")
+  const store = createJournalStore(stateRoot, directory)
+  const captured = [userMessage("u1", "already captured content")]
+  const capturedText = serializeMessage(captured[0])
+  await seedJournal(store, "idle-gate-session", [{
+    key: messageKey(captured[0], capturedText), id: "u1", source: capturedText, topic: "idle gate",
+    chunks: [{
+      body: capturedText, state: "pending", attempts: 1,
+      nextAttemptAt: Date.now() + 3_600_000, firstSeenAt: Date.now(),
+    }],
+  }])
+  const spawned = spawnRecorder()
+  try {
+    const fixture = await idleCooldownFixture({
+      stateRoot, directory, workspaceID: "ws-idle-gate", sessionID: "idle-gate-session",
+      messages: captured, idleCooldownMs: 60,
+    })
+    assert.equal(needsFlush(captured, await store.read("idle-gate-session"), { minCaptureChars: 0 }), true,
+      "fixture is wrong: the gate already reports no new content, so zero kin proves nothing")
+    fixture.feed.push(idleEvent("idle-gate-session", directory, "ws-idle-gate"))
+    const fired = await waitFor(async () => {
+      const journal = await store.read("idle-gate-session")
+      return journal.messages.some((item) => item.captured === true) &&
+        needsFlush(captured, journal, { minCaptureChars: 0 }) === false
+    })
+    assert.equal(fired, true,
+      "criterion: the cooldown fire must still apply the markCaptured watermark")
+    assert.equal(compactHookCalls(spawned), 0,
+      "criterion: a session whose needsFlush gate is closed must not be captured at the cooldown fire")
+    await fixture.cleanup()
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+test("deleting a session pending in the cooldown flushes it before the drain", async () => {
+  // Regression this catches: the widened tail-loss window, where a session deleted
+  // inside the cooldown is drained from the stored journal and its recent live turns
+  // are never captured. Red if session.deleted for a pending session does not run the
+  // live includeRecent capture, or reads session context after the journal is dropped.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-delete-state-"))
+  const directory = join(root, "idle-delete-proj")
+  const spawned = spawnRecorder()
+  const warnings = []
+  const realWarn = console.warn
+  console.warn = (...args) => { warnings.push(args.join(" ")) }
+  try {
+    const fixture = await idleCooldownFixture({
+      stateRoot, directory, workspaceID: "ws-idle-delete", sessionID: "idle-delete-session",
+      messages: [userMessage("u1", "recent turn before deletion")], idleCooldownMs: 400,
+    })
+    try {
+      fixture.feed.push(idleEvent("idle-delete-session", directory, "ws-idle-delete"))
+      await sleep(30)
+      assert.equal(compactHookCalls(fixture.spawned), 0,
+        "premise: the session must still be pending inside the cooldown window")
+      fixture.feed.push({
+        type: "session.deleted", data: { sessionID: "idle-delete-session" },
+        location: { directory, workspaceID: "ws-idle-delete" },
+      })
+      // The deleted handler's capture is asynchronous (enqueue -> flushJournal -> kin
+      // child), so await the spawn itself: journal absence proves nothing, because the
+      // file is only written by that same capture.
+      const captured = await waitFor(() => fixture.spawned.some((c) => c.args.includes("compact-hook") && String(c.input || "").includes("recent turn before deletion")), 300, 5)
+      assert.equal(captured, true,
+        "criterion: session.deleted for a pending session must capture its recent turns before the drain")
+      const store = createJournalStore(stateRoot, directory)
+      const journalFile = join(store.dir,
+        `${createHash("sha256").update("idle-delete-session").digest("hex")}.json`)
+      const dropped = await waitFor(async () => {
+        try {
+          await access(journalFile)
+          return false
+        } catch {
+          return true
+        }
+      }, 100, 5)
+      assert.equal(dropped, true, "criterion: the deleted session's journal must still be dropped")
+      assert.ok(warnings.some((line) => line.includes("idle-delete-session") && line.includes("dropped")))
+      // Cross the 400ms cooldown, plus a margin for a loaded machine, so the timer the
+      // delete left running fires INSIDE this window. The recorder is re-read here, not
+      // from a snapshot taken before the sleep, which would hide a late spawn.
+      // Red if the abandoned timer re-captures the session — that happens if a change
+      // re-adds it to pendingIdle, or if the timer fires before the delete drains the set.
+      // Nothing downstream would suppress that second capture: the delete path never calls
+      // markCaptured, so needsFlush (index.js:624) still reports the turn as new.
+      await sleep(650)
+      const liveAfter = fixture.spawned
+        .filter(({ args }) => args.includes("compact-hook"))
+        .filter(({ input }) => typeof input === "string" && input.includes("recent turn before deletion"))
+      assert.equal(liveAfter.length, 1,
+        `criterion: the deleted session must be flushed once, not again by the abandoned cooldown timer (found ${liveAfter.length})`)
+    } finally {
+      await fixture.cleanup()
+    }
+  } finally {
+    console.warn = realWarn
+    delete globalThis.Bun
+  }
+})
+
+test("the compaction hook is not debounced by the idle cooldown", async () => {
+  // Regression this catches: the cooldown wrapping every trigger instead of only
+  // session.execution.succeeded (the runtime turn-completion event). Red if the compaction
+  // hook's capture is delayed by idleCooldownMs or
+  // never runs while the machine is inside the cooldown window.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-compact-state-"))
+  const directory = join(root, "idle-compact-proj")
+  const hooks = new Map()
+  const spawned = spawnRecorder()
+  try {
+    const mod = await import("../plugins/kindex-compaction/index.js")
+    const ctx = {
+      options: {
+        ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
+        chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, captureOnCompact: true,
+        stateRoot, idleCooldownMs: 5000,
+      },
+      location: { directory, workspaceID: "ws-idle-compact", project: { directory } },
+      session: {
+        async context() { return [userMessage("u1", "compaction hook capture")] },
+        async hook(name, callback) { hooks.set(name, callback) },
+      },
+      event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
+    }
+    const cleanup = await mod.default.setup(ctx)
+    await hooks.get("compaction")({ sessionID: "idle-compact-session", system: [] })
+    const captured = await waitFor(async () => compactHookCalls(spawned) > 0, 40, 5)
+    assert.equal(captured, true,
+      "criterion: the compaction hook must capture immediately regardless of idleCooldownMs")
+    await cleanup()
+  } finally {
+    delete globalThis.Bun
+  }
+})
+
+// --- compaction must not block on capture (ACCEPTANCE.md) ----------------------------
+// Criterion 1. Regression this catches: the deployed config silently reverting to the
+// default captureOnCompact true, so every compaction runs a knowledge capture inline.
+// RED on current code: opencode.json has no captureOnCompact key at all, so the assert
+// below reads undefined !== false.
+test("the deployed config disables capture-on-compaction", async () => {
+  const config = JSON.parse(await readFile(new URL("../opencode.json", import.meta.url), "utf8"))
+  const entry = config.plugin.find((item) => Array.isArray(item) && item[0] === "./plugins/kindex-compaction")
+  assert.ok(entry, "opencode.json has no ./plugins/kindex-compaction plugin entry")
+  assert.equal(entry[1].captureOnCompact, false,
+    `criterion: opencode.json must set "captureOnCompact": false (found ${JSON.stringify(entry[1].captureOnCompact)})`)
+})
+
+// Criteria 2 and 5. Regression this catches: the compaction-triggered capture waiting on
+// the machine-wide .kin-lock with the default KIN_LOCK_WAIT_MS (900000) and then spawning
+// kin anyway. RED on current code: with the lock held by another process, the hook's
+// capture blocks past the short bound and records a compact-hook spawn, and the chunk is
+// taken off pending (inflight, attempts incremented, backoff set) instead of staying
+// pending.
+test("a compaction capture skips instead of waiting when the machine-wide kin lock is held", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-compact-lock-state-"))
+  const directory = join(root, "compact-lock-proj")
+  const releaseLock = await holdKinLock(stateRoot)
+  let hookCall
+  try {
+    const fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=compact-lock",
+      stateRoot, directory, workspaceID: "ws-compact-lock", sessionID: "compact-lock-session",
+      messages: [userMessage("u1", "compaction capture while lock is held")],
+      idleCooldownMs: 0,
+      // Deliberately small: the production lock wait is KIN_LOCK_WAIT_MS (900000), so
+      // without this the hook would block on the held lock instead of skipping.
+      extraOptions: { captureOnCompact: true, interactiveLockWaitMs: 250 },
+    })
+    const hooks = fixture.hooks
+    const startedAt = Date.now()
+    // Do not await the hook: on current code it blocks for KIN_LOCK_WAIT_MS (900000),
+    // which would hang the run instead of reporting a red test. Race it against the
+    // bound so the failure is fast, and swallow a late rejection so it cannot surface
+    // as an unhandled rejection after the test ends.
+    hookCall = hooks.get("compaction")({ sessionID: "compact-lock-session", system: [] })
+    hookCall.catch(() => {})
+    const outcome = await Promise.race([
+      hookCall.then(() => "hook"),
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 5000)),
+    ])
+    const elapsed = Date.now() - startedAt
+    assert.equal(outcome, "hook",
+      "criterion: the compaction capture must return within the interactive lock wait instead of blocking on the 15-minute machine-wide wait")
+    assert.ok(elapsed < 5_000,
+      `criterion: the compaction hook must return within ~interactiveLockWaitMs while the lock is held (took ${elapsed}ms)`)
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      "criterion: a lock-busy compaction must spawn no kin compact-hook child")
+
+    const store = createJournalStore(stateRoot, directory)
+    const journal = await store.read("compact-lock-session")
+    const journaled = journal.messages.find((item) => item.id === "u1")
+    assert.ok(journaled, "criterion: criterion 5 — the skipped capture must still journal the message body")
+    assert.ok(journaled.source.includes("compaction capture while lock is held"),
+      "criterion: criterion 5 — the journaled source must hold the message body for a later flush")
+    assert.ok(journaled.chunks.length > 0, "criterion: criterion 5 — the skipped capture must still chunk the source")
+    for (const chunk of journaled.chunks) {
+      assert.equal(chunk.state, "pending",
+        `criterion: a lock-busy skip must leave the chunk pending (found ${chunk.state})`)
+      assert.equal(chunk.attempts, 0,
+        `criterion: a lock-busy skip must not increment attempts (found ${chunk.attempts})`)
+      assert.ok(!(chunk.nextAttemptAt > Date.now()),
+        `criterion: a lock-busy skip must set no backoff nextAttemptAt (found ${chunk.nextAttemptAt})`)
+    }
+    await fixture.cleanup()
+  } finally {
+    // On the red path hookCall is still pending on the 15-minute lock wait and the
+    // plugin offers no hook-level cancellation (cleanup only aborts the event
+    // controller). Awaiting it here would reintroduce the hang, so it is detached
+    // with its rejection swallowed; the race timer is short-lived.
+    hookCall?.catch(() => {})
+    await releaseLock()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 3. Regression this catches: capture being disabled at the hook level rather
+// than at the config level, which would take the durable-memory injection down with it.
+// GREEN before and after — the hook must still call kin context and push the block for
+// BOTH captureOnCompact settings.
+test("the compaction hook still injects durable memory with captureOnCompact false", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-compact-context-state-"))
+  const directory = join(root, "compact-context-proj")
+  const hooks = new Map()
+  let cleanup
+  // The recorder installs globalThis.Bun, so it must be in place before setup(): the
+  // plugin resolves directory as project.directory || directory, which is `directory`
+  // here, and the recorder captures every spawn unconditionally.
+  const spawned = spawnRecorder()
+  try {
+    const mod = await import("../plugins/kindex-compaction/index.js?instance=compact-context")
+    const ctx = {
+      options: {
+        ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
+        chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, captureOnCompact: false,
+        stateRoot,
+      },
+      location: { directory, workspaceID: "ws-compact-context", project: { directory } },
+      session: {
+        async context() { return [userMessage("u1", "which decisions should we preserve")] },
+        async hook(name, callback) { hooks.set(name, callback) },
+      },
+      event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
+    }
+    cleanup = await mod.default.setup(ctx)
+    const event = { sessionID: "compact-context-session", system: [] }
+    await hooks.get("compaction")(event)
+    assert.ok(spawned.some(({ args }) => args.includes("context")),
+      `criterion: the compaction hook must still call kin context (spawned=${spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    assert.ok(event.system.some((part) => part.type === "text" &&
+      String(part.text).startsWith("Durable project memory from Kindex:\n\n")),
+      "criterion: the compaction hook must still push the durable-memory block into event.system")
+    assert.equal(compactHookCalls(spawned), 0,
+      "criterion: captureOnCompact false must not spawn a compact-hook child")
+    await cleanup()
+  } finally {
+    await cleanup?.()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 4. Regression this catches: the shortened lock wait being applied to the
+// background capture paths too, so an idle capture that finds the lock busy skips its
+// chunks instead of waiting for the other process's kin child to finish.
+// GREEN before and after — the idle path keeps the full KIN_LOCK_WAIT_MS wait.
+test("idle capture still waits for the machine-wide lock instead of skipping its chunks", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-lock-state-"))
+  const directory = join(root, "idle-lock-proj")
+  const releaseLock = await holdKinLock(stateRoot)
+  let fixture
+  try {
+    const spawned = spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-lock",
+      stateRoot, directory, workspaceID: "ws-idle-lock", sessionID: "idle-lock-session",
+      messages: [userMessage("u1", "idle capture while lock is held")],
+      idleCooldownMs: 0,
+      // Deliberately tiny: if the idle path ever adopts the interactive wait, it gives up
+      // here and the capture below never happens.
+      extraOptions: { interactiveLockWaitMs: 250 },
+    })
+    fixture.feed.push(idleEvent("idle-lock-session", directory, "ws-idle-lock"))
+    await sleep(500)
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      "premise: the held lock must keep the idle capture from spawning kin")
+    await releaseLock()
+    const captured = await waitFor(async () => compactHookCalls(fixture.spawned) > 0, 4_000, 25)
+    assert.equal(captured, true,
+      "criterion: the idle path must keep the full KIN_LOCK_WAIT_MS wait and capture once the lock frees")
+    await fixture.cleanup()
+  } finally {
+    await fixture?.cleanup()
+    await releaseLock()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 4. Regression this catches: the shortened wait being applied to the
+// session.deleted tail capture, so a tail flush that finds the lock busy drops its
+// chunks to a skip and the deleted session's backlog is stranded.
+// GREEN before and after — the tail capture keeps the full KIN_LOCK_WAIT_MS wait.
+test("the deleted-session tail capture still waits for the machine-wide lock", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-tail-lock-state-"))
+  const directory = join(root, "tail-lock-proj")
+  const store = createJournalStore(stateRoot, directory)
+  const message = userMessage("u1", "tail capture while the lock is held")
+  const text = serializeMessage(message)
+  await seedJournal(store, "tail-lock-session", [{
+    key: messageKey(message, text), id: "u1", source: text, topic: "tail lock",
+    chunks: [{ body: text, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: Date.now() }],
+  }])
+  const releaseLock = await holdKinLock(stateRoot)
+  let fixture
+  try {
+    const spawned = spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=tail-lock",
+      stateRoot, directory, workspaceID: "ws-tail-lock", sessionID: "tail-lock-session",
+      messages: [message], idleCooldownMs: 0,
+      extraOptions: { interactiveLockWaitMs: 250 },
+    })
+    fixture.feed.push({
+      type: "session.deleted", data: { sessionID: "tail-lock-session" },
+      location: { directory, workspaceID: "ws-tail-lock" },
+    })
+    await sleep(500)
+    assert.equal(compactHookCalls(spawned), 0,
+      "premise: the held lock must keep the tail capture from spawning kin")
+    await releaseLock()
+    const captured = await waitFor(async () => compactHookCalls(spawned) > 0, 4_000, 25)
+    assert.equal(captured, true,
+      "criterion: the deleted-session tail must keep the full KIN_LOCK_WAIT_MS wait and capture once the lock frees")
+    await fixture.cleanup()
+  } finally {
+    await fixture?.cleanup()
+    await releaseLock()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 4. Regression this catches: the one-kin-child serialisation being relaxed on
+// the background paths along with the shortened compaction wait. GREEN before and after —
+// mirrors the existing cross-instance serialisation guards, for the idle and tail paths.
+test("idle and deleted-tail capture never run two kin children at once", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-serial-state-"))
+  const dirA = join(root, "serial-a")
+  const dirB = join(root, "serial-b")
+  let active = 0
+  let peak = 0
+  const gates = []
+  const inner = spawnRecorder()
+  globalThis.Bun = {
+    spawn(args, spawnOptions) {
+      if (!args.includes("compact-hook")) return inner.spawn(args, spawnOptions)
+      active++
+      peak = Math.max(peak, active)
+      return {
+        stdout: readableStream("# Kindex: staged 1"),
+        stderr: readableStream(""),
+        exited: new Promise((resolve) => gates.push(() => { active--; resolve(0) })),
+        kill() {},
+      }
+    },
+  }
+  try {
+    const a = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=serial-a",
+      stateRoot, directory: dirA, workspaceID: "ws-serial", sessionID: "serial-session-a",
+      messages: [userMessage("u1", "serialised idle capture a")], idleCooldownMs: 0,
+    })
+    const b = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=serial-b",
+      stateRoot, directory: dirB, workspaceID: "ws-serial", sessionID: "serial-session-b",
+      messages: [userMessage("u1", "serialised idle capture b")], idleCooldownMs: 0,
+    })
+    try {
+      a.feed.push(idleEvent("serial-session-a", dirA, "ws-serial"))
+      const firstStarted = await waitFor(async () => active > 0)
+      assert.equal(firstStarted, true, "premise: the first instance never started a kin child")
+      b.feed.push({
+        type: "session.deleted", data: { sessionID: "serial-session-b" },
+        location: { directory: dirB, workspaceID: "ws-serial" },
+      })
+      await sleep(200)
+      assert.equal(peak, 1,
+        `criterion: an idle capture and a deleted-tail capture must not overlap kin children (peak=${peak})`)
+      const drain = async () => {
+        const settled = await waitFor(async () => gates.length > 0, 400, 25)
+        if (settled) gates.shift()()
+        return settled
+      }
+      while (await drain()) { /* release each serialised child as it starts */ }
+      assert.equal(peak, 1,
+        `criterion: kin children stay serialised for the whole capture (peak=${peak})`)
+      await Promise.all([a.cleanup(), b.cleanup()])
+    } finally {
+      // Every gated child must be released even when an assertion above throws, otherwise
+      // a pending exited promise stays on the module-scope kinChain.
+      while (gates.length) gates.shift()()
+      await Promise.all([a.cleanup(), b.cleanup()])
+    }
+  } finally {
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// --- close three idle-cooldown gaps (ACCEPTANCE.md criteria 1-3) ---------------------
+// All three are RED on current code: each pins a behaviour that does not exist yet in
+// plugins/kindex-compaction/index.js. The three use distinct module instances, state
+// roots, and directories, so a leaked timer or kin child from one cannot settle into
+// another's recorder.
+
+// Criterion 1 + criterion 4. Regression this catches: session.execution.started touches
+// the heartbeat exactly once (index.js:781-790) and OpenCode sends it once per turn, so a
+// turn that outlives idleCooldownMs has an aged heartbeat by the time the debounce fires
+// and gets a kin child running underneath it.
+//
+// Event stream, per criterion 4: exactly ONE session.execution.started and no end event
+// for the whole busy window. Nothing here re-pushes a synthetic heartbeat — OpenCode does
+// not produce one, and a test that manufactures one passes against a fix that does not
+// work. The turn's duration is real elapsed time, not repeated events.
+//
+// Red today: the single started touch ages out at COOLDOWN_MS, the armed fire in
+// idleQuietThenFlush (index.js:658-671) finds `remaining <= 0`, and flushPendingIdle
+// captures while the session is still running — so the no-capture poll below goes red.
+// Green with the fix: a non-empty running-session set keeps the heartbeat re-written, so
+// the fire keeps re-arming and no spawn can happen.
+//
+// The second half is the keep-property: the end event must actually remove the session
+// from the running set, otherwise a working-looking fix would strand the session and this
+// same assertion would go red waiting for a capture that never comes.
+test("a turn that outlives the cooldown is never captured under", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-turn-long-state-"))
+  const directory = join(root, "turn-long-proj")
+  const sessionID = "turn-long-session"
+  const COOLDOWN_MS = 300
+  // The busy window: 5x the cooldown, so the debounce deadline is crossed at least four
+  // times while the turn is still running. Comfortably below the 180s per-test budget.
+  //
+  // Was 3x, which flaked once in two full-suite runs: the poll reached 27 of its window
+  // before a spawn landed, i.e. the re-arm chain slipped by roughly one cooldown under
+  // suite load. The extra 2x is slack for that slip and costs 600ms.
+  const BUSY_MS = 5 * COOLDOWN_MS
+  // Poll step. Far below the cooldown, so a spawn that lands anywhere in the window is
+  // caught by the next check.
+  const STEP_MS = 20
+  // Post-end capture budget: 400 attempts x 10ms = ~4s of wall clock, ~13x the cooldown it
+  // waits out. Generous because the fix re-arms for the remaining cooldown after the end
+  // event, and the running-set entry must be dropped first.
+  const CAPTURE_ATTEMPTS = 400
+  let fixture
+  try {
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=turn-long",
+      stateRoot, directory, workspaceID: "ws-turn-long", sessionID,
+      messages: [userMessage("u1", "a turn that runs past the cooldown")],
+      idleCooldownMs: COOLDOWN_MS,
+    })
+    // Arm the debounce: session.execution.succeeded with a positive cooldown writes the
+    // shared heartbeat, joins pendingIdle, and arms the cooldown fire (index.js:793-802).
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-turn-long"))
+    await sleep(40)
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      "premise: an idle event inside the cooldown must not capture yet")
+    assert.equal(await heartbeatExists(stateRoot), true,
+      "premise: the idle event must write the shared heartbeat")
+    // The turn begins. One event, the way OpenCode sends it.
+    fixture.feed.push({
+      type: "session.execution.started", data: { sessionID },
+      location: { directory, workspaceID: "ws-turn-long" },
+    })
+    // The forbidden outcome, polled across 3x the cooldown with the turn unfinished. The
+    // poll reads the live spawn recorder, so a spawn that lands late in the window is
+    // caught by the next check; STEP_MS is far below the cooldown, so nothing slips between
+    // checks.
+    const busyDeadline = Date.now() + BUSY_MS
+    let polls = 0
+    while (Date.now() < busyDeadline) {
+      assert.equal(compactHookCalls(fixture.spawned), 0,
+        `criterion: a turn that outlives idleCooldownMs must not be captured underneath it (poll ${polls}, ~${BUSY_MS / COOLDOWN_MS}x the cooldown after a single session.execution.started)`)
+      polls++
+      await sleep(STEP_MS)
+    }
+    // Guards against a busy window that silently collapsed to a few polls, which would
+    // leave the assertion above with no real window behind it.
+    assert.ok(polls >= 4 * COOLDOWN_MS / STEP_MS,
+      `premise: the busy window was too short to cross the cooldown five times (polls=${polls}, step=${STEP_MS}ms)`)
+    // Let the single started event finish its async handler before the end event is pushed.
+    // The subscription loop awaits each event's handler, but the handler reaches its
+    // continue only after several awaits, so an immediately following end event could
+    // otherwise be processed first and leave the running entry added after it was removed
+    // — which would hang the capture assertion below for a reason unrelated to the
+    // criterion.
+    await sleep(100)
+    // The turn ends for real: one end event, which must drop the running entry.
+    fixture.feed.push({
+      type: "session.execution.succeeded", data: { sessionID },
+      location: { directory, workspaceID: "ws-turn-long" },
+    })
+    const captured = await waitFor(async () => compactHookCalls(fixture.spawned) > 0, CAPTURE_ATTEMPTS, 10)
+    assert.equal(captured, true,
+      "criterion: an end event must release the session so a full cooldown after it captures — the running set must not hold a finished session busy forever")
+  } finally {
+    // Declared above the try and every step guarded, so a throw in cleanup() cannot skip
+    // the kin-chain reset or the spawn-seam restore. The cooldown/refresh timers are still
+    // armed on a red run; cleanup() is what disposes them, and it runs here only.
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 1's staleness bound. Regression this catches: a running-session set with no
+// age bound, so one lost session.execution.succeeded/.failed/.interrupted holds the shared
+// heartbeat busy forever and this machine never captures again.
+//
+// Same honest stream as the test above: ONE session.execution.started and deliberately no
+// end event at all — that missing end event IS the scenario. Red if the staleness bound is
+// removed: the entry is never dropped, the refresh timer keeps rewriting the heartbeat, and
+// the capture assertion below never sees a spawn. Red the other way too, if the running-turn
+// deferral is removed: the premise assertion at DEFER_MS sees the cooldown-only capture.
+test("a missed turn-end event cannot block capture forever", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-turn-stale-state-"))
+  const directory = join(root, "turn-stale-proj")
+  const sessionID = "turn-stale-session"
+  const COOLDOWN_MS = 1_000
+  // The staleness cap, passed through extraOptions (the implementer adds the DEFAULTS
+  // entry; this test must not depend on it). Well under the 180s per-test budget.
+  //
+  // Deliberately ABOVE the cooldown. The refresh interval is
+  // max(50, floor(COOLDOWN_MS/4)) = 250ms (index.js:738). While the entry is live the
+  // heartbeat is rewritten every tick, so a plugin that defers correctly cannot capture
+  // before the entry is dropped; putting the cap above COOLDOWN_MS is what makes the
+  // deferral assertion below non-vacuous.
+  const RUNNING_MAX_MS = 2_000
+  // index.js:738 for this cooldown.
+  const REFRESH_MS = Math.max(50, Math.floor(COOLDOWN_MS / 4))
+  // When the "still deferred" assertion is checked, measured from the started event: 1_800ms.
+  // Two bounds must hold at once, and both are arithmetic, not measurement:
+  //
+  //   1. T_defer > COOLDOWN_MS. 1_800 > 1_000, margin 800ms = 3.2 intervals. This is the
+  //      premise the previous round deleted: a plugin with NO running-turn deferral at all
+  //      (session.execution.started never marks the machine busy) leaves the last heartbeat
+  //      touch at the idle event, so it captures at ~COOLDOWN_MS = 1_000ms, comfortably
+  //      before 1_800ms, and the assertion below goes red. Check any T_defer <=
+  //      COOLDOWN_MS and that same mutant passes, which is how the criterion was lost.
+  //
+  //   2. RUNNING_MAX_MS + COOLDOWN_MS - T_defer >= 4 * REFRESH_MS. The entry is dropped on
+  //      the first tick at age > RUNNING_MAX_MS, so the drop tick is in [2_000, 2_250]. That
+  //      tick returns at index.js:726-729 WITHOUT touching the heartbeat, so the last touch
+  //      is the previous tick, at dropTick - REFRESH_MS <= RUNNING_MAX_MS = 2_000ms. Capture
+  //      then needs a full quiet cooldown after that touch, so the earliest legitimate
+  //      capture is >= RUNNING_MAX_MS + COOLDOWN_MS = 3_000ms. Margin = 3_000 - 1_800 =
+  //      1_200ms = 4.8 intervals, so Linux timer granularity cannot flip this either way.
+  const DEFER_MS = 1_800
+  // Poll step, used by the post-drop capture poll below. Well under both the cooldown and
+  // the cap, so a spawn is noticed as soon as it lands.
+  const STEP_MS = 20
+  // Post-drop capture budget: 400 attempts x 20ms = ~8s of wall clock, 8x the cooldown and
+  // 4x the cap it waits out. The poll's first check is ~1_800ms after the started event, so
+  // the window also covers the earliest legitimate capture (~3.0s) and the latest the
+  // refresh timer can push it (~3.25s, plus the cooldown re-arm and spawn-recorder lag) with
+  // roughly 5s of slack. Wide margins on both sides so the staleness drop is not a coin
+  // flip against the refresh timer.
+  const CAPTURE_ATTEMPTS = 400
+  let fixture
+  try {
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=turn-stale",
+      stateRoot, directory, workspaceID: "ws-turn-stale", sessionID,
+      messages: [userMessage("u1", "a turn whose end event never arrived")],
+      idleCooldownMs: COOLDOWN_MS,
+      extraOptions: { runningTurnMaxMs: RUNNING_MAX_MS },
+    })
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-turn-stale"))
+    await sleep(40)
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      "premise: an idle event inside the cooldown must not capture yet")
+    // One started event, and this is the last event this session ever receives.
+    fixture.feed.push({
+      type: "session.execution.started", data: { sessionID },
+      location: { directory, workspaceID: "ws-turn-stale" },
+    })
+    // Premise: the running entry really does hold the machine busy past the point where the
+    // cooldown alone would have captured. Without this, a capture that arrived at ~the
+    // cooldown would pass for the wrong reason (no running-turn deferral at all) and the
+    // criterion would be untested.
+    await sleep(DEFER_MS)
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      `criterion: while the turn is still held running, the cooldown must keep deferring the capture (checked ${DEFER_MS}ms, ${(DEFER_MS / COOLDOWN_MS).toFixed(2)}x the cooldown and ${(DEFER_MS / RUNNING_MAX_MS).toFixed(2)}x the cap, after one session.execution.started; a plugin with no running-turn deferral captures at ~${COOLDOWN_MS}ms, earliest legitimate capture is ~${RUNNING_MAX_MS + COOLDOWN_MS}ms, ${RUNNING_MAX_MS + REFRESH_MS + COOLDOWN_MS}ms at the latest)`)
+    // Then the entry goes stale and is dropped on a refresh tick, so capture resumes even
+    // though no end event ever arrives.
+    const captured = await waitFor(async () => compactHookCalls(fixture.spawned) > 0, CAPTURE_ATTEMPTS, STEP_MS)
+    assert.equal(captured, true,
+      `criterion: a running-turn entry older than runningTurnMaxMs must be dropped so a missed end event cannot block capture forever (no compact-hook spawn within ~8s of a turn started with runningTurnMaxMs=${RUNNING_MAX_MS}ms)`)
+  } finally {
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 2. Regression this catches: pendingIdle is an in-memory Set (index.js:562)
+// and the dispose handler (index.js:778-782) drops it without flushing, so a debounced
+// idle session has NOTHING on disk — sweepOnce cannot recover it either, and a session
+// ending within idleCooldownMs of OpenCode closing is never captured. Red if the journal
+// file for the pending session is absent, or present but without the turn's serialized
+// text, before the cooldown elapses.
+test("a debounced idle session is journalled on disk before the cooldown elapses", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-disk-state-"))
+  const directory = join(root, "idle-disk-proj")
+  const sessionID = "idle-disk-session"
+  const message = userMessage("u1", "debounced turn written to disk")
+  const serialized = serializeMessage(message)
+  // Comfortably longer than the journal poll below, so the poll window and the no-spawn
+  // assertion both sit well inside the cooldown. The fixture is disposed before the
+  // cooldown can elapse, which is what keeps a late capture out of a later test's
+  // recorder.
+  const COOLDOWN_MS = 1_500
+  // The journal poll's wall-clock budget: 40 attempts x 10ms = ~400ms. It must stay far
+  // below COOLDOWN_MS, because the assertion is only meaningful if the poll window closes
+  // before any cooldown flush could begin — flushJournal writes the journal at
+  // index.js:428 and spawns kin at :435, so a poll that reaches the deadline would be
+  // satisfied by the real cooldown flush and pass for the wrong reason.
+  const POLL_MS = 400
+  const journalFile = join(
+    createJournalStore(stateRoot, directory).dir,
+    `${createHash("sha256").update(sessionID).digest("hex")}.json`,
+  )
+  let fixture
+  try {
+    const spawned = spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-disk",
+      stateRoot, directory, workspaceID: "ws-idle-disk", sessionID,
+      messages: [message], idleCooldownMs: COOLDOWN_MS,
+    })
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-idle-disk"))
+    const journalled = await waitFor(async () => {
+      try {
+        return (await readFile(journalFile, "utf8")).includes(serialized)
+      } catch {
+        return false
+      }
+    }, POLL_MS / 10, 10)
+    assert.equal(journalled, true,
+      `criterion: a debounced idle flush must write the session's serialized turns to the on-disk journal immediately, without capturing (looked for ${journalFile})`)
+    // Reached ~400ms after the idle event, i.e. with over a second of the 1500ms cooldown
+    // still unspent, and the poll window itself closed a full second before the deadline.
+    // A zero spawn count here is therefore a real "written without capturing", not a race
+    // the cooldown flush happened to lose.
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      "criterion: journalling a debounced idle session must not capture it early")
+    // Disposed only in the finally, before the cooldown can elapse.
+  } finally {
+    await fixture?.cleanup()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 3. Regression this catches: in the session.deleted path the recent-turn
+// capture (index.js:757-764) shares the handler's try, so a ctx.session.context()
+// rejection skips the flushStoredJournal enqueue at :765 and the catch at :776 retains
+// the journal, stranding a 2.4.5 SessionNotFoundError (HTTP 404) backlog forever. Red if
+// the deleted session's journal is still on disk after the handler has finished, if the
+// stored backlog was never captured, or if the failed tail capture goes unlogged.
+//
+// The premise must reach that branch: it is gated on pendingIdle.has(sessionID), so the
+// session has to be genuinely pending inside a POSITIVE cooldown when session.deleted
+// arrives (the setup the test at tests:2782 uses). With idleCooldownMs 0 the
+// session.execution.succeeded handler captures at once and never populates pendingIdle,
+// the branch is unreachable, and the test asserts nothing about the criterion.
+//
+// The drain-failure safety property (a failing drain retains the journal) is pinned by
+// the existing test at tests:757, which is unchanged.
+test("a deleted session's journal drains even when the recent-turn capture fails", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-tail-fail-state-"))
+  const directory = join(root, "tail-fail-proj")
+  const sessionID = "tail-fail-session"
+  const backlog = [userMessage("u-seed", "stored backlog awaiting the drain")]
+  const backlogText = serializeMessage(backlog[0])
+  // Declared outside the try: the finally must read it, and nothing in the finally may
+  // depend on a binding the try creates.
+  let fixture
+  try {
+    // The backlog chunk is deliberately DUE (nextAttemptAt 0), so the drain really
+    // captures it: the criterion's "drain regardless" is then observable as a spawn, not
+    // as the absence of one.
+    //
+    // It is also deliberately NOT YET DUE for the startup sweep (index.js:810 ->
+    // sweepOnce, index.js:163-176). That sweep runs against this very file the moment the
+    // plugin is set up, before any event is fed, and with a failing session.context() its
+    // ctx.capture logs `sweep skipped <sessionID>` and leaves the journal alone. Two
+    // consequences, both pinned below: the sweep's line names this session and must never
+    // satisfy the tail-capture assertion, and the sweep must not consume this chunk, or
+    // the drain would have nothing to spawn. The sweep's only filter is the FILE mtime
+    // against sweepStaleMs (index.js:168-172), so the file is backdated well past that
+    // window and extraOptions pins sweepStaleMs far below the backdate; the chunk's own
+    // firstSeenAt stays recent so abandonChunks leaves it pending for the drain.
+    await seedJournal(createJournalStore(stateRoot, directory), sessionID, [{
+      key: messageKey(backlog[0], backlogText), id: "u-seed", source: backlogText, topic: "tail fail",
+      chunks: [{
+        body: backlogText, state: "pending", attempts: 0, nextAttemptAt: 0,
+        // Born now: well inside abandonAfterMs, so the drain finds it pending and due.
+        firstSeenAt: Date.now(),
+      }],
+    }])
+    const journalFile = join(
+      createJournalStore(stateRoot, directory).dir,
+      `${createHash("sha256").update(sessionID).digest("hex")}.json`,
+    )
+    // Backdated two days, so the startup sweep sees the file as stale and takes it —
+    // the same backdate the sweep test at tests:1293 uses.
+    const stale = new Date(Date.now() - 48 * 3600 * 1000)
+    await utimes(journalFile, stale, stale)
+    const spawned = spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=tail-fail",
+      stateRoot, directory, workspaceID: "ws-tail-fail", sessionID,
+      // A positive cooldown is what makes the session pending, which is what makes the
+      // branch this criterion is about reachable. Comfortably longer than everything this
+      // test does, so the cooldown timer can never flush ahead of the delete; cleanup()
+      // in the finally disposes the plugin and clears it.
+      messages: backlog, idleCooldownMs: 5_000,
+      // Pins the sweep's staleness window far below the backdate above, so the sweep
+      // definitely takes this journal rather than skipping it as fresh.
+      extraOptions: { sweepStaleMs: 60_000 },
+      // The session is gone: 2.4.5 raises SessionNotFoundError (HTTP 404) rather than
+      // returning an empty list, so the recent-turn capture must fail, not return [].
+      contextFails: true,
+    })
+    const lines = []
+    const realWarn = console.warn
+    const realError = console.error
+    const record = (...args) => lines.push(args.map(String).join(" "))
+    console.warn = record
+    console.error = record
+    try {
+      // Put the session in pendingIdle: with a positive cooldown,
+      // session.execution.succeeded defers capture and joins the pending set
+      // (index.js:793-802). Without this the delete handler's tail branch is skipped and
+      // the criterion's code never runs.
+      fixture.feed.push(idleEvent(sessionID, directory, "ws-tail-fail"))
+      // Premise, before the console is captured: the startup sweep has taken this journal
+      // and failed on the same session.context() seam, which is exactly the line that
+      // must not be allowed to stand in for the tail-capture log below.
+      const swept = await waitFor(async () => lines.some((line) =>
+        line.includes("sweep skipped") && line.includes(sessionID)), 400, 10)
+      assert.equal(swept, true,
+        "premise: the startup sweep must have attempted this stale journal and failed on the gone session (captured lines=[])")
+      assert.equal(compactHookCalls(spawned), 0,
+        "premise: the startup sweep must not have captured the seeded backlog, or the drain has nothing left to prove")
+      assert.equal(await access(journalFile).then(() => true, () => false), true,
+        "premise: a failed sweep must leave the journal on disk for the delete path to drain")
+      // Still inside the cooldown, so the session is genuinely pending.
+      fixture.feed.push({
+        type: "session.deleted", data: { sessionID },
+        location: { directory, workspaceID: "ws-tail-fail" },
+      })
+      // Settle on the drain's real effects, in order, the way the neighbouring deletion
+      // tests at tests:757 and tests:2782 do: (1) the drain's own kin child, carrying the
+      // backlog text, (2) the journal file gone. Both are outputs the plugin produces, so
+      // neither depends on its internal state. Removal is the LAST thing the drain does
+      // (store.remove after flushStoredJournal reports no failure), so observing it means
+      // the handler's chain has run past this session's work and the module-scope kinChain
+      // is no longer held by it — which is what keeps a later test's withGlobalKinLock from
+      // waiting on this one. The spawn gate is already open: the fixture's recorder resolves
+      // exited immediately, so there is nothing here to release before cleanup.
+      const backlogCaptured = await waitFor(
+        async () => spawned.some(({ args, input }) =>
+          args.includes("compact-hook") && typeof input === "string" && input.includes("stored backlog awaiting the drain")),
+        400, 10)
+      assert.equal(backlogCaptured, true,
+        `criterion: the drain must still capture the stored backlog after the recent-turn read fails (spawned=${spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+      const removed = await waitFor(async () => {
+        try {
+          await access(journalFile)
+          return false
+        } catch {
+          return true
+        }
+      }, 400, 10)
+      assert.equal(removed, true,
+        "criterion: a failing ctx.session.context() read must not prevent flushStoredJournal from draining and removing the deleted session's journal")
+      // The criterion also requires a log line naming the failed tail capture. It is only
+      // meaningful once the drain has finished, so it is checked last. The match is on the
+      // branch's own wording plus this session: the startup sweep's `sweep skipped` line
+      // and the debounce write's failure line both name the same session and both come
+      // from a failing session.context(), so either would satisfy a looser match.
+      assert.ok(lines.some((line) =>
+        line.includes(sessionID) && line.includes("tail capture failed for deleted session")),
+        `criterion: the failed recent-turn capture must be logged (captured lines=${lines.join(" | ")})`)
+    } finally {
+      console.warn = realWarn
+      console.error = realError
+    }
+  } finally {
+    // Nothing here reads anything declared inside the try, and no step may skip the ones
+    // after it: cleanup() restores the process-global spawn seam and
+    // resetKinLockForTests() drops the module-scope kinChain, and a later test that runs
+    // against a stale Bun or a pending chain hangs instead of failing. Each step is guarded
+    // so a throw in one cannot strand the rest.
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// --- production defaults for the debounce persist and the idle gate (ACCEPTANCE.md
+// criteria 2 and 3) -------------------------------------------------------------------
+// The values the deployed config actually runs with. The shared fixture passes
+// dropRecentTurns: 0 and minCaptureChars: 0, which hides both defects: with 0 dropped
+// turns the debounce persist writes every turn, and with a 0 size gate the gate is open
+// before the needsFlush fallback can matter. Criterion 4 requires these tests to use the
+// deployed numbers, so they are passed through extraOptions and the fixture defaults are
+// left alone for the 72 tests above.
+const DEPLOYED_DROP_RECENT_TURNS = 2
+const DEPLOYED_MIN_CAPTURE_CHARS = 6000
+
+// Criterion 2. Regression this catches: the debounce persist calls flushJournal with
+// persistOnly: true and includeRecent left false (index.js:632-641), so its candidate set
+// goes through idleMessages(source, options.dropRecentTurns) (index.js:413) and the last
+// dropRecentTurns user turns are never written. With the deployed default of 2, a
+// two-prompt session writes NOTHING to disk, which is the exact shutdown gap the debounce
+// persist was added to close.
+//
+// Red today: the poll below looks for the LAST turn's serialized text and finds the file
+// absent for its whole window. Green with the fix: persistOnly persists with
+// includeRecent: true, so the last turn is on disk. The falsifier is dropping
+// includeRecent from the persistOnly call site again.
+//
+// The no-spawn assertion is what keeps this honest: persistOnly returns at index.js:432,
+// before limit and chunkTimeoutMs are consulted, so includeRecent may widen the candidate
+// set but must never turn the debounce into a capture.
+test("the debounce persist writes the last turn with the deployed drop-recent-turns", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-debounce-recent-state-"))
+  const directory = join(root, "debounce-recent-proj")
+  const sessionID = "debounce-recent-session"
+  // Two short prompts, so the deployed dropRecentTurns: 2 excludes BOTH of them from the
+  // idle candidate set. One prompt would prove less: a one-turn session is excluded by any
+  // dropRecentTurns >= 1, so two turns are what pins the deployed value specifically.
+  const first = userMessage("u1", "first short prompt of the session")
+  const last = userMessage("u2", "the last turn must reach the disk")
+  const lastText = serializeMessage(last)
+  // Comfortably longer than the poll window, so every assertion below runs while the
+  // cooldown is still unspent and the real cooldown flush cannot be what satisfies the
+  // poll. cleanup() in the finally disposes the plugin before the deadline.
+  const COOLDOWN_MS = 1_500
+  // ~400ms of wall clock, i.e. under a third of the cooldown. A poll that reached the
+  // cooldown deadline would be satisfied by the real flush and pass for the wrong reason.
+  const POLL_MS = 400
+  const journalFile = join(
+    createJournalStore(stateRoot, directory).dir,
+    `${createHash("sha256").update(sessionID).digest("hex")}.json`,
+  )
+  let fixture
+  try {
+    spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=debounce-recent",
+      stateRoot, directory, workspaceID: "ws-debounce-recent", sessionID,
+      messages: [first, last], idleCooldownMs: COOLDOWN_MS,
+      // Criterion 4: the deployed default, stated explicitly rather than inherited from
+      // the fixture's 0.
+      extraOptions: { dropRecentTurns: DEPLOYED_DROP_RECENT_TURNS },
+    })
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-debounce-recent"))
+    const journalled = await waitFor(async () => {
+      try {
+        return (await readFile(journalFile, "utf8")).includes(lastText)
+      } catch {
+        return false
+      }
+    }, POLL_MS / 10, 10)
+    assert.equal(journalled, true,
+      `criterion: with the deployed dropRecentTurns=${DEPLOYED_DROP_RECENT_TURNS}, the debounce persist must write the session's LAST turn to the on-disk journal before the cooldown elapses (looked for ${journalFile})`)
+    // ~400ms into a 1500ms cooldown, with the poll window itself closed a full second
+    // early, so zero spawns is a real "written without capturing" rather than a race the
+    // cooldown flush happened to lose.
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      "criterion: includeRecent on the debounce persist must not send anything to kin — journalling must stay a write-only step")
+  } finally {
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 3. Regression this catches: needsFlush (index.js:289-291) counts ANY pending
+// chunk with nextAttemptAt <= now as due. The debounce persist writes every new turn as a
+// pending chunk with nextAttemptAt 0 (index.js:424), so once that write lands the fallback
+// is always true and the minCaptureChars size gate has no effect at all whenever the
+// cooldown is on. That is live: minCaptureChars defaults to 6000 and the deployed config
+// does not override it.
+//
+// Red today: the cooldown fire finds the gate forced open by the debounce's own
+// never-attempted chunk and spawns kin for content far below the deployed threshold.
+// Green with the fix: the fallback counts a pending chunk as due only when attempts > 0,
+// so the freshly persisted chunk does not open the gate and the size check closes it.
+//
+// The premise matters: the debounce persist must actually have written the turn first,
+// otherwise this would pass for the wrong reason (an empty journal also keeps the gate
+// closed). Both halves are asserted below.
+test("a short idle session stays under the deployed minCaptureChars gate", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-gate-short-state-"))
+  const directory = join(root, "gate-short-proj")
+  const sessionID = "gate-short-session"
+  const message = userMessage("u1", "a short prompt well under the size gate")
+  const serialized = serializeMessage(message)
+  // Long enough that the debounce persist's write lands well inside it: the premise poll
+  // below must observe the persist's write, not the cooldown flush's, or the gate would be
+  // checked against a journal the flush had already processed.
+  const COOLDOWN_MS = 1_500
+  // Poll budget for the debounce persist's write: 40 attempts x 10ms = ~400ms, under a
+  // third of the cooldown, so the premise is checked while the session is still debounced.
+  const PERSIST_MS = 400
+  // No-capture window after the cooldown elapses: 4x the cooldown, so the fire and any
+  // re-arm both land inside it and the recorder is read after them rather than from a
+  // snapshot. Total wall clock stays around 7.5s, far under the per-test budget.
+  const NO_CAPTURE_MS = 4 * COOLDOWN_MS
+  const store = createJournalStore(stateRoot, directory)
+  const journalFile = join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`)
+  let fixture
+  try {
+    spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=gate-short",
+      stateRoot, directory, workspaceID: "ws-gate-short", sessionID,
+      messages: [message], idleCooldownMs: COOLDOWN_MS,
+      // Criterion 4: the deployed default, not the fixture's 0.
+      extraOptions: { minCaptureChars: DEPLOYED_MIN_CAPTURE_CHARS },
+    })
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-gate-short"))
+    // Premise: the debounce persist has written this turn, so the journal holds a pending
+    // chunk with nextAttemptAt 0 and attempts 0 — the exact state that opens today's gate.
+    const persisted = await waitFor(async () => {
+      try {
+        return (await readFile(journalFile, "utf8")).includes(serialized)
+      } catch {
+        return false
+      }
+    }, PERSIST_MS / 10, 10)
+    assert.equal(persisted, true,
+      `premise: the debounce persist must have written the short turn to ${journalFile}, or the gate is closed for the wrong reason`)
+    const seeded = await store.read(sessionID)
+    const chunk = seeded.messages.flatMap((item) => item.chunks)[0]
+    assert.equal(chunk?.state, "pending",
+      "premise: the persisted chunk must still be pending when the cooldown fire reads it")
+    assert.equal(chunk?.attempts, 0,
+      "premise: the persisted chunk must never have been attempted — that is the state the fallback must not treat as due")
+    assert.ok(serialized.length < DEPLOYED_MIN_CAPTURE_CHARS,
+      `premise: the turn is ${serialized.length} chars, so it is not below the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS}`)
+    // Cross the cooldown with margin, so the fire and any re-arm both happen inside this
+    // window and the recorder is read after them, not snapshotted before.
+    await sleep(COOLDOWN_MS + NO_CAPTURE_MS)
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      `criterion: a session below the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS} must not be captured at the cooldown fire — the needsFlush fallback may not count a never-attempted pending chunk as due (spawned=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+  } finally {
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 3's keep-property, and the guard that keeps the test above honest. A plugin
+// that simply never captured anything would satisfy "a short session is not captured";
+// this pins the other half, that content ABOVE the deployed threshold still is.
+//
+// Green today and green after the fix — that is its job. It is the falsifier for an
+// over-tightened gate: the code change that turns it red is a needsFlush fallback or size
+// check that closes the gate for content past minCaptureChars.
+test("a session past the deployed minCaptureChars is still captured at the cooldown fire", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-gate-long-state-"))
+  const directory = join(root, "gate-long-proj")
+  const sessionID = "gate-long-session"
+  // Representative payload, comfortably past the deployed 6000-char threshold.
+  const message = userMessage("u1", "long prompt payload ".repeat(500))
+  const serialized = serializeMessage(message)
+  const COOLDOWN_MS = 200
+  // 400 attempts x 10ms = ~4s, ~20x the cooldown, so a capture that arrives after a
+  // re-arm is still counted.
+  const CAPTURE_ATTEMPTS = 400
+  let fixture
+  try {
+    spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=gate-long",
+      stateRoot, directory, workspaceID: "ws-gate-long", sessionID,
+      messages: [message], idleCooldownMs: COOLDOWN_MS,
+      extraOptions: { minCaptureChars: DEPLOYED_MIN_CAPTURE_CHARS },
+    })
+    assert.ok(serialized.length > DEPLOYED_MIN_CAPTURE_CHARS,
+      `premise: the turn is ${serialized.length} chars, so it is not above the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS}`)
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-gate-long"))
+    const captured = await waitFor(
+      async () => fixture.spawned.some(({ args, input }) =>
+        args.includes("compact-hook") && typeof input === "string" && input.includes("long prompt payload")),
+      CAPTURE_ATTEMPTS, 10)
+    assert.equal(captured, true,
+      `criterion: content above the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS} must still be captured once the machine has been quiet for the cooldown (spawned=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+  } finally {
+    // The capture above is real, so the flush must settle before the spawn seam is
+    // restored: a kin child still running when the next test installs its recorder lands
+    // in that test's count.
+    try {
+      await waitForDrain(createJournalStore(stateRoot, directory), sessionID, "the gate-long cooldown flush")
+    } catch {}
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 3's other keep-property (and the "retry of chunks in backoff still fires when
+// their backoff expires" keep-property): the fallback must still count a chunk that HAS
+// been attempted and whose backoff has expired. Green today and green after the fix; the
+// falsifier is an over-tightened fallback that drops attempts >= 1 chunks too, which would
+// strand every failed capture in backoff forever.
+//
+// The seed is the state a real failure leaves behind: attempts 1, state pending,
+// nextAttemptAt in the past. It is deliberately NOT in the session's live context — that
+// is what makes this a needsFlush-fallback test rather than a size-gate test: the delta is
+// zero, so the size check cannot open the gate and the only thing that can is the
+// fallback. The text is also below the deployed threshold, so a capture here can only come
+// from the retry path.
+test("a chunk whose backoff expired is still retried through the gate", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-gate-retry-state-"))
+  const directory = join(root, "gate-retry-proj")
+  const sessionID = "gate-retry-session"
+  const backoff = userMessage("u-backoff", "content whose first attempt failed")
+  const backoffText = serializeMessage(backoff)
+  const live = userMessage("u-live", "a short new turn that does not open the size gate")
+  const liveText = serializeMessage(live)
+  const COOLDOWN_MS = 200
+  // ~1s past the cooldown: the retry is what has to open the gate, so give the fire and
+  // any re-arm room, while staying far under the per-test budget.
+  const CAPTURE_ATTEMPTS = 200
+  const store = createJournalStore(stateRoot, directory)
+  // The startup sweep (index.js:810 -> sweepOnce) runs against this very file the moment
+  // the plugin is set up, before any event is fed, and its only filter is the FILE mtime
+  // against sweepStaleMs. The file is written fresh and sweepStaleMs is pinned far above
+  // "now", so the sweep treats the journal as fresh and leaves the seeded chunk alone —
+  // otherwise the sweep's own capture would consume it and the retry would have nothing
+  // left to prove. The neighbouring tail-fail test at tests:3424 backdates for the
+  // opposite goal.
+  let fixture
+  try {
+    // Seeded BEFORE the fixture is built, so the plugin's first read of this journal is
+    // the seeded state.
+    await seedJournal(store, sessionID, [{
+      key: messageKey(backoff, backoffText), id: "u-backoff", source: backoffText, topic: "gate retry",
+      chunks: [{
+        body: backoffText, state: "pending", attempts: 1,
+        // Backoff already expired: this chunk is due on the next flush.
+        nextAttemptAt: Date.now() - 1_000,
+        // Born now, so abandonChunks (abandonAfterMs default) leaves it pending.
+        firstSeenAt: Date.now(),
+      }],
+    }])
+    const journalFile = join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`)
+    // Rewritten to the current time so the sweep's staleness comparison cannot see a
+    // millisecond of age on it.
+    const fresh = new Date()
+    await utimes(journalFile, fresh, fresh)
+    assert.ok(backoffText.length < DEPLOYED_MIN_CAPTURE_CHARS,
+      `premise: the backed-off chunk is ${backoffText.length} chars, so it is not below the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS}`)
+    spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=gate-retry",
+      stateRoot, directory, workspaceID: "ws-gate-retry", sessionID,
+      // The live context holds only the short new turn: the seeded chunk is not part of
+      // the delta, so only the needsFlush fallback can open the gate.
+      messages: [live], idleCooldownMs: COOLDOWN_MS,
+      extraOptions: {
+        minCaptureChars: DEPLOYED_MIN_CAPTURE_CHARS,
+        // Pins the sweep's staleness window far above the file's age (it was just written),
+        // so the startup sweep skips this journal instead of capturing the seeded chunk.
+        sweepStaleMs: 3_600_000,
+      },
+    })
+    // Premise, computed here rather than read from the plugin: under the required shape
+    // (a pending chunk counts as due only when attempts > 0) this journal still opens the
+    // gate, because the seeded chunk has attempts 1. Today's needsFlush also returns true
+    // here, so this assertion is green either way; its job is to catch a bad seed, which
+    // would make the capture assertion below unachievable for an unrelated reason.
+    assert.equal(needsFlush([live], await store.read(sessionID), { minCaptureChars: DEPLOYED_MIN_CAPTURE_CHARS }), true,
+      "premise: a journal holding an expired-backoff chunk must open the gate under the required shape, or this test proves nothing")
+    assert.equal(liveText.length < DEPLOYED_MIN_CAPTURE_CHARS, true,
+      `premise: the live turn is ${liveText.length} chars, so it is not short enough for the size gate to stay closed`)
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-gate-retry"))
+    const retried = await waitFor(
+      async () => fixture.spawned.some(({ args, input }) =>
+        args.includes("compact-hook") && typeof input === "string" && input.includes("content whose first attempt failed")),
+      CAPTURE_ATTEMPTS, 5)
+    assert.equal(retried, true,
+      `criterion: a pending chunk with attempts >= 1 whose nextAttemptAt has passed must still be retried at the cooldown fire, below minCaptureChars (spawned=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+  } finally {
+    // Settle the real capture before the spawn seam is restored, and guard every step so
+    // a throw above cannot strand the module-scope kinChain for later tests.
+    try {
+      await waitForDrain(store, sessionID, "the gate-retry cooldown flush")
+    } catch {}
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion J. Regression this catches: markCaptured (index.js:618-633) marks EVERY journal
+// item whose key is in the current window `captured: true`, with no check on whether that
+// item's chunks were ever sent. needsFlush (index.js:280-282) then treats a `captured` item
+// as already handled. Since the debounce persist landed, each turn is written to the journal
+// as soon as it finishes, so a window that closes with the gate still shut marks its turns
+// handled and the NEXT window counts only its own text. A session sending many small turns
+// can never reach the deployed minCaptureChars in any single window: its chunks sit pending
+// until one window alone crosses the limit, the session is deleted, or a restart lets the
+// startup sweep pick them up. Nothing is lost; capture is badly delayed for exactly the
+// light-use sessions the gate exists to group.
+//
+// Event sequence: idle event with a ~3500-char turn -> cooldown elapses -> assert no capture
+// -> context now returns BOTH turns -> idle event -> cooldown elapses -> one capture that
+// carries both turns' text.
+//
+// Red today: at the second fire, needsFlush's `existing` set holds window 1's key because
+// markCaptured stamped it, so `added` is window 2's ~3500 chars alone, the gate stays shut,
+// and no compact-hook spawn ever happens. Green with the fix: markCaptured skips an item
+// that still holds a pending chunk with attempts === 0, so window 1 stays unhandled and the
+// two windows sum past 6000.
+//
+// The falsifier is restoring the unconditional `item.captured = true`: window 1's item is
+// marked again and the second fire goes back to counting one window. The first-window
+// no-capture assertion is what rules out the vacuous pass where the gate is simply always
+// open — without it, a plugin that captured window 1 immediately would also satisfy the
+// spawn assertion below.
+test("two idle windows below the deployed minCaptureChars combine into one capture", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-gate-combine-state-"))
+  const directory = join(root, "gate-combine-proj")
+  const sessionID = "gate-combine-session"
+  // Two representative light-use turns. Each is comfortably under the deployed 6000 on its
+  // own and the pair is comfortably over it, which is the whole point of the criterion.
+  const first = userMessage("u-window-1", "first light-use turn payload ".repeat(120))
+  const second = userMessage("u-window-2", "second light-use turn payload ".repeat(120))
+  const firstText = serializeMessage(first)
+  const secondText = serializeMessage(second)
+  const COOLDOWN_MS = 200
+  // ~4s at 400 attempts x 10ms: ~20x the cooldown, so the fire and any re-arm both land
+  // inside the window and the recorder is read after them rather than snapshotted.
+  const CAPTURE_ATTEMPTS = 400
+  const store = createJournalStore(stateRoot, directory)
+  const journalFile = join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`)
+  // Mutable context seam: the fixture serves whatever this array holds, so window 2 is a
+  // real second turn rather than a re-feed of the first.
+  let context = [first]
+  let fixture
+  try {
+    spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=gate-combine",
+      stateRoot, directory, workspaceID: "ws-gate-combine", sessionID,
+      messages: context, idleCooldownMs: COOLDOWN_MS,
+      // Criterion: the deployed gate, not the fixture's 0. dropRecentTurns stays at the
+      // fixture's 0 so both turns are candidates; the criterion is about the size gate.
+      extraOptions: { minCaptureChars: DEPLOYED_MIN_CAPTURE_CHARS },
+    })
+    fixture.ctx.session.context = async ({ sessionID: requested }) => {
+      if (requested !== sessionID) throw new Error(`unexpected context read for ${requested}`)
+      return context
+    }
+    assert.ok(firstText.length < DEPLOYED_MIN_CAPTURE_CHARS,
+      `premise: window 1 is ${firstText.length} chars, so it is not below the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS}`)
+    assert.ok(secondText.length < DEPLOYED_MIN_CAPTURE_CHARS,
+      `premise: window 2 is ${secondText.length} chars, so it is not below the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS}`)
+    assert.ok(firstText.length + secondText.length >= DEPLOYED_MIN_CAPTURE_CHARS,
+      `premise: the two windows together are ${firstText.length + secondText.length} chars, so they do not cross the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS}`)
+
+    // --- window 1 ---
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-gate-combine"))
+    // Premise: the debounce persist writes window 1 as a pending, never-attempted chunk.
+    // That is the exact state markCaptured must not treat as handled, and it is also what
+    // keeps the no-capture assertion below from passing on an empty journal.
+    const persisted = await waitFor(async () => {
+      try {
+        return (await readFile(journalFile, "utf8")).includes(firstText)
+      } catch {
+        return false
+      }
+    }, 40, 10)
+    assert.equal(persisted, true,
+      `premise: the debounce persist must have written window 1 to ${journalFile}, or window 1 is absent for the wrong reason`)
+    const windowOne = await store.read(sessionID)
+    const windowOneItem = windowOne.messages.find((item) => item.id === "u-window-1")
+    assert.ok(windowOneItem, `premise: window 1's turn must be a journal item (ids=${windowOne.messages.map((item) => item.id).join(",")})`)
+    assert.ok(windowOneItem.chunks.every((chunk) => chunk.state === "pending" && chunk.attempts === 0),
+      `premise: window 1's chunks must still be pending and never attempted, which is the state markCaptured must not treat as handled (states=${windowOneItem.chunks.map((chunk) => `${chunk.state}/${chunk.attempts}`).join(",")})`)
+
+    // Cross the cooldown with margin so the fire and any re-arm both happen inside this
+    // window, then read the recorder: one window alone must not open the deployed gate.
+    await sleep(6 * COOLDOWN_MS)
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      `criterion: a single window below the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS} must not be captured at the cooldown fire (spawned=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+
+    // --- window 2 ---
+    context = [first, second]
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-gate-combine"))
+    const combined = await waitFor(
+      async () => fixture.spawned.some(({ args, input }) =>
+        args.includes("compact-hook") && typeof input === "string" &&
+        input.includes("first light-use turn payload") && input.includes("second light-use turn payload")),
+      CAPTURE_ATTEMPTS, 10)
+    assert.equal(combined, true,
+      `criterion: two windows that together cross the deployed minCaptureChars=${DEPLOYED_MIN_CAPTURE_CHARS} must be captured once the second window closes — window 1's never-attempted pending chunks may not be marked handled (spawned=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+  } finally {
+    // The second capture is real, so the flush must settle before the spawn seam is
+    // restored, and every step is guarded so a throw above cannot strand the module-scope
+    // kinChain for later tests.
+    try {
+      await waitForDrain(store, sessionID, "the gate-combine cooldown flush")
+    } catch {}
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion K. Regression this catches: the session.deleted branch (index.js:786-824) never
+// calls endRunningTurn, while session.execution.started (index.js:825-833) adds the session
+// to the running-turn set. refreshRunningTurnHeartbeat (index.js:697-708) rewrites the shared
+// .last-idle heartbeat on a timer for every entry in that set, so a deleted session keeps the
+// whole machine's cooldown re-armed until its entry ages past runningTurnMaxMs — the deployed
+// default is one hour.
+//
+// Observable: the shared heartbeat file's VALUE, not a compact-hook spawn.
+//
+// An earlier version of this test waited for a compact-hook spawn after the delete. That is
+// satisfied by the delete path itself: the session.deleted branch runs its own tail capture
+// (index.js:820-838), which produces exactly such a spawn whether or not the running-turn set
+// was released. Tightening the timing cannot fix that — the observable was wrong, so the test
+// was green for a reason unrelated to the fix.
+//
+// Event sequence: one session.execution.started -> read the heartbeat, wait ~4 refresh
+// intervals, read again and require it ADVANCED (premise: the running-turn refresh is active)
+// -> session.deleted for the SAME session -> wait ~20 refresh intervals and require the value
+// UNCHANGED (criterion).
+//
+// The refresh interval is max(50, floor(idleCooldownMs / 4)) (index.js:735), so with the
+// 200ms cooldown used here it is 50ms. touchIdleHeartbeat (index.js:593-600) is the only
+// writer of this file and it runs only from the running-turn timer, from
+// session.execution.started, and from the idle-event branch (index.js:867) — none of which
+// this test triggers after the started event. So a frozen value means the timer stopped, and
+// the only thing that stops it is runningTurns emptying (index.js:723-725 / 737-741).
+//
+// The falsifier is deleting the endRunningTurn call from the session.deleted branch
+// (index.js:819). The entry then survives, the timer keeps rewriting the heartbeat, and the
+// post-delete value advances.
+//
+// runningTurnMaxMs is NOT overridden: the deployed 3600000 default applies, so the staleness
+// drop in refreshRunningTurnHeartbeat (index.js:719-722) cannot fire within any plausible test
+// runtime. Passing a small cap here made the test green for the wrong reason — the entry aged
+// past the cap on its own, the heartbeat stopped being rewritten, and the post-delete value
+// froze without the delete ever releasing the running set.
+test("a session deleted while running is dropped from the running-turn set", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-delete-running-state-"))
+  const directory = join(root, "delete-running-proj")
+  const sessionID = "delete-running-session"
+  const message = userMessage("u1", "a turn whose session is deleted mid-flight")
+  const COOLDOWN_MS = 200
+  // index.js:735. With COOLDOWN_MS 200 this is 50ms, so the premise window is ~4 intervals and
+  // the criterion window ~20. Both are multiples of the thing observed, so they stay correct if
+  // the cooldown changes.
+  const REFRESH_MS = Math.max(50, Math.floor(COOLDOWN_MS / 4))
+  // Named in both failure messages so a red run says which file it looked at.
+  const idleFile = heartbeatFile(stateRoot)
+  const readHeartbeat = async () => {
+    try {
+      return Number(await readFile(idleFile, "utf8"))
+    } catch {
+      return null
+    }
+  }
+  let fixture
+  try {
+    spawnRecorder()
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=delete-running",
+      stateRoot, directory, workspaceID: "ws-delete-running", sessionID,
+      messages: [message], idleCooldownMs: COOLDOWN_MS,
+    })
+    // The turn begins, the way OpenCode sends it: one event. Nothing after this point writes
+    // the heartbeat except the running-turn timer, so the value is a direct read of that timer.
+    fixture.feed.push({
+      type: "session.execution.started", data: { sessionID },
+      location: { directory, workspaceID: "ws-delete-running" },
+    })
+    // Premise: the running-turn refresh really is rewriting the heartbeat. Without it the
+    // criterion could pass because the timer never ran at all.
+    //
+    // The write is fire-and-forget (startRunningTurn does `void touchIdleHeartbeat()`,
+    // index.js:825-833) and costs mkdir + writeFile + rename, so a single immediate read races
+    // it and loses. Poll for the file to appear with a finite value; 400 attempts at the
+    // default 5ms/attempt is ~2s, orders of magnitude past the write.
+    let before = await readHeartbeat()
+    const written = await waitFor(async () => {
+      before = await readHeartbeat()
+      return Number.isFinite(before)
+    }, 400)
+    assert.equal(written, true,
+      `premise: session.execution.started must write the heartbeat value (read ${before} from ${idleFile})`)
+    await sleep(4 * REFRESH_MS + 20)
+    const running = await readHeartbeat()
+    assert.equal(Number.isFinite(running) && running > before, true,
+      `premise: the running-turn refresh must keep advancing the heartbeat while a turn is running (advanced ${before} -> ${running}, looked at ${idleFile}, interval=${REFRESH_MS}ms)`)
+    // The session is deleted while that turn is still held running. No turn-end event ever
+    // arrives — the delete is the only thing that can release the entry.
+    fixture.feed.push({
+      type: "session.deleted", data: { sessionID },
+      location: { directory, workspaceID: "ws-delete-running" },
+    })
+    // Let the delete handler reach the running-set release and run its own drain before
+    // judging the timer.
+    await sleep(100)
+    // Criterion: 20 intervals is 100 cooldowns, so a still-running timer would advance the
+    // value many times over. Asserted on the file's contents, not its mtime: the value is what
+    // idleQuietThenFlush (index.js:690-692) actually reads.
+    await sleep(20 * REFRESH_MS)
+    const after = await readHeartbeat()
+    assert.equal(after, running,
+      `criterion: session.deleted must drop the session from the running-turn set so the heartbeat stops being refreshed and the machine is not held busy for runningTurnMaxMs (heartbeat kept advancing: ${running} -> ${after}, looked at ${idleFile}, cooldown=${COOLDOWN_MS}ms, runningTurnMaxMs=${options.runningTurnMaxMs ?? "default 3600000"})`)
+  } finally {
+    // The delete's tail capture is real, so settle the module-scope kinChain before the spawn
+    // seam is restored.
+    try {
+      await waitForDrain(createJournalStore(stateRoot, directory), sessionID, "the delete-running tail capture")
+    } catch {}
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// --- prime non-delivery logging (ACCEPTANCE.md criteria 1 and 2) ---------------------
+// Shared fixture for the `context` hook's prime path. Every other test in this file
+// passes prime: false, so these are the first tests to exercise it.
+//
+// Scope note (amended criterion 1, 2026-12-15): only the timeout and non-zero-exit
+// paths are non-delivery paths. Lock contention is NOT one — withBoundedKinLock
+// (index.js:110) falls back to task() when the lock is unacquired, so prime runs
+// unlocked and succeeds. That is the ratified best-effort semantics for read-only
+// interactive calls; no test here holds the lock, and none may tighten it.
+//
+// The prime spawn is read-only: run() passes stdin: "ignore" (index.js:511), so the
+// recorder must decode stdin only when it is a Uint8Array — decoding the string
+// "ignore" throws.
+const primeFixture = async ({
+  moduleUrl, stateRoot, directory, workspaceID, spawn,
+}) => {
+  const mod = await import(moduleUrl)
+  const spawned = []
+  const hooks = new Map()
+  // Installs its own fake Bun (the file's spawn seam is process-global) and leaves it
+  // installed: every test here replaces it, and the suite's final cleanup deletes it.
+  globalThis.Bun = {
+    spawn(args, spawnOptions) {
+      spawned.push({ args, cwd: spawnOptions?.cwd, input:
+        spawnOptions?.stdin instanceof Uint8Array ? new TextDecoder().decode(spawnOptions.stdin) : null })
+      return spawn(args)
+    },
+  }
+  const ctx = {
+    options: {
+      ...options,
+      // prime stays enabled (the default) — these tests are the prime path itself.
+      prime: true,
+      minCaptureChars: 0,
+      dropRecentTurns: 0,
+      chunkTimeoutMs: 5000,
+      compactChunkTimeoutMs: 1000,
+      // Both waits are the ones the prime call uses (index.js:696-699). The defaults
+      // (5000 / 20000) would outlast the test-timeout budget on the timeout and
+      // lock-contention paths.
+      primeTimeoutMs: 100,
+      interactiveLockWaitMs: 250,
+      stateRoot,
+    },
+    location: { directory, workspaceID, project: { directory } },
+    session: {
+      async context() { return [] },
+      async hook(name, callback) { hooks.set(name, callback) },
+    },
+    event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
+  }
+  const cleanup = await mod.default.setup(ctx)
+  return { mod, spawned, hooks, cleanup }
+}
+
+// Captures the plugin's log output. The warning convention in this plugin is
+// console.warn(`${stamp()} <message>`) — a single pre-stamped string, as at the
+// capture-skip analogue index.js:451 and the prime line index.js:706. console.error is
+// hooked into the same buffer for robustness (the plugin still uses it for sweep and
+// idle-flush notes), but it records one line per call, so a single emission can never be
+// counted twice.
+const captureStderr = async (run) => {
+  const lines = []
+  const record = (...args) => lines.push(args.map(String).join(" "))
+  const oldWarn = console.warn
+  const oldError = console.error
+  console.warn = record
+  console.error = record
+  try {
+    await run(lines)
+  } finally {
+    console.warn = oldWarn
+    console.error = oldError
+  }
+  return lines
+}
+
+const STAMP_PREFIX = /^\[kindex\] \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z /
+
+// Criterion 1, path "failure from a timeout". Regression this catches: the `context`
+// hook has no else branch for a non-success prime result (index.js:701-702), so a
+// `kin prime` that hits primeTimeoutMs returns { status: "failure", error: "timed out" }
+// and the session silently proceeds with no Kindex context and no log line. Red if the
+// warning is absent, names no session, omits the "timed out" outcome, or does not lead
+// with the `${stamp()}` prefix.
+test("logs one warning when the session prime times out", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-prime-timeout-state-"))
+  const directory = join(root, "prime-timeout-proj")
+  const sessionID = "prime-timeout-session"
+  let settleExit
+  let cleanup
+  try {
+    const fixture = await primeFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=prime-timeout",
+      stateRoot, directory, workspaceID: "ws-prime-timeout",
+      spawn: () => ({
+        // exited never settles on its own: only the plugin's kill timer ends the
+        // child, which is what produces status "failure" with error "timed out".
+        stdout: readableStream(""),
+        stderr: readableStream(""),
+        exited: new Promise((resolve) => { settleExit = resolve }),
+        kill() { settleExit(137) },
+      }),
+    })
+    cleanup = fixture.cleanup
+    const event = { sessionID, system: [] }
+    const lines = await captureStderr(async () => {
+      await fixture.hooks.get("context")(event)
+    })
+
+    assert.ok(fixture.spawned.some(({ args }) => args.includes("prime")),
+      `premise: the context hook must spawn kin prime (spawned=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    const warnings = lines.filter((line) => line.includes(sessionID))
+    assert.equal(warnings.length, 1,
+      `criterion: a timed-out prime must write exactly one warning naming the session (stderr=${lines.join(" | ")})`)
+    assert.match(warnings[0], STAMP_PREFIX,
+      `criterion: the warning must follow the "${'${stamp()}'} <message>" convention (found ${warnings[0]})`)
+    assert.match(warnings[0], /timed out/,
+      `criterion: the warning must name the outcome "timed out" (found ${warnings[0]})`)
+    assert.equal(event.system.length, 0,
+      `criterion: a timed-out prime must push no context block (system=${JSON.stringify(event.system)})`)
+  } finally {
+    settleExit?.(137)
+    await cleanup?.()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 1, path "failure from a non-zero exit". Regression this catches: the same
+// missing else branch — `kin prime` exiting non-zero returns { status: "failure" } with
+// the child's stderr as `error`, and today nothing is logged, so a broken or missing
+// kin binary is invisible at session start. Red if the warning is absent, names no
+// session, omits the outcome, or drops the stamp prefix.
+test("logs one warning when the session prime exits non-zero", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-prime-exit-state-"))
+  const directory = join(root, "prime-exit-proj")
+  const sessionID = "prime-exit-session"
+  let cleanup
+  try {
+    const fixture = await primeFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=prime-exit",
+      stateRoot, directory, workspaceID: "ws-prime-exit",
+      spawn: () => ({
+        stdout: readableStream(""),
+        stderr: readableStream("kin: graph unavailable"),
+        exited: Promise.resolve(2),
+        kill() {},
+      }),
+    })
+    cleanup = fixture.cleanup
+    const event = { sessionID, system: [] }
+    const lines = await captureStderr(async () => {
+      await fixture.hooks.get("context")(event)
+    })
+
+    assert.ok(fixture.spawned.some(({ args }) => args.includes("prime")),
+      "premise: the context hook must spawn kin prime")
+    const warnings = lines.filter((line) => line.includes(sessionID))
+    assert.equal(warnings.length, 1,
+      `criterion: a non-zero-exit prime must write exactly one warning naming the session (stderr=${lines.join(" | ")})`)
+    assert.match(warnings[0], STAMP_PREFIX,
+      `criterion: the warning must lead with "${'${stamp()}'}" (found ${warnings[0]})`)
+    assert.match(warnings[0], /kin: graph unavailable/,
+      `criterion: the warning must carry the failure outcome from the child (found ${warnings[0]})`)
+    assert.equal(event.system.length, 0,
+      `criterion: a failed prime must push no context block (system=${JSON.stringify(event.system)})`)
+  } finally {
+    await cleanup?.()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 2 (keep-property). Regression this catches: a warning added on the success
+// path too, or a prime that stops pushing its stdout, or one that re-primes on every
+// context event. GREEN before and after — it pins the unchanged successful behaviour.
+test("a successful prime pushes its block once and logs no warning", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-prime-success-state-"))
+  const directory = join(root, "prime-success-proj")
+  const sessionID = "prime-success-session"
+  let cleanup
+  try {
+    const fixture = await primeFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=prime-success",
+      stateRoot, directory, workspaceID: "ws-prime-success",
+      spawn: () => ({
+        stdout: readableStream("# Kindex primed context"),
+        stderr: readableStream(""),
+        exited: Promise.resolve(0),
+        kill() {},
+      }),
+    })
+    cleanup = fixture.cleanup
+    const first = { sessionID, system: [] }
+    const lines = await captureStderr(async () => {
+      await fixture.hooks.get("context")(first)
+      // Prime is once per session: a second context event for the same session must
+      // reuse the cached result rather than spawn again.
+      await fixture.hooks.get("context")({ sessionID, system: [] })
+    })
+
+    assert.equal(fixture.spawned.filter(({ args }) => args.includes("prime")).length, 1,
+      `criterion: prime must run exactly once per session (spawned=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    assert.equal(first.system.length, 1,
+      `criterion: a successful prime must push exactly one block (system=${JSON.stringify(first.system)})`)
+    assert.equal(first.system[0].type, "text")
+    assert.equal(first.system[0].text, "# Kindex primed context",
+      "criterion: the pushed block must be the prime stdout verbatim")
+    assert.equal(lines.filter((line) => line.includes(sessionID)).length, 0,
+      `criterion: a successful prime must write no warning naming the session (stderr=${lines.join(" | ")})`)
+  } finally {
+    await cleanup?.()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// --- empty persist and sweep no-ops (ACCEPTANCE.md criteria 1 and 2) ------------------
+// Both new criteria are about work that must NOT happen, so each test below asserts on the
+// forbidden artefact itself: the journal file on disk for criterion 1, the capture call and
+// compact-hook spawn for criterion 2. Neither asserts on an internal flag.
+//
+// sweptLocations (index.js:80) is module scope, so sweepOnce runs once per process per
+// location directory. Every test here uses its OWN project directory; sharing one would make
+// the second test's sweep a silent no-op and turn it green for the wrong reason.
+//
+// A test that writes a journal through store.write also poisons store.list for its own
+// location: liveSessions (index.js:73) suppresses listing for every token THIS process has
+// written, so the sweep would see nothing. Only seedJournal, which writes the file directly,
+// leaves a journal visible to the sweep.
+
+const existsOnDisk = async (file) => {
+  try {
+    await stat(file)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// Criterion 1. Regression this catches: persistIdleSession (index.js:641-651) calls
+// flushJournal with persistOnly: true and flushJournal writes unconditionally
+// (index.js:432), so a session whose context yields no capturable turns still gets a journal
+// file — the 96-byte "messages": [] envelopes that now pile up and are swept on restart.
+//
+// Red today: the negative poll below finds the file present. Green with the fix: the persist
+// skips the write when the build added no new message entries.
+//
+// The falsifier is restoring the unconditional store.write: any file for this session makes
+// the assertion fail. The positive control (a session with real content DOES get a file)
+// rules out the vacuous pass where the persist stopped writing for every session.
+test("an idle session with nothing capturable creates no journal file", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-empty-persist-state-"))
+  const directory = join(root, "empty-persist-proj")
+  const sessionID = "empty-persist-session"
+  // Comfortably longer than the negative-poll window, so the check runs while the session is
+  // still debounced: inside that window the debounce persist is the only thing that can
+  // create the file, not the cooldown flush. The fixture is disposed before the deadline.
+  const COOLDOWN_MS = 1_500
+  // ~400ms of wall clock, under a third of the cooldown — the same budget the sibling
+  // debounce tests use for observing a persist's write land.
+  const PERSIST_MS = 400
+  const store = createJournalStore(stateRoot, directory)
+  const journalFile = join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`)
+  let fixture
+  try {
+    spawnRecorder()
+    // Deployed dropRecentTurns: 2, so this is production behaviour rather than the
+    // fixture's 0. The context is empty, the case the criterion names: nothing serialises,
+    // so the build adds no new message entries.
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=empty-persist",
+      stateRoot, directory, workspaceID: "ws-empty-persist",
+      sessionID, messages: [], idleCooldownMs: COOLDOWN_MS,
+      extraOptions: { dropRecentTurns: DEPLOYED_DROP_RECENT_TURNS },
+    })
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-empty-persist"))
+    // Wait out the window in which a persist would have landed, then assert absence.
+    await waitFor(async () => existsOnDisk(journalFile), PERSIST_MS / 10, 10)
+    assert.equal(await existsOnDisk(journalFile), false,
+      `criterion: an idle event for a session whose context yields no capturable turns must not create a journal file (found ${journalFile})`)
+    assert.equal(compactHookCalls(fixture.spawned), 0,
+      "criterion: the empty debounce persist must not capture")
+    await fixture.cleanup()
+
+    // Positive control: the SAME sessionID with real content, so the fixture's context seam
+    // (which serves exactly one sessionID) really returns it. Same store, same code path.
+    // Without this, the assertion above also passes when the persist writes nothing at all.
+    const control = userMessage("u-control", "content the debounce persist must still journal")
+    const controlFixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=empty-persist-control",
+      stateRoot, directory, workspaceID: "ws-empty-persist", sessionID,
+      messages: [control], idleCooldownMs: COOLDOWN_MS,
+      extraOptions: { dropRecentTurns: DEPLOYED_DROP_RECENT_TURNS },
+    })
+    try {
+      controlFixture.feed.push(idleEvent(sessionID, directory, "ws-empty-persist"))
+      const journalled = await waitFor(async () => {
+        try {
+          return (await readFile(journalFile, "utf8")).includes(serializeMessage(control))
+        } catch {
+          return false
+        }
+      }, PERSIST_MS / 10, 10)
+      assert.equal(journalled, true,
+        `premise: the debounce persist must still write a session that HAS capturable content, or the empty-session assertion above passes for the wrong reason (looked for ${journalFile})`)
+      assert.equal(compactHookCalls(controlFixture.spawned), 0,
+        "criterion: the debounce persist stays a write-only step — no kin for the content session either")
+    } finally {
+      try {
+        await controlFixture.cleanup()
+      } catch {}
+    }
+  } finally {
+    try {
+      await fixture?.cleanup()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 2. Regression this catches: sweepOnce (index.js:164-176) captures every journal
+// it can list, so a journal whose chunks are all terminal — nothing pending, nothing
+// inflight — is replayed on every restart and never leaves the list.
+//
+// Red today: the sweep calls capture for this session, which reads its context and spawns
+// kin for the turn that context returns. Green with the fix: the sweep skips a journal with
+// no pending and no inflight chunk, so no capture and no spawn ever happen for it.
+//
+// The falsifier is removing the terminal-state skip: the context read below is recorded, so
+// a sweep that still captures fails even when the live context yields no chunk work.
+test("the startup sweep skips a journal whose chunks are all terminal", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-sweep-terminal-state-"))
+  const directory = join(root, "sweep-terminal-proj")
+  const sessionID = "sweep-terminal-session"
+  const store = createJournalStore(stateRoot, directory)
+  // staged is terminal (TERMINAL_BODY_STATES, index.js:322) and is what a successful capture
+  // leaves behind — exactly the journal that has nothing left to do.
+  await seedJournal(store, sessionID, [{
+    key: "sweep-terminal-1", id: "u-done", source: "already captured content",
+    topic: "sweep terminal", captured: true,
+    chunks: [{ state: "staged", attempts: 1, nextAttemptAt: 0, kinStaged: 1 }],
+  }])
+  // Fresh mtime: sweepStaleMs only sets includeRecent and never excludes a journal, so a
+  // fresh file is swept today just like a stale one. Backdating it would test staleness
+  // rather than chunk state.
+  const file = join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`)
+  const fresh = new Date()
+  await utimes(file, fresh, fresh)
+
+  const feed = eventFeed()
+  const spawned = spawnRecorder()
+  const contextReads = []
+  const ctx = {
+    options: {
+      ...options, prime: false, dropRecentTurns: DEPLOYED_DROP_RECENT_TURNS,
+      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot,
+    },
+    location: { directory, workspaceID: "ws-sweep-terminal", project: { directory } },
+    session: {
+      async context({ sessionID: requested }) {
+        // Recording the read is what keeps this non-vacuous: a sweep that still calls
+        // capture is caught even if the returned context happens to produce no kin call.
+        contextReads.push(requested)
+        if (requested !== sessionID) throw new Error(`unexpected context read for ${requested}`)
+        return [userMessage("u-done", "content a skipped sweep must never read")]
+      },
+      async hook() {},
+    },
+    event: { subscribe: (opts) => feed.subscribe(opts) },
+  }
+  let cleanup
+  try {
+    cleanup = await (await import("../plugins/kindex-compaction/index.js?instance=sweep-terminal"))
+      .default.setup(ctx)
+    // Comfortably longer than the sweep's own work: one list plus one capture is a handful
+    // of microtasks, so 300ms is orders of magnitude of slack.
+    await sleep(300)
+    assert.deepEqual(contextReads, [],
+      `criterion: the startup sweep must not capture a journal whose chunks are all terminal — capture reads the session context (context reads=${contextReads.join(",")})`)
+    assert.equal(compactHookCalls(spawned), 0,
+      `criterion: the startup sweep must send nothing to kin for a journal with no pending and no inflight chunk (spawned=${spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    // And skipping must not delete: removal belongs to session.deleted and purgeJournal.
+    assert.equal(await existsOnDisk(file), true,
+      "criterion: skipping a terminal journal must not remove it")
+  } finally {
+    try {
+      await cleanup?.()
+    } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+// Criterion 2 keep-property. Regression this catches: a skip written as "only sweep journals
+// with a chunk due right now", which would strand a journal whose single chunk is in backoff
+// for good once the 50-item window moved past it.
+//
+// GREEN before and after: today the sweep captures every journal, so the chunk is attempted;
+// under the required shape a pending chunk is swept whether or not it is due. The
+// discriminating half (a pending chunk whose nextAttemptAt is still in the future) is
+// asserted against the exported sweepOnce, where the capture seam is observable without
+// waiting on a timer.
+//
+// The real-process half seeds an ALREADY-EXPIRED backoff, stated plainly: flushJournal
+// compares nextAttemptAt against Date.now() (index.js:446), so an unexpired backoff would not
+// be attempted by a real sweep today or after the fix — waiting it out would add wall clock
+// without adding signal.
+test("the startup sweep still drains a journal whose only chunk is in backoff", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-sweep-backoff-state-"))
+  // The probe's location. Deliberately NOT under `root`: the file's test.after rm -rf's root,
+  // and a journal outside it survives for the next test run instead of being silently absent.
+  const probeDirectory = await mkdtemp(join(tempRoot, "kindex-sweep-backoff-probe-"))
+  const sessionID = "sweep-backoff-session"
+  const body = "content whose first attempt failed and is waiting out its backoff"
+  // The real-process location, under root so the suite's cleanup reclaims it. It is a
+  // DIFFERENT directory from the probe's on purpose: sweptLocations (index.js:80) is module
+  // scope and marks a location swept for the life of the process, so sharing one location
+  // would let whichever half ran first silence the other's sweep. Two locations means neither
+  // assertion depends on the other having swept, and no plugin-side reset is needed.
+  //
+  // liveSessions (index.js:73) makes store.list skip every token THIS process has written
+  // through store.write, so each half seeds its journal with seedJournal (a plain writeFile to
+  // the hashed path) and never through this process's store.write. Seeding through store.write
+  // added the token to liveSessions, the sweep inside setup() never listed the journal, and the
+  // real-process half could never observe a spawn.
+  const runDirectory = join(root, "sweep-backoff-proj")
+  const store = createJournalStore(stateRoot, runDirectory)
+  const file = await seedJournal(store, sessionID, [{
+    key: "sweep-backoff-1", id: "u-retry", source: body, topic: "sweep backoff",
+    chunks: [{
+      body, state: "pending", attempts: 1,
+      // Expired: due on the next pass. Born now so abandonChunks leaves it pending.
+      nextAttemptAt: Date.now() - 1_000, firstSeenAt: Date.now(),
+    }],
+  }])
+  // Fresh mtime: sweepStaleMs only sets includeRecent and never excludes a journal, so a fresh
+  // file is swept today just like a stale one.
+  const fresh = new Date()
+  await utimes(file, fresh, fresh)
+
+  const spawned = spawnRecorder()
+  // Discriminating half: this journal's only chunk is pending with its backoff a full hour
+  // out — no Date.now() inside this test reaches it — yet the journal must still be handed to
+  // capture. A skip written as "due chunks only" returns without calling capture and this
+  // fails. Today it passes because the sweep captures everything.
+  const futureSession = "sweep-backoff-future-session"
+  const futureStore = createJournalStore(stateRoot, probeDirectory)
+  const futureFile = await seedJournal(futureStore, futureSession, [{
+    key: "sweep-backoff-future-1", id: "u-later", source: body, topic: "sweep backoff",
+    chunks: [{
+      body, state: "pending", attempts: 1,
+      nextAttemptAt: Date.now() + 3_600_000, firstSeenAt: Date.now(),
+    }],
+  }])
+  const futureFresh = new Date()
+  await utimes(futureFile, futureFresh, futureFresh)
+  const futureCalls = []
+  // The sweep's own options: sweepStaleMs left at the deployed default, so includeRecent is
+  // false for these fresh files — the same pass a restart makes.
+  const futureCtx = {
+    options: { ...options, stateRoot },
+    location: { directory: probeDirectory, workspaceID: "ws-sweep-backoff-future", project: { directory: probeDirectory } },
+    signal: { aborted: false },
+    capture: async (captured, includeRecent) => { futureCalls.push({ captured, includeRecent }) },
+  }
+  let cleanup
+  try {
+    const probe = await sweepOnce({ ctx: futureCtx, store: futureStore })
+    assert.equal(probe.swept, true, "premise: an unswept location must sweep")
+    // Premise, stated as an observation rather than an assumption: the seed is actually
+    // listable. A seed written through store.write is not (liveSessions), which is what made
+    // this half pass vacuously before.
+    assert.deepEqual(await futureStore.list().then((found) => found.map(({ sessionID: listed }) => listed)),
+      [futureSession],
+      `premise: the seeded journal must be visible to store.list (looked in ${futureStore.dir})`)
+    assert.deepEqual(futureCalls, [{ captured: futureSession, includeRecent: false }],
+      `criterion: a journal whose only chunk is pending in backoff must be swept whether or not that chunk is due (capture calls=${JSON.stringify(futureCalls)})`)
+    const again = await sweepOnce({ ctx: futureCtx, store: futureStore })
+    assert.equal(again.swept, false, "premise: sweepOnce must stay once per process per location")
+
+    // Real-process half: the sweep runs from setup(), so the seeded expired-backoff chunk
+    // must actually reach kin and settle. Its own location, so the probe's once-per-location
+    // guard cannot silence it.
+    //
+    // Guard against the over-eager version of the fix — one that skips a journal because its
+    // chunk is not due yet, or that deletes what it skips.
+    const feed = eventFeed()
+    const ctx = {
+      options: {
+        ...options, prime: false, dropRecentTurns: 0,
+        chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot,
+      },
+      location: { directory: runDirectory, workspaceID: "ws-sweep-backoff-real", project: { directory: runDirectory } },
+      session: {
+        async context({ sessionID: requested }) {
+          if (requested !== sessionID) throw new Error(`unexpected context read for ${requested}`)
+          return []
+        },
+        async hook() {},
+      },
+      event: { subscribe: (opts) => feed.subscribe(opts) },
+    }
+    cleanup = await (await import("../plugins/kindex-compaction/index.js?instance=sweep-backoff-real"))
+      .default.setup(ctx)
+    // Premise, on the channel the sweep actually uses: the seeded journal is listable. This is
+    // exactly what store.write-based seeding broke, and a vacuous sweep (nothing listed, so
+    // nothing captured, so nothing spawned) cannot hide behind it.
+    assert.deepEqual(await store.list().then((found) => found.map(({ sessionID: listed }) => listed)),
+      [sessionID],
+      `premise: the seeded journal must be visible to the sweep's store.list (looked in ${store.dir})`)
+    // Asserted on a settled state, not merely "no longer pending": spawnCapture marks the
+    // chunk inflight before it awaits the spawn, so inflight means "attempt started, not
+    // finished" and must not count — otherwise waitFor returns before the recorder has the
+    // entry. Same shape as waitForDrain: unsettled while inflight, or pending and due. The
+    // terminal state here is unparseable (the fake's stdout does not match STAGED_LINE), but
+    // any settled state proves the attempt completed whatever the fake's stdout shape.
+    const drained = await waitFor(async () => {
+      try {
+        const journal = await store.read(sessionID)
+        return journal.messages.some((item) => item.chunks.some((chunk) =>
+          chunk.state !== "pending" && chunk.state !== "inflight"))
+      } catch {
+        return false
+      }
+    })
+    assert.equal(drained, true,
+      `criterion: the startup sweep must attempt a pending chunk whose backoff has expired (spawned=${spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    // Safe because spawnRecorder decodes a Uint8Array stdin to a string (or records null),
+    // so the recorded input is never raw. Still requires the seeded chunk's own body in a
+    // compact-hook payload — a spawn of a different chunk's body stays red.
+    assert.equal(spawned.some(({ args, input }) =>
+      args.includes("compact-hook") && typeof input === "string" && input.includes(body)), true,
+    "criterion: the swept chunk's own body is what must be sent to kin")
+    // Draining must not delete: removal belongs to session.deleted and purgeJournal. Read
+    // the file directly — store.read returns an empty journal for a missing file, which would
+    // make this pass vacuously.
+    assert.equal(await existsOnDisk(file), true,
+      "criterion: the sweep must not remove the journal it drained")
+  } finally {
+    try {
+      await waitForDrain(store, sessionID, "the sweep-backoff flush")
+    } catch {}
+    try {
+      await cleanup?.()
+    } catch {}
+    resetKinLockForTests()
     delete globalThis.Bun
   }
 })
