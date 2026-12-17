@@ -1,6 +1,6 @@
-.PHONY: init install check update personal-skills render
+.PHONY: init install check update personal-skills render test
 
-PROFILE ?= single
+PROFILE ?= single-h
 
 init: check install        # first run: verify, pre-warm, link
 	nix build .#everything
@@ -10,6 +10,11 @@ install:
 
 check:
 	nix flake check
+
+test:                      # run the repo's node:test suites
+	# both flags mandatory, not tuning: without --test-force-exit the suite never
+	# exits; --test-timeout bounds a hung test to 3m instead of hanging the job
+	node --test --test-timeout=180000 --test-force-exit tests/*.test.js
 
 update:                    # after any flake/pin change: bump inputs, pre-warm
 	nix flake update
@@ -24,6 +29,6 @@ personal-skills:           # link private skill dirs listed in personal-skills.l
 	  ln -sfn "$$src" "$$dest" && echo "$$dest -> $$src"; \
 	done
 
-render:                    # write opencode.profile.local.json from profiles.yaml (PROFILE=single|split|qwen4), reload the server
+render:                    # write opencode.profile.local.json from profiles.yaml (PROFILE=single-e|single-h|split|qwen4), reload the server
 	PROFILE=$(PROFILE) ./bin/render-profile
 	-./bin/oc reload
