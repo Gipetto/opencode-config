@@ -5923,3 +5923,197 @@ test("A11 flushStoredJournal treats a lock-busy kin result as a skip, not a capt
     resetKinLockForTests()
   }
 })
+
+test("A13 each capture pass names itself in its deferral line", async () => {
+  // Final design: the deferral line stays at its source — flushJournal/flushStoredJournal
+  // emit exactly one "capture deferred for session <id>; <passName> busy after N chunk(s)"
+  // and each caller passes its own pass name (capture forwards it, sweepOnce passes
+  // "startup sweep", captureIdleSession "idle flush", drainStoredJournals "journal drain").
+  // Falsifiers: case 1 fails on the emitted string if the drain's line is unlabelled
+  // ("machine busy"), names another pass, or doubles (an extra caller-side line beside the
+  // source line). Case 2 fails if sweepOnce does not hand "startup sweep" to ctx.capture as
+  // its fourth argument — a stubbed capture cannot produce the inner warn, so the wiring is
+  // what is pinned. Case 3 fails if the idle pass's source line is unlabelled or absent: it
+  // makes the machine go busy mid-pass (a fresh .last-idle heartbeat lands between kin
+  // calls) and asserts the single "idle flush busy" warn. Red if any pass logs two lines or
+  // none (assert.equal on captured counts, not some() matches, so silence cannot pass).
+  const PASS_NAMES = ["startup sweep", "idle flush", "journal drain"]
+  const realWarn = console.warn
+
+  // Case 1 — journal drain: drainStoredJournals over a foreign journal whose kin run
+  // succeeds but whose quietCheck reports the machine busy after zero chunks.
+  const drainRoot = await mkdtemp(join(tempRoot, "kindex-a13-drain-state-"))
+  const drainStore = createJournalStore(drainRoot, "/repo-a13-drain")
+  const seeded = await foreignJournal(drainStore, "drain-a13-journal", "drain-a13-journal", 1)
+  let drainWarns = []
+  console.warn = (...args) => drainWarns.push(args.map(String).join(" "))
+  try {
+    await requireDrain()({
+      store: drainStore, options: DRAIN_OPTIONS,
+      runKin: async () => ({ status: "success", stdout: "staged" }),
+      enqueue: (_id, task) => task(),
+      quietCheck: async () => false,
+    })
+  } finally {
+    console.warn = realWarn
+  }
+  assert.equal(drainWarns.length, 1,
+    `criterion A13: the journal drain must write exactly one deferral line for its deferred pass, not zero (an unlabelled or missing line) and not two (the old inner warn left in place) (warn lines=${JSON.stringify(drainWarns)})`)
+  assert.ok(drainWarns[0].includes("capture deferred for session"),
+    `criterion A13: the journal drain's deferral line must keep the "capture deferred for session" prefix (found ${JSON.stringify(drainWarns[0])})`)
+  assert.ok(drainWarns[0].includes(seeded.sessionID),
+    `criterion A13: the journal drain's deferral line must name the deferred session ${seeded.sessionID} (found ${JSON.stringify(drainWarns[0])})`)
+  assert.ok(drainWarns[0].includes("journal drain busy"),
+    `criterion A13: the journal drain's deferral line must name its pass exactly as "journal drain busy", not the old unlabelled "machine busy" (found ${JSON.stringify(drainWarns[0])})`)
+  assert.ok(drainWarns[0].includes("0 chunk(s)"),
+    `criterion A13: the journal drain's deferral line must report the attempted chunk count (found ${JSON.stringify(drainWarns[0])})`)
+  assert.ok(!drainWarns[0].includes("machine busy"),
+    `criterion A13: no pass may keep the old unlabelled "machine busy" wording (found ${JSON.stringify(drainWarns[0])})`)
+  for (const other of PASS_NAMES.filter((name) => name !== "journal drain")) {
+    assert.ok(!drainWarns[0].includes(other),
+      `criterion A13: the journal drain's deferral line must name only its own pass, not "${other}" (found ${JSON.stringify(drainWarns[0])})`)
+  }
+
+  // Case 2 — startup sweep: the deferral line is emitted inside flushJournal, so a
+  // stubbed ctx.capture cannot produce it; what is observable — and what this pins — is
+  // that sweepOnce names its pass to ctx.capture's fourth argument. Fresh location
+  // directory: sweptLocations dedupes per location for the life of the process, so a
+  // reused one would make this a no-op.
+  const sweepRoot = await mkdtemp(join(tempRoot, "kindex-a13-sweep-state-"))
+  const sweepDirectory = await mkdtemp(join(tempRoot, "kindex-a13-sweep-probe-"))
+  const sweepStore = createJournalStore(sweepRoot, sweepDirectory)
+  const sweepSession = "sweep-a13-session"
+  const sweepBody = "a13 startup sweep chunk deferred behind a busy machine"
+  // Seeded via seedJournal, never store.write: liveSessions would hide it from list().
+  await seedJournal(sweepStore, sweepSession, [{
+    key: "a13-sweep-key", id: "u-a13-sweep", source: sweepBody, topic: "a13 sweep", captured: false,
+    chunks: [{ body: sweepBody, state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: Date.now() }],
+  }])
+  let sweepSeen = null
+  await sweepOnce({
+    ctx: {
+      options: { ...options, stateRoot: sweepRoot },
+      location: { directory: sweepDirectory },
+      signal: { aborted: false },
+      capture: async (sessionID, includeRecent, lockWaitMs, passName) => {
+        sweepSeen = { sessionID, includeRecent, passName }
+        return { attempted: 0, failed: false }
+      },
+    },
+    store: sweepStore,
+  })
+  assert.ok(sweepSeen,
+    `criterion A13: the startup sweep must capture the seeded journal ${sweepSession}, or the passName assertions below prove nothing (capture calls=${JSON.stringify(sweepSeen)})`)
+  assert.equal(sweepSeen.sessionID, sweepSession,
+    `criterion A13: the startup sweep must capture the session it swept (${JSON.stringify(sweepSeen.sessionID)})`)
+  assert.equal(sweepSeen.passName, "startup sweep",
+    `criterion A13: sweepOnce must pass "startup sweep" as ctx.capture's fourth argument so the deferral line inside flushJournal names its pass — a sweep that fails to name its pass makes the log line indistinguishable from the idle flush (passName=${JSON.stringify(sweepSeen.passName)})`)
+  for (const other of PASS_NAMES.filter((name) => name !== "startup sweep")) {
+    assert.ok(sweepSeen.passName !== other,
+      `criterion A13: the startup sweep must name only its own pass, not "${other}" (passName=${JSON.stringify(sweepSeen.passName)})`)
+  }
+
+  // Case 3 — idle flush: a deferral only happens when the machine becomes busy MID-PASS,
+  // between kin calls (a fresh heartbeat before the pass starts just re-arms the timer).
+  // So: install a fake Bun.spawn whose kin child's exited promise resolves after ~4x the
+  // cooldown, push the idle event while the machine is quiet so the flush starts, and
+  // while that first kin child is still running write a fresh .last-idle heartbeat via
+  // heartbeatFile(stateRoot). flushJournal's between-calls quiet check then sees the busy
+  // machine and emits the single labelled deferral line.
+  const idleRoot = await mkdtemp(join(tempRoot, "kindex-a13-idle-state-"))
+  const idleDirectory = join(root, "a13-idle-proj")
+  const idleSession = "idle-a13-session"
+  const idleCooldownMs = 100
+  let idleFixture = null
+  const idleGates = []
+  const innerSpawn = spawnRecorder()
+  globalThis.Bun = {
+    spawn(args, spawnOptions) {
+      if (!args.includes("compact-hook")) return innerSpawn.spawn(args, spawnOptions)
+      // The kin child's exited promise settles on a ~4x-cooldown timer, so the pass is
+      // still mid-flight when the heartbeat lands and the between-calls quiet check runs
+      // well after it. Gates also let finally release the child early if an assertion
+      // throws before the timer fires.
+      let settle
+      const exited = new Promise((resolve) => {
+        settle = () => resolve(0)
+        setTimeout(settle, 4 * idleCooldownMs)
+      })
+      idleGates.push(() => settle())
+      return {
+        stdout: readableStream("# Kindex: staged 1"),
+        stderr: readableStream(""),
+        exited,
+        kill() {},
+      }
+    },
+  }
+  const idleWarns = []
+  console.warn = (...args) => idleWarns.push(args.map(String).join(" "))
+  try {
+    idleFixture = await idleCooldownFixture({
+      moduleUrl: `../plugins/kindex-compaction/index.js?instance=a13-idle`,
+      stateRoot: idleRoot, directory: idleDirectory, workspaceID: "ws-a13-idle",
+      // Two captured turns, therefore at least two chunks: flushJournal consults the
+      // quiet gate before each chunk, so a single-chunk session finishes its only chunk
+      // and exits normally without ever consulting the gate a second time — no mid-pass
+      // deferral is possible. Distinct texts so both turns are captured separately.
+      sessionID: idleSession,
+      messages: [
+        userMessage("u1", "a13 idle flush mid-pass deferral"),
+        userMessage("u2", "a13 idle flush second chunk for the mid-pass check"),
+      ],
+      idleCooldownMs,
+    })
+    idleFixture.feed.push(idleEvent(idleSession, idleDirectory, "ws-a13-idle"))
+    // Premise: the pass must actually start — the first kin child must be running —
+    // before the heartbeat lands, otherwise no mid-pass deferral can occur.
+    const started = await waitFor(async () => idleGates.length > 0, 2_000, 10)
+    assert.equal(started, true,
+      `criterion A13 premise: the idle flush must start its kin child while the machine is quiet, or the mid-pass heartbeat below cannot defer anything (warn lines=${JSON.stringify(idleWarns)})`)
+    await mkdir(dirname(heartbeatFile(idleRoot)), { recursive: true })
+    await writeFile(heartbeatFile(idleRoot), String(Date.now()))
+    // The heartbeat must be observable before the second chunk's quiet check runs, so
+    // wait for the first child to settle first. Its exited promise is still gated (it
+    // settles on its own ~400ms timer, 4x the 100ms cooldown), so release it explicitly;
+    // that puts the between-calls check well after the fresh heartbeat has landed.
+    while (idleGates.length) idleGates.shift()()
+    const firstSettled = await waitFor(async () => innerSpawn.length >= 2 ||
+      idleWarns.some((line) => line.includes("capture deferred for session")), 2_000, 10)
+    assert.equal(firstSettled, true,
+      `criterion A13 premise: the first chunk must finish so the second chunk's quiet check runs after the heartbeat (warn lines=${JSON.stringify(idleWarns)})`)
+    const deferred = await waitFor(async () =>
+      idleWarns.some((line) => line.includes("capture deferred for session") && line.includes("idle flush busy")), 2_000, 10)
+    assert.equal(deferred, true,
+      `criterion A13: an idle flush whose machine goes busy mid-pass must write a deferral line naming itself — a pass that cannot name itself is indistinguishable from the startup sweep in the log (warn lines=${JSON.stringify(idleWarns)})`)
+    // Let the deferred pass finish before counting: a re-armed timer whose child is still
+    // gated could otherwise append its own deferral line after this test returns. With two
+    // captured turns, a quiet re-arm can spawn a second pass, so release every child and
+    // wait long enough for a re-armed cooldown flush to run and settle before counting.
+    while (idleGates.length) idleGates.shift()()
+    await sleep(6 * idleCooldownMs)
+    while (idleGates.length) {
+      idleGates.shift()()
+      await sleep(4 * idleCooldownMs)
+    }
+    assert.equal(idleWarns.filter((line) => line.includes("capture deferred for session")).length, 1,
+      `criterion A13: the idle flush must write exactly one deferral line for its deferred pass, not two (an extra caller-side line beside the source line) (warn lines=${JSON.stringify(idleWarns)})`)
+    const line = idleWarns.find((l) => l.includes("capture deferred for session"))
+    assert.ok(line.includes(idleSession),
+      `criterion A13: the idle flush's deferral line must name the deferred session ${idleSession} (found ${JSON.stringify(line)})`)
+    assert.ok(!line.includes("machine busy"),
+      `criterion A13: no pass may keep the old unlabelled "machine busy" wording (found ${JSON.stringify(line)})`)
+    for (const other of PASS_NAMES.filter((name) => name !== "idle flush")) {
+      assert.ok(!line.includes(other),
+        `criterion A13: the idle flush's deferral line must name only its own pass, not "${other}" (found ${JSON.stringify(line)})`)
+    }
+  } finally {
+    console.warn = realWarn
+    // An unsettled kin child poisons every later test (module-scope kinChain), so release
+    // every gated exited promise before anything else can throw past it.
+    while (idleGates.length) idleGates.shift()()
+    try { await idleFixture?.cleanup() } catch {}
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})

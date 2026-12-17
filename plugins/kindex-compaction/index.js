@@ -183,7 +183,7 @@ export const sweepOnce = async ({ ctx, store }) => {
     try {
       const journal = await store.read(sessionID)
       if (allChunksTerminal(journal)) continue
-      await ctx.capture(sessionID, mtimeMs < staleBefore)
+      await ctx.capture(sessionID, mtimeMs < staleBefore, undefined, "startup sweep")
     }
     catch (error) { console.error(stamp(), "sweep skipped", sessionID, error.message) }
   }
@@ -423,7 +423,7 @@ export const purgeJournal = async ({ store, sessionID, options, now = Date.now()
   return enqueue ? enqueue(sessionID, task) : task()
 }
 
-export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now(), lockWaitMs, persistOnly = false, quietCheck = null }) => {
+export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now(), lockWaitMs, persistOnly = false, quietCheck = null, passName = "machine" }) => {
   // The compaction path is exempt from the quiet gate, whatever a caller passes:
   // it exists to save content before it leaves the context window, so yielding
   // there would lose captures rather than protect the machine.
@@ -479,7 +479,7 @@ export const flushJournal = async ({ store, sessionID, messages, options, runKin
       // Checked before any mutation, so a deferral needs no extra write: the
       // chunk is still exactly as the last pass left it.
       if (gate && !await gate()) {
-        console.warn(`${stamp()} capture deferred for session ${sessionID}; machine busy after ${attempted} chunk(s)`)
+        console.warn(`${stamp()} capture deferred for session ${sessionID}; ${passName} busy after ${attempted} chunk(s)`)
         return { attempted, failed: false, deferred: true, journal }
       }
       chunk.state = "inflight"
@@ -515,7 +515,7 @@ export const flushJournal = async ({ store, sessionID, messages, options, runKin
   return { attempted, failed: false, journal }
 }
 
-export const flushStoredJournal = async ({ store, sessionID, options, runKin, now = Date.now(), maxChunks = Infinity, quietCheck = null, respectBackoff = true }) => {
+export const flushStoredJournal = async ({ store, sessionID, options, runKin, now = Date.now(), maxChunks = Infinity, quietCheck = null, respectBackoff = true, passName = "machine" }) => {
   const journal = await store.read(sessionID)
   if (!journal) return { attempted: 0, failed: false }
   resetAgedInflight(journal, options, now)
@@ -530,7 +530,7 @@ export const flushStoredJournal = async ({ store, sessionID, options, runKin, no
       // Checked before any mutation, so a deferral needs no extra write: the
       // chunk is still exactly as the last pass left it.
       if (quietCheck && !await quietCheck()) {
-        console.warn(`${stamp()} capture deferred for session ${sessionID}; machine busy after ${attempted} chunk(s)`)
+        console.warn(`${stamp()} capture deferred for session ${sessionID}; ${passName} busy after ${attempted} chunk(s)`)
         return { attempted, failed: false, deferred: true }
       }
       chunk.state = "inflight"
@@ -581,10 +581,11 @@ export const drainStoredJournals = async ({ store, options, runKin, enqueue, qui
       chunk.state === "pending" && (chunk.nextAttemptAt ?? 0) <= now))) continue
     const result = await enqueue(sessionID, () => flushStoredJournal({
       store, sessionID, options, runKin, now,
-      maxChunks: limit - attempted, quietCheck,
+      maxChunks: limit - attempted, quietCheck, passName: "journal drain",
     }))
     attempted += result.attempted
-    if (result.deferred || result.failed || result.skipped) break
+    if (result.deferred) break
+    if (result.failed || result.skipped) break
   }
   return { attempted }
 }
@@ -693,9 +694,9 @@ export default Plugin.define({
       queues.set(sessionID, current)
       return current.finally(() => { if (queues.get(sessionID) === current) queues.delete(sessionID) })
     }
-    const capture = (sessionID, includeRecent, lockWaitMs) => enqueue(sessionID, async () => {
+    const capture = (sessionID, includeRecent, lockWaitMs, passName) => enqueue(sessionID, async () => {
       const messages = await serialize(sessionID)
-      const result = await flushJournal({ store, sessionID, messages, options: opt, runKin: kinAttempt, includeRecent, lockWaitMs, quietCheck: machineQuiet })
+      const result = await flushJournal({ store, sessionID, messages, options: opt, runKin: kinAttempt, includeRecent, lockWaitMs, quietCheck: machineQuiet, passName })
       if (result.failed) console.warn(`${stamp()} capture failed for session ${sessionID}; source remains in the private journal`)
       note("capture", sessionID, result.attempted, result.failed ? "failed" : "attempted")
       return { messages, failed: result.failed, skipped: result.skipped, deferred: result.deferred }
@@ -722,7 +723,9 @@ export default Plugin.define({
     const captureIdleSession = async (sessionID) => {
       const messages = await serialize(sessionID)
       const journal = await store.read(sessionID)
-      if (needsFlush(messages, journal, opt)) await capture(sessionID, false)
+      if (needsFlush(messages, journal, opt)) {
+        await capture(sessionID, false, undefined, "idle flush")
+      }
       else note("idle gate closed", sessionID)
       await markCaptured(sessionID, messages)
     }
