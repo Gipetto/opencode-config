@@ -10,7 +10,8 @@ const DEFAULTS = {
   chunkTimeoutMs: 120000, compactChunkTimeoutMs: 10000, sweepStaleMs: 43200000,
   interactiveLockWaitMs: 20000, stateRoot: null,
   toolOutputChars: 1500, dropRecentTurns: 2,
-  captureOnIdle: true, minCaptureChars: 6000, maxChunks: 8,
+  captureOnIdle: true, minCaptureChars: 6000, maxChunks: 8, idleCooldownMs: 0,
+  runningTurnMaxMs: 3600000,
   captureOnCompact: true, maxFlushChunks: 3, contextLevel: "summarized",
   abandonAfterMs: 604800000, abandonAfterChunks: 256,
   contextTokens: 800, contextTimeoutMs: 8000, trustedOnly: false,
@@ -20,6 +21,7 @@ const DEFAULTS = {
 const projectRoot = new URL("../../", import.meta.url)
 const resolveConfigPath = (path) => !path || path.startsWith("/") ? path : new URL(path, projectRoot).pathname
 const hash = (value) => createHash("sha256").update(value).digest("hex")
+const stamp = () => `[kindex] ${new Date().toISOString()}`
 const truncate = (text, max) => text.length <= max ? text : `${text.slice(0, max)}\n[truncated]`
 
 export const matchesLocation = (location, expected) => Boolean(
@@ -159,6 +161,12 @@ const withKinFileLock = async (lockDir, task, { staleMs = KIN_LOCK_STALE_MS, wai
   }
 }
 
+// A pending chunk in backoff still needs a later pass, so "due" is not required.
+// Only a non-empty journal whose every chunk is terminal may be skipped: a
+// zero-chunk journal is the quiet-exit case the sweep exists to recover.
+const allChunksTerminal = (journal) => journal.messages.length > 0 && journal.messages.every((item) =>
+  item.chunks.every((chunk) => chunk.state !== "pending" && chunk.state !== "inflight"))
+
 export const sweepOnce = async ({ ctx, store }) => {
   const locationKey = ctx.location?.directory ?? ""
   if (sweptLocations.has(locationKey)) return { swept: false }
@@ -168,8 +176,12 @@ export const sweepOnce = async ({ ctx, store }) => {
   const journals = (await store.list()).sort((a, b) => a.mtimeMs - b.mtimeMs).slice(0, 50)
   for (const { sessionID, mtimeMs } of journals) {
     if (ctx.signal?.aborted) break
-    try { await ctx.capture(sessionID, mtimeMs < staleBefore) }
-    catch (error) { console.error("[kindex] sweep skipped", sessionID, error.message) }
+    try {
+      const journal = await store.read(sessionID)
+      if (allChunksTerminal(journal)) continue
+      await ctx.capture(sessionID, mtimeMs < staleBefore)
+    }
+    catch (error) { console.error(stamp(), "sweep skipped", sessionID, error.message) }
   }
   return { swept: true }
 }
@@ -286,8 +298,11 @@ export const needsFlush = (messages, journal, options) => {
   }
   if (added > 0 && added >= options.minCaptureChars) return true
   const now = Date.now()
+  // A chunk that has never been attempted is not "due": freshly persisted content
+  // waits for the size gate above. Chunks in backoff have attempts >= 1 and still
+  // retry when nextAttemptAt passes.
   return journal.messages.some((item) => item.chunks.some((chunk) =>
-    chunk.state === "pending" && (chunk.nextAttemptAt ?? 0) <= now))
+    chunk.state === "pending" && chunk.attempts > 0 && (chunk.nextAttemptAt ?? 0) <= now))
 }
 
 const recordAttempt = (chunk, result, now) => {
@@ -309,7 +324,12 @@ const trimEmptyPayloads = (journal) => {
 }
 
 // "unknown" is the pre-rename name for "staged"; legacy journals keep it on disk.
-const TERMINAL_BODY_STATES = new Set(["staged", "unparseable", "unknown", "abandoned"])
+// "unparseable" is deliberately absent: it means the run exited 0 having staged nothing,
+// which is an upstream extraction truncation (max_tokens=1000, stop_reason unchecked), not
+// a verdict on the content. Pruning the body there destroys the only copy of material a
+// fixed extractor could still capture. This retains the payload only; it does not make the
+// chunk retryable, since the chunk loop only picks up pending chunks.
+const TERMINAL_BODY_STATES = new Set(["staged", "unknown", "abandoned"])
 
 const collectTerminalBodies = (journal, sessionID, boundaryIds) => {
   let collected = 0
@@ -321,7 +341,7 @@ const collectTerminalBodies = (journal, sessionID, boundaryIds) => {
     for (const chunk of terminal) delete chunk.body
     if (item.chunks.every((chunk) => TERMINAL_BODY_STATES.has(chunk.state))) delete item.source
   }
-  if (collected) console.warn(`[kindex] journal ${sessionID} garbage-collected ${collected} chunk body(s)`)
+  if (collected) console.warn(`${stamp()} journal ${sessionID} garbage-collected ${collected} chunk body(s)`)
   return collected
 }
 
@@ -365,7 +385,7 @@ const abandonChunks = (journal, sessionID, options, now) => {
       abandoned++
     }
   }
-  if (abandoned) console.warn(`[kindex] journal ${sessionID} abandoned ${abandoned} pending chunk(s)`)
+  if (abandoned) console.warn(`${stamp()} journal ${sessionID} abandoned ${abandoned} pending chunk(s)`)
   return abandoned
 }
 
@@ -389,21 +409,22 @@ export const purgeJournal = async ({ store, sessionID, options, now = Date.now()
     const reset = resetAgedInflight(journal, options, now)
     const dropped = journal.messages.reduce((total, item) => total + item.chunks.length, 0)
     await store.remove(sessionID)
-    console.warn(`[kindex] journal ${sessionID} dropped with ${dropped} chunk(s)`)
+    console.warn(`${stamp()} journal ${sessionID} dropped with ${dropped} chunk(s)`)
     return { reset, dropped }
   }
   return enqueue ? enqueue(sessionID, task) : task()
 }
 
-export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now() }) => {
+export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now(), lockWaitMs, persistOnly = false }) => {
   const journal = await store.read(sessionID)
-  resetAgedInflight(journal, options, now)
+  const reset = resetAgedInflight(journal, options, now)
   const abandoned = abandonChunks(journal, sessionID, options, now)
   if (abandoned) await store.write(sessionID, journal)
   const existing = new Set(journal.messages.map((item) => item.key))
+  const messagesBefore = journal.messages.length
   const source = latestBoundary(messages)
   const boundaryIds = new Set(source.map((message) => message.id))
-  collectTerminalBodies(journal, sessionID, boundaryIds)
+  const collected = collectTerminalBodies(journal, sessionID, boundaryIds)
   const candidates = includeRecent ? source : idleMessages(source, options.dropRecentTurns)
   for (const message of candidates) {
     const text = serializeMessage(message)
@@ -419,6 +440,19 @@ export const flushJournal = async ({ store, sessionID, messages, options, runKin
     })
   }
 
+  if (persistOnly) {
+    // Only a journal nothing touched may skip the write: resetAgedInflight and
+    // collectTerminalBodies mutate in place, and the latter logs about work a
+    // skipped write would throw away. With no new messages and no such changes,
+    // writing would create a stub journal that the startup sweep re-lists
+    // forever without ever having work to do.
+    if (journal.messages.length === messagesBefore && reset === 0 && collected === 0) return { attempted: 0, failed: false, journal }
+    await store.write(sessionID, journal)
+    // Debounce persistence stops here: the chunks just written are all "pending",
+    // which needsFlush does not count as already-handled, so the later cooldown
+    // flush still sees them and captures each turn exactly once.
+    return { attempted: 0, failed: false, journal }
+  }
   await store.write(sessionID, journal)
   const limit = includeRecent ? options.maxFlushChunks : options.maxChunks
   const chunkTimeoutMs = includeRecent
@@ -434,7 +468,17 @@ export const flushJournal = async ({ store, sessionID, messages, options, runKin
       chunk.attempts++
       await store.write(sessionID, journal)
       attempted++
-      const result = await runKin(`${item.topic}\n\n${chunk.body}`, chunkTimeoutMs)
+      const result = await runKin(`${item.topic}\n\n${chunk.body}`, chunkTimeoutMs, lockWaitMs)
+      if (result.status === "skipped") {
+        // Lock contention is not the chunk's failure: revert the attempt and the
+        // inflight mark, no backoff, so a later flush retries it untouched.
+        // nextAttemptAt is left as-is on purpose — a skip earns no penalty.
+        chunk.state = "pending"
+        chunk.attempts--
+        await store.write(sessionID, journal)
+        console.warn(`${stamp()} capture skipped for session ${sessionID}; kin lock busy`)
+        return { attempted, failed: false, skipped: true, journal }
+      }
       recordAttempt(chunk, result, now)
       if (result.status === "failure") {
         chunk.state = "pending"
@@ -534,13 +578,45 @@ export default Plugin.define({
     const primed = new Map()
     const queues = new Map()
     const fallbackTopic = directory.split("/").filter(Boolean).pop() || "session"
-    const note = (...args) => { if (opt.debug) console.error("[kindex]", ...args) }
+    const note = (...args) => { if (opt.debug) console.error(stamp(), ...args) }
     const kinArgs = (args) => opt.configPath ? [...args, "--config", opt.configPath] : args
     const runKin = (input, timeoutMs = opt.chunkTimeoutMs) => run(opt.kinBin, kinArgs(["compact-hook"]), input, timeoutMs, directory, opt.env)
     const kinLockDir = join(stateRoot, "opencode", "kindex-compaction", ".kin-lock")
-    const kinAttempt = async (input, timeoutMs) => {
+    // Shared across every location and process under this state root: the last
+    // time ANY location saw an idle event, which is what defines "machine quiet".
+    const idleHeartbeatFile = join(stateRoot, "opencode", "kindex-compaction", ".last-idle")
+    let idleTimer = null
+    let runningTurnTimer = null
+    let disposed = false
+    const pendingIdle = new Set()
+    // Sessions seen started but not finished, with the time each started. While
+    // non-empty the heartbeat is refreshed so capture stays deferred for the whole
+    // turn; the timestamp bounds how long a missed end event can hold the machine.
+    const runningTurns = new Map()
+    const touchIdleHeartbeat = async () => {
+      try {
+        await mkdir(dirname(idleHeartbeatFile), { recursive: true })
+        const temp = `${idleHeartbeatFile}.${process.pid}.${randomUUID()}.tmp`
+        await writeFile(temp, String(Date.now()))
+        await rename(temp, idleHeartbeatFile)
+      } catch (error) { note("heartbeat write failed", error.message) }
+    }
+    const readIdleHeartbeat = async () => {
+      try {
+        const n = Number(await readFile(idleHeartbeatFile, "utf8"))
+        return Number.isFinite(n) ? n : 0
+      } catch { return 0 }
+    }
+    const kinAttempt = async (input, timeoutMs, lockWaitMs) => {
       const result = await withGlobalKinLock(() =>
-        withKinFileLock(kinLockDir, () => runKin(input, timeoutMs)))
+        withKinFileLock(kinLockDir, () => runKin(input, timeoutMs),
+          lockWaitMs == null ? undefined : { waitMs: lockWaitMs }))
+      // Unlike withBoundedKinLock, an unacquired lock here must SKIP rather than run
+      // unlocked: capture may never overlap another kin child.
+      if (result === LOCK_UNACQUIRED) {
+        note("kin compact-hook", "skipped", "lock busy")
+        return { status: "skipped", exit: null, durationMs: 0, staged: null }
+      }
       note("kin compact-hook", "exit", result.exit, "duration", result.durationMs,
         "staged", result.staged, "state", stateAfter(result))
       return result
@@ -552,12 +628,12 @@ export default Plugin.define({
       queues.set(sessionID, current)
       return current.finally(() => { if (queues.get(sessionID) === current) queues.delete(sessionID) })
     }
-    const capture = (sessionID, includeRecent) => enqueue(sessionID, async () => {
+    const capture = (sessionID, includeRecent, lockWaitMs) => enqueue(sessionID, async () => {
       const messages = await serialize(sessionID)
-      const result = await flushJournal({ store, sessionID, messages, options: opt, runKin: kinAttempt, includeRecent })
-      if (result.failed) console.warn(`[kindex] capture failed for session ${sessionID}; source remains in the private journal`)
+      const result = await flushJournal({ store, sessionID, messages, options: opt, runKin: kinAttempt, includeRecent, lockWaitMs })
+      if (result.failed) console.warn(`${stamp()} capture failed for session ${sessionID}; source remains in the private journal`)
       note("capture", sessionID, result.attempted, result.failed ? "failed" : "attempted")
-      return { messages, failed: result.failed }
+      return { messages, failed: result.failed, skipped: result.skipped }
     })
     const markCaptured = (sessionID, messages) => enqueue(sessionID, async () => {
       const journal = await store.read(sessionID)
@@ -569,12 +645,104 @@ export default Plugin.define({
       let marked = 0
       for (const item of journal.messages) {
         if (item.captured || !keys.has(item.key)) continue
+        // Persisted but never attempted: still counts toward the size gate, so it
+        // must not be marked handled by a window that closed with the gate shut.
+        if (item.chunks.some((chunk) => chunk.state === "pending" && chunk.attempts === 0)) continue
         item.captured = true
         marked++
       }
       if (marked) await store.write(sessionID, journal)
       note("watermark", sessionID, marked)
     })
+    const captureIdleSession = async (sessionID) => {
+      const messages = await serialize(sessionID)
+      const journal = await store.read(sessionID)
+      if (needsFlush(messages, journal, opt)) await capture(sessionID, false)
+      else note("idle gate closed", sessionID)
+      await markCaptured(sessionID, messages)
+    }
+    const persistIdleSession = async (sessionID) => {
+      try {
+        const messages = await serialize(sessionID)
+        await enqueue(sessionID, () => flushJournal({
+          store, sessionID, messages, options: opt, runKin: kinAttempt,
+          persistOnly: true, includeRecent: true,
+        }))
+      } catch (error) {
+        console.error(stamp(), "debounce journal write failed", sessionID, error)
+      }
+    }
+    const flushPendingIdle = async () => {
+      if (disposed) return
+      const sessions = [...pendingIdle]
+      pendingIdle.clear()
+      for (const sessionID of sessions) {
+        if (disposed) return
+        try {
+          await captureIdleSession(sessionID)
+        } catch (error) {
+          console.error(stamp(), "debounced idle flush failed", sessionID, error)
+        }
+      }
+    }
+    // Re-check the shared heartbeat on EVERY fire: if any location idled more
+    // recently than the cooldown, re-arm for the remaining time instead of
+    // flushing, so capture only runs once the whole machine has been quiet.
+    const idleQuietThenFlush = async () => {
+      if (disposed) return
+      const hb = await readIdleHeartbeat()
+      if (disposed) return
+      const remaining = opt.idleCooldownMs - (Date.now() - hb)
+      if (remaining > 0) {
+        idleTimer = setTimeout(() => {
+          idleTimer = null
+          void idleQuietThenFlush().catch((e) => console.error(stamp(), "idle cooldown check failed", e))
+        }, remaining)
+        return
+      }
+      await flushPendingIdle()
+    }
+    const armIdleFlush = () => {
+      if (idleTimer) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        idleTimer = null
+        void idleQuietThenFlush().catch((e) => console.error(stamp(), "idle cooldown check failed", e))
+      }, opt.idleCooldownMs)
+    }
+    // OpenCode sends session.execution.started once per turn, so a single touch at
+    // turn start only defers capture to turn start + cooldown. While a turn is
+    // running, keep rewriting the heartbeat on a timer. The interval must stay
+    // below idleCooldownMs: idleQuietThenFlush re-arms only while
+    // cooldown - (now - heartbeat) is positive, so an interval at or above the
+    // cooldown lets the heartbeat age out inside the window and the deferral
+    // silently fails. cooldown / 4 with a 50ms floor holds that invariant at both
+    // test and deployed scales.
+    const refreshRunningTurnHeartbeat = async () => {
+      if (disposed) return
+      const cutoff = Date.now() - opt.runningTurnMaxMs
+      for (const [sessionID, startedAt] of runningTurns) {
+        if (startedAt < cutoff) runningTurns.delete(sessionID)
+      }
+      if (!runningTurns.size) {
+        if (runningTurnTimer) { clearInterval(runningTurnTimer); runningTurnTimer = null }
+        return
+      }
+      await touchIdleHeartbeat()
+    }
+    const startRunningTurn = (sessionID) => {
+      runningTurns.set(sessionID, Date.now())
+      void touchIdleHeartbeat()
+      if (runningTurnTimer || disposed) return
+      runningTurnTimer = setInterval(() => {
+        void refreshRunningTurnHeartbeat().catch((e) => console.error(stamp(), "running-turn heartbeat refresh failed", e))
+      }, Math.max(50, Math.floor(opt.idleCooldownMs / 4)))
+    }
+    const endRunningTurn = (sessionID) => {
+      runningTurns.delete(sessionID)
+      if (runningTurns.size || !runningTurnTimer) return
+      clearInterval(runningTurnTimer)
+      runningTurnTimer = null
+    }
     const contextBlock = async (topic) => {
       const args = ["context", "--topic", topic, "--level", opt.contextLevel, "--tokens", String(opt.contextTokens), "--format", "raw"]
       if (opt.trustedOnly) args.push("--trusted-only")
@@ -613,11 +781,16 @@ export default Plugin.define({
       }
       const result = await primed.get(event.sessionID)
       if (result.status === "success" && result.stdout) event.system.push({ type: "text", text: result.stdout })
+      else {
+        const detail = [result.status !== "failure" ? result.status : "", result.error ||
+          (result.status === "success" ? "empty output" : "")].filter(Boolean).join("; ")
+        console.warn(`${stamp()} prime delivered no context for session ${event.sessionID}; ${detail}`)
+      }
     })
 
     await ctx.session.hook("compaction", async (event) => {
       const { messages } = opt.captureOnCompact
-        ? await capture(event.sessionID, true)
+        ? await capture(event.sessionID, true, opt.interactiveLockWaitMs)
         : { messages: await serialize(event.sessionID) }
       const block = await contextBlock(conversationTopic(messages, fallbackTopic))
       if (block) event.system.push({ type: "text", text: `Durable project memory from Kindex:\n\n${block}` })
@@ -643,37 +816,80 @@ export default Plugin.define({
               resolvePath(location.directory) !== resolvePath(ctx.location.directory)) continue
             if (location?.workspaceID && ctx.location.workspaceID &&
               location.workspaceID !== ctx.location.workspaceID) continue
+            // Must run before the tail capture and outside its catch: a deleted
+            // session that stayed in runningTurns would hold the machine-wide
+            // heartbeat for the full runningTurnMaxMs.
+            endRunningTurn(sessionID)
             try {
+              // A session deleted inside the cooldown would otherwise be dropped
+              // by the pending set, so capture its recent turns before draining.
+              // The read can fail (2.4.5 raises SessionNotFoundError for a gone
+              // session), so it gets its own catch: the drain must run either way.
+              if (pendingIdle.has(sessionID)) {
+                pendingIdle.delete(sessionID)
+                try {
+                  await capture(sessionID, true)
+                } catch (error) {
+                  console.warn(`${stamp()} tail capture failed for deleted session ${sessionID}; draining journal`, error.message)
+                }
+              }
               const { failed } = await enqueue(sessionID, () =>
                 flushStoredJournal({ store, sessionID, options: opt, runKin: kinAttempt }))
               if (failed) {
-                console.warn(`[kindex] tail capture failed for deleted session ${sessionID}; journal retained`)
+                console.warn(`${stamp()} tail capture failed for deleted session ${sessionID}; journal retained`)
                 continue
               }
               const drained = await store.read(sessionID)
               const dropped = drained.messages.reduce((n, item) => n + item.chunks.length, 0)
               await store.remove(sessionID)
-              console.warn(`[kindex] journal ${sessionID} dropped with ${dropped} chunk(s)`)
+              console.warn(`${stamp()} journal ${sessionID} dropped with ${dropped} chunk(s)`)
               note("journal removed", sessionID)
             } catch (error) {
-              console.warn(`[kindex] tail capture failed for deleted session ${data.sessionID}; journal retained`, error.message)
+              console.warn(`${stamp()} tail capture failed for deleted session ${data.sessionID}; journal retained`, error.message)
             }
             continue
           }
-          if (!opt.captureOnIdle || type !== "session.idle" || !data.sessionID) continue
+          if (type === "session.execution.started") {
+            if (!opt.captureOnIdle || !data.sessionID) continue
+            if (!await eventMatchesLocation(event)) continue
+            // A turn that outlives the cooldown must keep deferring capture, so
+            // turn start marks the machine busy without joining the pending set
+            // or re-arming: the refresh timer keeps rewriting this heartbeat and
+            // idleQuietThenFlush re-arms for the remaining time.
+            startRunningTurn(data.sessionID)
+            continue
+          }
+          if (type === "session.execution.succeeded" || type === "session.execution.failed" ||
+            type === "session.execution.interrupted") {
+            if (data.sessionID) endRunningTurn(data.sessionID)
+            if (type !== "session.execution.succeeded") continue
+          }
+          if (!opt.captureOnIdle || type !== "session.execution.succeeded" || !data.sessionID) continue
           if (!await eventMatchesLocation(event)) continue
-          const messages = await serialize(data.sessionID)
-          const journal = await store.read(data.sessionID)
-          if (needsFlush(messages, journal, opt)) await capture(data.sessionID, false)
-          else note("idle gate closed", data.sessionID)
-          await markCaptured(data.sessionID, messages)
+          if (opt.idleCooldownMs > 0) {
+            void touchIdleHeartbeat()
+            pendingIdle.add(data.sessionID)
+            armIdleFlush()
+            // Write the turns to disk now, without capturing: if OpenCode closes
+            // inside the cooldown the pending set is gone, and sweepOnce can only
+            // recover sessions that already have a journal file.
+            void persistIdleSession(data.sessionID)
+            note("idle debounced", data.sessionID)
+            continue
+          }
+          await captureIdleSession(data.sessionID)
         } catch (error) {
-          console.error("[kindex] event processing failed", error)
+          console.error(stamp(), "event processing failed", error)
         }
       }
-    })().catch((error) => { if (!controller.signal.aborted) console.error("[kindex] event subscription failed", error) })
+    })().catch((error) => { if (!controller.signal.aborted) console.error(stamp(), "event subscription failed", error) })
     void sweepOnce({ ctx: { capture, signal: controller.signal, options: opt, location: ctx.location }, store })
-      .catch((error) => { if (!controller.signal.aborted) console.error("[kindex] startup sweep failed", error) })
-    return () => controller.abort()
+      .catch((error) => { if (!controller.signal.aborted) console.error(stamp(), "startup sweep failed", error) })
+    return () => {
+      disposed = true
+      if (idleTimer) clearTimeout(idleTimer)
+      if (runningTurnTimer) clearInterval(runningTurnTimer)
+      controller.abort()
+    }
   },
 })

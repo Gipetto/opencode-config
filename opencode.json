@@ -281,6 +281,9 @@
         "compactChunkTimeoutMs": 240000,
         "chunkTimeoutMs": 240000,
         "captureOnIdle": true,
+        "captureOnCompact": false,
+        "idleCooldownMs": 900000,
+        "primeTokens": 1500,
         "maxFlushChunks": 8,
         "maxChunks": 64,
         "abandonAfterChunks": 2000
