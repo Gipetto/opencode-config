@@ -572,6 +572,7 @@ export const flushStoredJournal = async ({ store, sessionID, options, runKin, no
 export const drainStoredJournals = async ({ store, options, runKin, enqueue, quietCheck = null, skip = null, limit = options.maxChunks, now = Date.now(), shouldStop = () => false }) => {
   const journals = (await store.list({ includeLive: true })).sort((a, b) => a.mtimeMs - b.mtimeMs)
   let attempted = 0
+  let drained = 0
   for (const { sessionID } of journals) {
     if (attempted >= limit || shouldStop()) break
     if (skip && skip.has(sessionID)) continue
@@ -584,8 +585,12 @@ export const drainStoredJournals = async ({ store, options, runKin, enqueue, qui
       maxChunks: limit - attempted, quietCheck, passName: "journal drain",
     }))
     attempted += result.attempted
+    if (result.attempted > 0) drained++
     if (result.deferred) break
     if (result.failed || result.skipped) break
+  }
+  if (attempted > 0) {
+    console.warn(`${stamp()} journal drain attempted ${attempted} chunk(s) across ${drained} journal(s)`)
   }
   return { attempted }
 }

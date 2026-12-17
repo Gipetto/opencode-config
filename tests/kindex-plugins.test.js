@@ -6117,3 +6117,82 @@ test("A13 each capture pass names itself in its deferral line", async () => {
     delete globalThis.Bun
   }
 })
+
+test("A14 the journal drain reports what it attempted", async () => {
+  // The drain's only other output is its deferral line, so a pass that cleared a backlog
+  // wrote nothing at all and was indistinguishable in the log from a pass that never
+  // started. Falsifiers: case 1 fails if a pass that attempted 4 chunks across 2 journals
+  // writes no summary line, writes it more than once, or miscounts N or M (an M taken from
+  // journals scanned rather than journals attempted, or an N taken from chunks found
+  // rather than attempted). Case 2 fails if a pass that attempted nothing logs a summary
+  // anyway — a line that also appears on an empty run is no longer a "something happened"
+  // signal. Both cases assert on captured console.warn counts, not some() matches, so
+  // silence cannot pass case 1 and extra lines cannot pass case 2.
+  const realWarn = console.warn
+
+  // Case 1 — work done: two foreign journals, two due chunks each, machine always quiet.
+  const workRoot = await mkdtemp(join(tempRoot, "kindex-a14-work-state-"))
+  const workStore = createJournalStore(workRoot, "/repo-a14-work")
+  await foreignJournal(workStore, "drain-a14-work-a", "drain-a14-work-a", 2)
+  await foreignJournal(workStore, "drain-a14-work-b", "drain-a14-work-b", 2)
+  const workWarns = []
+  let workResult
+  console.warn = (...args) => workWarns.push(args.map(String).join(" "))
+  try {
+    assert.ok(await waitFor(async () => (await workStore.list({ includeLive: true })).length === 2, 100, 5),
+      `criterion A14 premise: both seeded journals must be listable in ${workStore.dir}, or the drain can attempt nothing`)
+    workResult = await requireDrain()({
+      store: workStore, options: DRAIN_OPTIONS,
+      runKin: async () => ({ status: "success", stdout: "# Kindex: staged 1", exit: 0, durationMs: 10, staged: 1 }),
+      enqueue: (_id, task) => task(),
+    })
+  } finally {
+    console.warn = realWarn
+    resetKinLockForTests()
+  }
+  assert.equal(workResult.attempted, 4,
+    `criterion A14 premise: the drain must attempt all four seeded chunks, or the summary line below proves nothing (attempted=${workResult.attempted})`)
+  assert.equal(workWarns.filter((line) => line.includes("journal drain attempted")).length, 1,
+    `criterion A14: a drain pass that attempted 4 chunks must write exactly one summary line, not zero — a pass that did work but said nothing is indistinguishable from one that never started — and not two (summary lines=${JSON.stringify(workWarns)})`)
+  assert.ok(workWarns.some((line) => line.includes("journal drain attempted 4 chunk(s) across 2 journal(s)")),
+    `criterion A14: the summary line must report exactly "journal drain attempted 4 chunk(s) across 2 journal(s)" — 4 attempted chunks across the 2 journals that were attempted (warn lines=${JSON.stringify(workWarns)})`)
+
+  // Case 2 — nothing to do: two journals whose only chunks are parked far in the future,
+  // so the pass scans them, attempts nothing, and must stay silent.
+  const parkedRoot = await mkdtemp(join(tempRoot, "kindex-a14-parked-state-"))
+  const parkedStore = createJournalStore(parkedRoot, "/repo-a14-parked")
+  const future = Date.now() + 365 * DAY_MS
+  for (const tag of ["drain-a14-parked-a", "drain-a14-parked-b"]) {
+    // seedJournal, never store.write: liveSessions would hide these from list().
+    await seedJournal(parkedStore, tag, [{
+      key: `${tag}-key`, id: `${tag}-msg`, source: `${tag} chunk parked in backoff`, topic: "a14 parked", captured: false,
+      chunks: [{ body: `${tag} chunk parked in backoff, not due this pass`, state: "pending",
+        attempts: 0, nextAttemptAt: future, firstSeenAt: Date.now() }],
+    }])
+  }
+  const parkedWarns = []
+  const parkedCalls = []
+  let parkedResult
+  console.warn = (...args) => parkedWarns.push(args.map(String).join(" "))
+  try {
+    assert.ok(await waitFor(async () => (await parkedStore.list({ includeLive: true })).length === 2, 100, 5),
+      `criterion A14 premise: both backoff journals must be listable in ${parkedStore.dir}, or the silence below proves nothing`)
+    parkedResult = await requireDrain()({
+      store: parkedStore, options: DRAIN_OPTIONS,
+      runKin: async (text) => {
+        parkedCalls.push(text)
+        return { status: "success", stdout: "# Kindex: staged 1", exit: 0, durationMs: 10, staged: 1 }
+      },
+      enqueue: (_id, task) => task(),
+    })
+  } finally {
+    console.warn = realWarn
+    resetKinLockForTests()
+  }
+  assert.equal(parkedResult.attempted, 0,
+    `criterion A14: a pass whose only chunks are parked in backoff must attempt nothing (attempted=${parkedResult.attempted})`)
+  assert.equal(parkedCalls.length, 0,
+    `criterion A14 premise: no chunk may reach kin on this pass, or the silence asserted below is not a silence about an empty run (kin calls=${parkedCalls.length})`)
+  assert.equal(parkedWarns.length, 0,
+    `criterion A14: a drain pass that attempted nothing must write no summary line at all — a line that also appears on an empty run cannot serve as the "something happened" signal (warn lines=${JSON.stringify(parkedWarns)})`)
+})
