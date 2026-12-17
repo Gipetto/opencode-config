@@ -16,9 +16,14 @@ Registered in opencode.json with options:
     "OMLX_KEY": "{file:secrets/omlx-key}"
   },
   "debug": true,
-  "compactChunkTimeoutMs": 90000,
-  "captureOnIdle": false,
-  "maxFlushChunks": 8
+  "compactChunkTimeoutMs": 240000,
+  "chunkTimeoutMs": 240000,
+  "captureOnIdle": true,
+  "captureOnCompact": false,
+  "idleCooldownMs": 900000,
+  "maxFlushChunks": 8,
+  "maxChunks": 64,
+  "abandonAfterChunks": 2000
 }]
 ```
 
@@ -28,22 +33,23 @@ Registered in opencode.json with options:
 - `env` is merged into every `kin` subprocess environment (on top of the
   parent environment).
 - `debug: true` logs `[kindex]` lines to stderr.
-- `captureOnIdle: false` and `maxFlushChunks: 8`: capture runs only at
-  compaction and session deletion, never while agents are working. kin calls
-  the second oMLX model, and running it during a session competes with the
-  agents for the one server and evicts the main model's prefix cache. Each
-  compaction sends up to 8 chunks and waits for them (roughly 20-40s each)
-  before compacting; chunks over the limit stay pending for the next
-  compaction, and session deletion drains the rest. Subagent sessions rarely
-  compact, so their transcripts are mostly not captured.
+- `captureOnIdle: true` with `idleCooldownMs: 900000`: capture runs when the
+  machine has been quiet for 15 minutes, at session deletion, and on a stale
+  startup sweep — never while agents are working. kin calls the second oMLX
+  model, and running it during a session competes with the agents for the one
+  server and evicts the main model's prefix cache. The cooldown is
+  machine-wide: every location shares one `.last-idle` heartbeat under the
+  state root. `captureOnCompact: false`, so compaction injects memory but does
+  not capture; chunks left pending are picked up by the next idle flush or
+  sweep. Subagent sessions are captured by the idle path and by deletion.
 
 ## When it fires
 
 | Trigger | Action |
 | --- | --- |
 | `context` hook (first time per session) | `kin prime --for hook --tokens 500` (5s timeout); stdout appended to the system prompt. Disable with `prime: false` |
-| `compaction` hook | Full capture including recent turns (up to 3 chunks, 10s each), then `kin context --topic <first user message> --level summarized --tokens 800 --format raw` (8s timeout), pushed as a "Durable project memory from Kindex" block |
-| `session.idle` event | Gated capture of older turns, excluding the last 2 user turns (up to 8 chunks, 120s each) — see the flush gate |
+| `compaction` hook | `kin context --topic <first user message> --level summarized --tokens 800 --format raw` (8s timeout), pushed as a "Durable project memory from Kindex" block. With the deployed `captureOnCompact: false` it performs no capture; when capture is enabled it runs first, bounded to `interactiveLockWaitMs` and skipping on lock contention |
+| `session.execution.succeeded` event | Gated capture of older turns, excluding the last 2 user turns (up to 8 chunks, 120s each) — see the flush gate. With `idleCooldownMs` > 0 the capture is deferred behind a machine-wide cooldown: each location-matched idle writes a shared `.last-idle` heartbeat under the state root, and the local timer fires only after no location has seen an idle for the full window. OpenCode 2.4.5 never emits `session.idle`; the `session.idle` handler is dead. |
 | `session.deleted` event | Drains the stored journal via `kin compact-hook`; the journal file is removed only if the drain succeeds |
 | `session.compaction.ended` event | Logged in debug mode only |
 | Plugin startup | Sweeps stale journals left by other processes: up to 50, oldest first; journals older than 12h also capture recent turns |
@@ -107,7 +113,7 @@ which chunk was in flight.
 - On any later load, leftover `inflight` chunks become `staged`: ambiguous
   sends are never retried.
 
-kin 0.54.2's `compact-hook` stages capture candidates for human review and
+kin 0.54.3's `compact-hook` stages capture candidates for human review and
 prints the staged-count line only when N>0, so a clean run that staged nothing
 leaves no line to parse and lands in `unparseable`, not a zero-staged success.
 
@@ -128,6 +134,7 @@ removed only on `session.deleted`, after a successful drain.
 `chunkTimeoutMs` 120000 · `compactChunkTimeoutMs` 90000 · `sweepStaleMs`
 43200000 (12h) · `toolOutputChars` 1500 · `dropRecentTurns` 2 ·
 `captureOnIdle` true · `minCaptureChars` 6000 · `maxChunks` 8 ·
+`idleCooldownMs` 0 ·
 `captureOnCompact` true · `maxFlushChunks` 3 · `contextLevel` "summarized" ·
 `contextTokens` 800 · `contextTimeoutMs` 8000 · `trustedOnly` false ·
 `prime` true · `primeTokens` 500 · `primeTimeoutMs` 5000 · `debug` false
@@ -166,19 +173,39 @@ seconds of model time and 34 seconds of wall time, which is why
 
 ## Known caveats
 
-- **Capture is currently broken upstream.** `kin compact-hook` reports success
-  while writing zero graph nodes
+- **Zero-capture runs are silent upstream.** Capture itself works — it has since
+  kindex v0.53.0, and a successful run prints `# Kindex: staged N`. What is
+  broken is that a run staging nothing still exits 0: `llm_extract` never checks
+  `stop_reason`, so a truncated JSON body parses to nothing and the failure is
+  indistinguishable from success
   ([opencode-config issue #3](https://github.com/Gipetto/opencode-config/issues/3)).
-  Until fixed, this plugin's capture is an effective no-op.
+  The local prompt-budget patch (`d6542a4b0f`, 2026-11-06) plus
+  `extract_max_tokens: 6000` in the kin config (2026-12-14) cut the measured rate
+  from ~28% to ~6.5% — 861 unparseable against 2237 staged before, 44 against 629
+  after — but reduced it rather than removing it. The plugin separates the two: a
+  run with no staged line marks the chunk `unparseable` rather than `staged`, and
+  `unparseable` chunks keep their conversation text so it can be inspected. They
+  are not retried.
 - **Success is unverified.** A chunk "succeeds" on kin exit code 0 alone; the
   `staged` state means applied-but-unconfirmed and is never retried. The caveat
   above makes this worse. A successful run whose stdout has no staged-count line
   is recorded as `unparseable` instead, so the two are distinguishable in the
   journal.
-- **Final-two-turns loss.** `dropRecentTurns` (default 2) excludes the last
-  two user turns from idle capture; they enter only on the compaction and
-  stale-sweep paths. A session that ends without a later idle, compaction, or
-  deleted event never captures its last two turns (the deleted-event drain
-  only replays what was already journaled).
+- **No idle event, nothing to recover.** `dropRecentTurns` (default 2) no
+  longer costs the last turns: every idle event journals the whole recent
+  boundary immediately, through `persistIdleSession` with `includeRecent: true`,
+  and the later cooldown flush sends everything still pending, so those turns
+  are captured. What remains is a session that never emits an idle event at all
+  — killed partway through its first turn. It has no journal file, so neither
+  the startup sweep nor the deleted-event drain can recover anything for it.
 - **Startup sweep bound.** A process starting after crashes replays at most 50
   stale journals per start, oldest first.
+- **The size gate only sees post-compaction turns.** `minCaptureChars` measures
+  the conversation after the latest compaction boundary, so a chunk journaled
+  but never sent before a compaction stops counting toward the gate. Such a
+  backlog can wait a long time, since each new idle window is measured only
+  against the turns since the last compaction. Nothing is lost: the flush sends
+  every due pending chunk, so the backlog drains on the next window that
+  crosses the gate, on a session deletion, or on a restart. Accepted
+  deliberately — counting unattempted chunks toward the gate would let freshly
+  persisted content trigger capture instead of waiting for the size gate.
