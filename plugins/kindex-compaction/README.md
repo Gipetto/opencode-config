@@ -42,7 +42,9 @@ Registered in opencode.json with options:
   model, and running it during a session competes with the agents for the one
   server and evicts the main model's prefix cache. The cooldown is
   machine-wide: every location shares one `.last-idle` heartbeat under the
-  state root. `captureOnCompact: false`, so compaction injects memory but does
+  state root. A capture pass also re-checks that heartbeat between kin calls
+  and stops early, without penalising the chunks it did not reach, as soon as
+  the machine stops being quiet. `captureOnCompact: false`, so compaction injects memory but does
   not capture; chunks left pending are picked up by the next idle flush or
   sweep. Subagent sessions are captured by the idle path and by deletion.
 

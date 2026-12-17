@@ -419,7 +419,11 @@ export const purgeJournal = async ({ store, sessionID, options, now = Date.now()
   return enqueue ? enqueue(sessionID, task) : task()
 }
 
-export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now(), lockWaitMs, persistOnly = false }) => {
+export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now(), lockWaitMs, persistOnly = false, quietCheck = null }) => {
+  // The compaction path is exempt from the quiet gate, whatever a caller passes:
+  // it exists to save content before it leaves the context window, so yielding
+  // there would lose captures rather than protect the machine.
+  const gate = includeRecent ? null : quietCheck
   const journal = await store.read(sessionID)
   const reset = resetAgedInflight(journal, options, now)
   const abandoned = abandonChunks(journal, sessionID, options, now)
@@ -468,6 +472,12 @@ export const flushJournal = async ({ store, sessionID, messages, options, runKin
       if (attempted >= limit) return { attempted, failed: false, journal }
       if (chunk.state !== "pending") continue
       if (chunk.nextAttemptAt > now) continue
+      // Checked before any mutation, so a deferral needs no extra write: the
+      // chunk is still exactly as the last pass left it.
+      if (gate && !await gate()) {
+        console.warn(`${stamp()} capture deferred for session ${sessionID}; machine busy after ${attempted} chunk(s)`)
+        return { attempted, failed: false, deferred: true, journal }
+      }
       chunk.state = "inflight"
       chunk.attempts++
       await store.write(sessionID, journal)
@@ -611,6 +621,12 @@ export default Plugin.define({
         return Number.isFinite(n) ? n : 0
       } catch { return 0 }
     }
+    const machineQuiet = async () => {
+      if (opt.idleCooldownMs === 0) return true
+      // A missing heartbeat reads as 0, which is older than any cooldown: no
+      // heartbeat means nothing was seen running, so the machine is quiet.
+      return Date.now() - (await readIdleHeartbeat()) >= opt.idleCooldownMs
+    }
     const kinAttempt = async (input, timeoutMs, lockWaitMs) => {
       const result = await withGlobalKinLock(() =>
         withKinFileLock(kinLockDir, () => runKin(input, timeoutMs),
@@ -634,10 +650,10 @@ export default Plugin.define({
     }
     const capture = (sessionID, includeRecent, lockWaitMs) => enqueue(sessionID, async () => {
       const messages = await serialize(sessionID)
-      const result = await flushJournal({ store, sessionID, messages, options: opt, runKin: kinAttempt, includeRecent, lockWaitMs })
+      const result = await flushJournal({ store, sessionID, messages, options: opt, runKin: kinAttempt, includeRecent, lockWaitMs, quietCheck: machineQuiet })
       if (result.failed) console.warn(`${stamp()} capture failed for session ${sessionID}; source remains in the private journal`)
       note("capture", sessionID, result.attempted, result.failed ? "failed" : "attempted")
-      return { messages, failed: result.failed, skipped: result.skipped }
+      return { messages, failed: result.failed, skipped: result.skipped, deferred: result.deferred }
     })
     const markCaptured = (sessionID, messages) => enqueue(sessionID, async () => {
       const journal = await store.read(sessionID)
