@@ -63,3 +63,18 @@ profiles:
       test: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
       scout: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
       verify: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
+
+  nemo:
+    model: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp
+    agents:
+      compaction: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#fast
+      orchestrator: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#lead
+      plan: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#think
+      critic: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#think
+      review: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#think
+      refute: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#gate
+      proportionality: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#gate
+      implement: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#fast
+      test: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#fast
+      scout: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#fast
+      verify: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#fast

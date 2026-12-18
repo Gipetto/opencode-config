@@ -120,9 +120,9 @@ const QWEN4_REFS = {
   verify: `${QWEN4}#fast`,
 }
 
-test("criterion 1: profiles.yaml defines exactly qwen4, single-e, single-h, split", () => {
+test("criterion 1: profiles.yaml defines exactly nemo, qwen4, single-e, single-h, split", () => {
   const profiles = parseProfiles()
-  assert.deepEqual(Object.keys(profiles).sort(), ["qwen4", "single-e", "single-h", "split"])
+  assert.deepEqual(Object.keys(profiles).sort(), ["nemo", "qwen4", "single-e", "single-h", "split"])
   assert.equal(profiles.single, undefined, "a profile named `single` still exists")
 })
 
