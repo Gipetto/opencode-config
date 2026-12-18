@@ -789,12 +789,15 @@ export default Plugin.define({
     // Re-check the shared heartbeat on EVERY fire: if any location idled more
     // recently than the cooldown, re-arm for the remaining time instead of
     // flushing, so capture only runs once the whole machine has been quiet.
+    // The heartbeat read yields, so a timer armed during that await must be
+    // cleared here or it becomes uncancellable.
     const idleQuietThenFlush = async () => {
       if (disposed) return
       const hb = await readIdleHeartbeat()
       if (disposed) return
       const remaining = opt.idleCooldownMs - (Date.now() - hb)
       if (remaining > 0) {
+        if (idleTimer) clearTimeout(idleTimer)
         idleTimer = setTimeout(() => {
           idleTimer = null
           void idleQuietThenFlush().catch((e) => console.error(stamp(), "idle cooldown check failed", e))
