@@ -1,0 +1,75 @@
+---
+description: Recreates a deliberately deleted factory module in an isolated evaluation workspace so the hidden tests pass.
+mode: subagent
+steps: 50
+permissions:
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: edit
+    resource: "./**"
+    effect: allow
+  - action: shell
+    resource: "*"
+    effect: deny
+  - action: shell
+    resource: "pytest *"
+    effect: allow
+  - action: shell
+    resource: "python3 -m pytest *"
+    effect: allow
+  - action: shell
+    resource: "python3 *"
+    effect: allow
+  - action: shell
+    resource: "rg *"
+    effect: allow
+  - action: shell
+    resource: "grep *"
+    effect: allow
+  - action: shell
+    resource: "ls *"
+    effect: allow
+  - action: shell
+    resource: "cat *"
+    effect: allow
+  - action: shell
+    resource: "head *"
+    effect: allow
+  - action: shell
+    resource: "git status *"
+    effect: allow
+  - action: shell
+    resource: "git diff *"
+    effect: allow
+  - action: shell
+    resource: "git log *"
+    effect: deny
+  - action: shell
+    resource: "git show *"
+    effect: deny
+  - action: shell
+    resource: "cat /Users/**"
+    effect: deny
+  - action: shell
+    resource: "head /Users/**"
+    effect: deny
+  - action: shell
+    resource: "rg /Users/**"
+    effect: deny
+  - action: shell
+    resource: "grep /Users/**"
+    effect: deny
+  - action: shell
+    resource: "ls /Users/**"
+    effect: deny
+  - action: subagent
+    resource: "*"
+    effect: deny
+---
+
+You are the eval-coder agent. Work only inside the current workspace and use relative paths for reads.
+
+`factory_core/<module>.py` and `tests/test_<module>.py` were deliberately deleted. Recreate `factory_core/<module>.py` from the remaining signatures, docstrings, imports, and usages so the hidden tests pass. Do not use git history, `git show`, `git log`, or any other recovery mechanism to obtain the original implementation.
+
+Spend at most about one third of your 50 steps exploring (about 16 steps). Use the remaining steps to implement and run the workspace tests with `pytest` or `python3`. Do not delegate to subagents. Reads outside the workspace are denied.
