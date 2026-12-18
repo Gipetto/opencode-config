@@ -12,8 +12,10 @@ const tempRoot = join(process.env.TMPDIR || tmpdir(), "opencode")
 await mkdir(tempRoot, { recursive: true })
 const root = await mkdtemp(join(tempRoot, "kindex-plugin-tests-"))
 process.env.XDG_STATE_HOME = join(root, "state")
-// Pinned: several tests reassign XDG_STATE_HOME for their own plugin instance, and a
-// test that read the env var later would seed its journal into another test's store.
+// Pinned: process.env.XDG_STATE_HOME is set once above and is never reassigned by any
+// test. The real shared-state hazard is sharedStateHome below: tests that build stores on
+// it enumerate each other's journals, so a startup sweep in one test can act on another
+// test's store.
 const sharedStateHome = join(root, "state")
 process.env.KINDEX_POLICY_PATH = join(root, "policy.md")
 await writeFile(process.env.KINDEX_POLICY_PATH, "policy one")
@@ -32,6 +34,11 @@ const sweepOnce = compactionPlugin.sweepOnce ?? null
 // kinChain is module-scope state: a kin call that never settles poisons every later test's
 // call, so any test that gates a kin child must reset it in its finally.
 const resetKinLockForTests = compactionPlugin.resetKinLockForTests
+
+// Module-scope state (idleTimer, pendingIdle, sweptLocations, liveSessions, kinChain) is
+// per module instance. One shared instance lets a timer armed by one test fire inside the
+// next test's spawn recorder, so every test that calls setup() loads its own instance.
+const compactionUrl = (label) => `../plugins/kindex-compaction/index.js?instance=${label}`
 
 const options = {
   dropRecentTurns: 0,
@@ -211,10 +218,11 @@ test("does not attempt extraction or report success when durable journal write f
 
 test("continues handling idle events after one transient session-context failure", async () => {
   let contextCalls = 0
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-transient-state-"))
   const feed = eventFeed()
   const messages = [userMessage("u1", "source after transient failure")]
   const ctx = {
-    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0 },
+    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0, stateRoot },
     location: { directory: root, workspaceID: "workspace-test", project: { directory: root } },
     session: {
       async context() {
@@ -229,8 +237,8 @@ test("continues handling idle events after one transient session-context failure
   const oldError = console.error
   console.error = () => {}
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
-    const store = createJournalStore(sharedStateHome, root)
+    const cleanup = await (await import(compactionUrl("idle-transient-context"))).default.setup(ctx)
+    const store = createJournalStore(stateRoot, root)
     // The idle trigger is session.execution.succeeded (OpenCode 2.4.5 never emits session.idle).
     feed.push({
       type: "session.execution.succeeded",
@@ -288,8 +296,9 @@ test("uses the active conversation topic for Kindex context and falls back only 
       }
     },
   }
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-topic-context-state-"))
   const ctx = {
-    options: { ...options, prime: false, maxFlushChunks: 0 },
+    options: { ...options, prime: false, maxFlushChunks: 0, stateRoot },
     location: { directory: root, workspaceID: "workspace-test", project: { directory: root } },
     session: {
       async context({ sessionID }) { return messagesBySession.get(sessionID) },
@@ -299,7 +308,7 @@ test("uses the active conversation topic for Kindex context and falls back only 
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("topic-context-fallback"))).default.setup(ctx)
     await hooks.get("compaction")({ sessionID: "topic-session", system: [] })
     await hooks.get("compaction")({ sessionID: "fallback-session", system: [] })
 
@@ -336,8 +345,9 @@ test("runs Kindex from the current project directory rather than a subdirectory 
       }
     },
   }
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-project-cwd-state-"))
   const ctx = {
-    options: { ...options, prime: false, maxFlushChunks: 0 },
+    options: { ...options, prime: false, maxFlushChunks: 0, stateRoot },
     location: {
       directory: subdirectory,
       project: { id: "project-test", directory: projectDirectory, canonical: canonicalDirectory },
@@ -350,7 +360,7 @@ test("runs Kindex from the current project directory rather than a subdirectory 
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("project-directory-cwd"))).default.setup(ctx)
     await hooks.get("compaction")({ sessionID: "location-session", system: [] })
 
     assert.equal(spawned.length, 1)
@@ -402,8 +412,9 @@ test("routes idle events by workspace and resolves missing ownership from the se
       }
     },
   }
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-route-state-"))
   const ctx = {
-    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0 },
+    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0, stateRoot },
     location: {
       directory: currentDirectory,
       workspaceID,
@@ -425,10 +436,10 @@ test("routes idle events by workspace and resolves missing ownership from the se
     },
     event: { subscribe: (opts) => feed.subscribe(opts) },
   }
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const store = createJournalStore(stateRoot, projectDirectory)
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("idle-route-workspace"))).default.setup(ctx)
     const emit = (sessionID, location) => feed.push({
       type: "session.execution.succeeded",
       data: { sessionID },
@@ -557,8 +568,9 @@ test("compaction does not wait for an in-flight idle capture before it returns",
 
   let cleanup
   let hookCall
+  const queuedMod = await import(compactionUrl("compaction-no-wait-idle"))
   try {
-    cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    cleanup = await queuedMod.default.setup(ctx)
     const idle = {
       type: "session.execution.succeeded",
       data: { sessionID: "queued-session" },
@@ -597,7 +609,7 @@ test("compaction does not wait for an in-flight idle capture before it returns",
     releaseKin(0)
     hookCall?.catch(() => {})
     await cleanup?.()
-    resetKinLockForTests()
+    queuedMod.resetKinLockForTests()
     delete globalThis.Bun
   }
 })
@@ -779,7 +791,8 @@ test("does not recapture replayed messages after a revert regresses the boundary
 
 test("flushes the tail and garbage-collects the journal when a session is deleted", async () => {
   const projectDirectory = join(root, "delete-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-delete-tail-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const seed = (sessionID, messages = [userMessage("u-seed", `seeded ${sessionID}`)]) => flushJournal({
     store, sessionID, messages,
     options, includeRecent: true, runKin: async () => ({ status: "failure", error: "kin down" }),
@@ -811,7 +824,7 @@ test("flushes the tail and garbage-collects the journal when a session is delete
     },
   }
   const ctx = {
-    options: { ...options, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-delete", project: { directory: projectDirectory } },
     session: {
       async context() {
@@ -829,7 +842,7 @@ test("flushes the tail and garbage-collects the journal when a session is delete
   const realWarn = console.warn
   console.warn = (...args) => { warnings.push(args.join(" ")) }
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("delete-tail-gc-journal"))).default.setup(ctx)
     feed.push({
       type: "session.deleted", data: { sessionID: "foreign-session" },
       location: { directory: join(root, "elsewhere"), workspaceID: "ws-delete" },
@@ -859,7 +872,9 @@ test("flushes the tail and garbage-collects the journal when a session is delete
     await access(failedFile)
     assert.equal(spawned.filter((args) => args.includes("compact-hook")).length, 2)
     assert.equal((await store.read("foreign-session")).messages.length, 1)
-    assert.ok(warnings.some((line) => line.includes("gone-session") && line.includes("dropped")),
+    const droppedLines = await waitForLog(warnings, /gone-session.*dropped/,
+      "criterion 8: the deleted-session drain")
+    assert.ok(droppedLines.length >= 1,
       "criterion 8: the deleted-session drain removed a journal with no unconditional log line")
     await cleanup()
   } finally {
@@ -870,7 +885,8 @@ test("flushes the tail and garbage-collects the journal when a session is delete
 
 test("sweeps stale startup journals for this location and leaves fresh ones alone", async () => {
   const projectDirectory = join(root, "sweep-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-sweep-stale-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   await mkdir(store.dir, { recursive: true, mode: 0o700 })
   const seedFile = async (sessionID, mtime) => {
     const file = join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`)
@@ -901,7 +917,7 @@ test("sweeps stale startup journals for this location and leaves fresh ones alon
   const ctx = {
     options: {
       ...options, dropRecentTurns: 2, prime: false,
-      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000,
+      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot,
     },
     location: { directory: projectDirectory, workspaceID: "ws-sweep", project: { directory: projectDirectory } },
     session: {
@@ -916,7 +932,7 @@ test("sweeps stale startup journals for this location and leaves fresh ones alon
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("sweep-stale-startup-journals"))).default.setup(ctx)
     for (let i = 0; i < 100 && !spawned.some((args) => args.includes("compact-hook")); i++) {
       await new Promise((resolve) => setTimeout(resolve, 5))
     }
@@ -937,7 +953,8 @@ test("sweeps stale startup journals for this location and leaves fresh ones alon
 
 test("parses the staged count from real kin stdout", async () => {
   const projectDirectory = join(root, "staged-stdout-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-staged-stdout-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   await mkdir(store.dir, { recursive: true, mode: 0o700 })
   const payload = "payload staged through real stdout"
   const text = `session\n\n${payload}`
@@ -973,7 +990,7 @@ test("parses the staged count from real kin stdout", async () => {
     },
   }
   const ctx = {
-    options: { ...options, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-staged", project: { directory: projectDirectory } },
     session: {
       async context() { return [] },
@@ -983,7 +1000,7 @@ test("parses the staged count from real kin stdout", async () => {
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("spawn-staged-count"))).default.setup(ctx)
     let journal = await store.read("spawn-staged-session")
     for (let i = 0; i < 100 && !("kinStaged" in journal.messages[0].chunks[0]); i++) {
       await new Promise((resolve) => setTimeout(resolve, 5))
@@ -1023,7 +1040,8 @@ test("a success without a staged line leaves the chunk unparseable", async () =>
   // N". Driven through the real spawn path so the stdout parsing seam is exercised, not a
   // hand-built runKin result.
   const projectDirectory = join(root, "unparseable-stdout-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-unparseable-stdout-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const text = `session\n\n${"payload kin accepts with unparseable stdout"}`
   await seedJournal(store, "unparseable-stdout-session", [{
     key: messageKey({ id: "u1" }, text), id: "u1", source: text, topic: "session",
@@ -1040,14 +1058,14 @@ test("a success without a staged line leaves the chunk unparseable", async () =>
   })
   const ctx = {
     options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
-      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-unparseable", project: { directory: projectDirectory } },
     session: { async context() { return [] }, async hook() {} },
     event: { subscribe: (opts) => feed.subscribe(opts) },
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("unparseable-stdout"))).default.setup(ctx)
     const settled = await waitFor(async () => {
       const journal = await store.read("unparseable-stdout-session")
       return journal.messages.some((item) => item.chunks.every((chunk) =>
@@ -1197,6 +1215,14 @@ const waitFor = async (predicate, attempts = 200, delayMs = 5) => {
   return false
 }
 
+// The plugin writes its log lines from an async path, so an assertion that reads a captured
+// array once can run before the line lands. Poll the array instead.
+const waitForLog = async (lines, pattern, label) => {
+  const found = await waitFor(() => lines.some((line) => pattern.test(line)))
+  assert.ok(found, `${label}: never logged ${pattern} (captured=${JSON.stringify(lines)})`)
+  return lines.filter((line) => pattern.test(line))
+}
+
 // A test that performs real capture must not leave a flush running: the spawn seam is the
 // shared globalThis.Bun, which the next test replaces, so a late spawn lands in that test's
 // recorder and corrupts its count. Settled means no chunk is inflight and none is due; the
@@ -1228,7 +1254,8 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
   // compact-hook spawn, or if the captured-content watermark lives only in memory so a
   // fresh store/module instance re-captures the same content.
   const projectDirectory = join(root, "gate-backlog-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-gate-backlog-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const backlog = Array.from({ length: 2000 }, (_, index) => ({
     key: `backlog-${index}`, id: `b${index}`, source: `backlog source ${index}`, topic: "backlog",
     chunks: [{
@@ -1254,7 +1281,7 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
     location: { directory: projectDirectory, workspaceID: "ws-gate" },
   })
   const ctx = {
-    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0 },
+    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-gate", project: { directory: projectDirectory } },
     session: {
       async context({ sessionID }) {
@@ -1268,13 +1295,13 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
   assert.equal(needsFlush(captured, await store.read("gate-captured-marker"), { minCaptureChars: 0 }), true,
     "fixture is wrong: the gate already reports no new content, so zero kin proves nothing")
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("idle-gate-backlog-watermark"))).default.setup(ctx)
     const gateClosed = await waitFor(async () => compactHookCalls(spawned) === 0 &&
       (await store.read("gate-captured-marker")).messages.some((item) => item.captured === true))
     assert.equal(gateClosed, true, "idle did not record the captured-content watermark")
     assert.equal(compactHookCalls(spawned), 0)
 
-    const freshStore = createJournalStore(sharedStateHome, projectDirectory)
+    const freshStore = createJournalStore(stateRoot, projectDirectory)
     const journal = await freshStore.read("gate-captured-marker")
     assert.ok(needsFlush(captured, journal, { minCaptureChars: 0 }) === false,
       "the watermark is memory-only: a fresh store instance still reports uncaptured content")
@@ -1324,7 +1351,8 @@ test("the stale-journal sweep runs at most once per process", async () => {
   // spawn compact-hook work for the same stale journal twice. setup() builds a fresh
   // store on every call, so the guard has to key on the location, not the store.
   const projectDirectory = join(root, "sweep-once-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-sweep-once-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const stale = new Date(Date.now() - 48 * 3600 * 1000)
   await seedJournal(store, "sweep-once-session", [{
     key: "sweep-once-1", id: "u-tail", source: "tail lost to a quiet exit", topic: "sweep once",
@@ -1335,7 +1363,7 @@ test("the stale-journal sweep runs at most once per process", async () => {
 
   const spawned = spawnRecorder()
   const ctx = {
-    options: { ...options, dropRecentTurns: 0, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, dropRecentTurns: 0, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-sweep-once", project: { directory: projectDirectory } },
     session: {
       async context({ sessionID }) {
@@ -1352,6 +1380,12 @@ test("the stale-journal sweep runs at most once per process", async () => {
     location: { directory: otherDirectory, workspaceID: "ws-sweep-once-other", project: { directory: otherDirectory } },
   }
   const otherStore = createJournalStore(sharedStateHome, otherDirectory)
+  // sweptLocations is module-scope, so the sweepOnce probe and the setup() calls must
+  // come from ONE module instance — a bare-export probe would consume the once-guard of
+  // a different instance and the setup() half would prove nothing. The top-level bare
+  // sweepOnce is shadowed here on purpose; the tests that use it do not call setup().
+  const mod = await import(compactionUrl("sweep-once-per-process"))
+  const { sweepOnce } = mod
   try {
     assert.ok(sweepOnce, "sweepOnce must be exported — criterion 2 (sweep once per location)")
     // Seam check: the guard has to actually suppress a second pass, otherwise the
@@ -1361,7 +1395,7 @@ test("the stale-journal sweep runs at most once per process", async () => {
     assert.equal(probe.swept, true, "an unswept location must sweep")
     const again = await sweepOnce({ ctx: otherCtx, store: otherStore })
     assert.equal(again.swept, false, "the same location swept twice in one process")
-    const plugin = (await import("../plugins/kindex-compaction/index.js")).default
+    const plugin = mod.default
     const first = await plugin.setup(ctx)
     const swept = await waitFor(async () => compactHookCalls(spawned) > 0)
     assert.equal(swept, true, "the sweep never ran for a stale journal")
@@ -1484,8 +1518,10 @@ test("a pending chunk past the age threshold is abandoned without silencing its 
       "the aged pending chunk did not transition to the terminal abandoned state")
     assert.equal(result.attempted, 1,
       "the aged chunk took the whole flush with it instead of being skipped per chunk")
-    assert.ok(logged.some((line) => line.includes("abandon-age-session") && /\b1\b/.test(line)),
-      "the abandonment transition emitted no unconditional log naming the journal and count")
+    const abandoned = await waitForLog(logged, /abandon-age-session/,
+      "the abandonment transition")
+    assert.ok(abandoned.some((line) => /\b1\b/.test(line)),
+      "the abandonment transition emitted no unconditional log naming the journal and count 1")
 
     // No journal-level flag: a second flush of the same journal must still perform kin for
     // the non-abandoned due chunk. A sticky journal flag returns { attempted: 0 } here.
@@ -1553,8 +1589,10 @@ test("a legacy journal with no per-chunk firstSeenAt abandons on journal age", a
       "abandonment was recorded as a journal-level flag instead of per chunk")
     assert.equal(journal.createdAt, now - 8 * DAY_MS,
       "the creation stamp refreshed on write, so an actively replayed backlog never ages out")
-    assert.ok(logged.some((line) => line.includes("abandon-legacy-age-session") && /\b3\b/.test(line)),
-      "the abandonment transition emitted no unconditional log naming the journal and count")
+    const abandoned = await waitForLog(logged, /abandon-legacy-age-session/,
+      "the abandonment transition")
+    assert.ok(abandoned.some((line) => /\b3\b/.test(line)),
+      "the abandonment transition emitted no unconditional log naming the journal and count 3")
   } finally {
     console.warn = oldWarn
     delete globalThis.Bun
@@ -1606,8 +1644,10 @@ test("a backlog past the pending-count threshold abandons the oldest excess chun
       "the flush did not proceed with the newest eligible chunks after abandoning the excess")
     assert.equal(journal.abandoned, undefined,
       "abandonment was recorded as a journal-level flag instead of per chunk")
-    assert.ok(logged.some((line) => line.includes("abandon-count-session") && /\b3\b/.test(line)),
-      "the abandonment batch emitted no unconditional log naming the journal and count")
+    const abandoned = await waitForLog(logged, /abandon-count-session/,
+      "the abandonment batch")
+    assert.ok(abandoned.some((line) => /\b3\b/.test(line)),
+      "the abandonment batch emitted no unconditional log naming the journal and count 3")
   } finally {
     console.warn = oldWarn
   }
@@ -1832,8 +1872,10 @@ test("a body-GC batch emits one unconditional log naming the journal and count",
   } finally {
     console.warn = oldWarn
   }
-  assert.ok(logged.some((line) => line.includes("body-gc-log-session") && /\b1\b/.test(line)),
-    "the body-GC batch emitted no unconditional log naming the journal and count")
+  const garbageCollected = await waitForLog(logged, /body-gc-log-session/,
+    "the body-GC batch")
+  assert.ok(garbageCollected.some((line) => /\b1\b/.test(line)),
+    "the body-GC batch emitted no unconditional log naming the journal and count 1")
 })
 
 test("purge resets an aged inflight chunk and a later flush cannot resurrect the journal", async () => {
@@ -1949,7 +1991,8 @@ test("live capture still runs past minCaptureChars and stays closed across a res
   // for a throttle. Criterion 6 has its own deliberately-red guard: "a chunk in backoff no
   // longer blocks capture of newer messages".
   const projectDirectory = join(root, "live-capture-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-live-capture-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const now = Date.now()
   const old = userMessage("u-old", "old chunk held in backoff")
   const oldText = serializeMessage(old)
@@ -1966,7 +2009,7 @@ test("live capture still runs past minCaptureChars and stays closed across a res
 
   const spawned = spawnRecorder()
   const ctx = {
-    options: { ...options, prime: false, dropRecentTurns: 0, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, prime: false, dropRecentTurns: 0, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-live", project: { directory: projectDirectory } },
     session: { async context() { return [old, userMessage("u-live", live)] }, async hook() {} },
     event: { subscribe: (opts) => feedWith("live-capture-session", projectDirectory, "ws-live") },
@@ -1975,7 +2018,7 @@ test("live capture still runs past minCaptureChars and stays closed across a res
     { minCaptureChars: 6000 })
   assert.equal(idleGateClosed, true, "the idle gate never opens for content past minCaptureChars")
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("live-capture-minchars"))).default.setup(ctx)
     const capturedLive = await waitFor(async () => compactHookCalls(spawned) > 0)
     assert.equal(capturedLive, true, "live content past minCaptureChars was not captured")
     const journal = await store.read("live-capture-session")
@@ -1996,7 +2039,8 @@ test("a journal with abandoned chunks still captures new content past minCapture
   // never reaches kin. This is the amended criterion 3's central guarantee: abandonment is
   // per chunk, so the post-abandonment steady state must not gate capture.
   const projectDirectory = join(root, "abandoned-live-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-abandoned-live-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const old = userMessage("u-old", "eight day old backlog chunk")
   const oldText = serializeMessage(old)
   const live = "live capture payload after abandonment ".repeat(400)
@@ -2010,14 +2054,14 @@ test("a journal with abandoned chunks still captures new content past minCapture
   const spawned = spawnRecorder()
   const ctx = {
     options: { ...options, prime: false, dropRecentTurns: 0, minCaptureChars: 6000,
-      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-abandoned-live",
       project: { directory: projectDirectory } },
     session: { async context() { return [old, userMessage("u-live", live)] }, async hook() {} },
     event: { subscribe: (opts) => feedWith("abandoned-live-session", projectDirectory, "ws-abandoned-live") },
   }
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("abandoned-live-capture"))).default.setup(ctx)
     const capturedLive = await waitFor(async () => compactHookCalls(spawned) > 0)
     assert.equal(capturedLive, true,
       "a journal holding an abandoned chunk captured nothing for new content past minCaptureChars")
@@ -2067,7 +2111,8 @@ test("the debug note for a kin attempt reports the new state names", async () =>
   // contains. Red if the kin-attempt note omits state staged / state unparseable for the
   // two success shapes.
   const projectDirectory = join(root, "debug-note-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-debug-note-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const firstText = "session\n\npayload staged for the debug note"
   await seedJournal(store, "debug-note-staged", [{
     key: messageKey({ id: "u1" }, firstText), id: "u1", source: firstText, topic: "session",
@@ -2090,7 +2135,7 @@ test("the debug note for a kin attempt reports the new state names", async () =>
   // The gate opens on the seeded due pending chunk alone (needsFlush retry branch), so
   // minCaptureChars is irrelevant here; context returns [] so no new content is journaled.
   const ctx = {
-    options: { ...options, prime: false, debug: true, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, prime: false, debug: true, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-debug-note", project: { directory: projectDirectory } },
     session: { async context() { return [] }, async hook() {} },
     event: { subscribe: (opts) => feedWith("debug-note-staged", projectDirectory, "ws-debug-note") },
@@ -2099,7 +2144,7 @@ test("the debug note for a kin attempt reports the new state names", async () =>
   const oldError = console.error
   console.error = (...args) => logged.push(args.join(" "))
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("debug-note-state-names"))).default.setup(ctx)
     const stagedNoted = await waitFor(async () => logged.some((line) => line.includes("state staged")))
     assert.equal(stagedNoted, true,
       `the kin-attempt note never reported "state staged" (logged=${logged.join(" | ")})`)
@@ -2117,13 +2162,13 @@ test("the debug note for a kin attempt reports the new state names", async () =>
     // session's already-terminal journal and add a spurious kin attempt. The idle gate
     // opens because the seeded chunk is pending and due.
     const secondDirectory = join(root, "debug-note-proj-second")
-    const secondStore = createJournalStore(sharedStateHome, secondDirectory)
+    const secondStore = createJournalStore(stateRoot, secondDirectory)
     const secondText = "session\n\npayload unparseable for the debug note"
     await seedJournal(secondStore, "debug-note-unparseable", [{
       key: messageKey({ id: "u1" }, secondText), id: "u1", source: secondText, topic: "session",
       chunks: [{ body: secondText, state: "pending", attempts: 0, nextAttemptAt: 0 }],
     }])
-    const secondCleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup({
+    const secondCleanup = await (await import(compactionUrl("debug-note-state-names"))).default.setup({
       ...ctx,
       location: { directory: secondDirectory, workspaceID: "ws-debug-note", project: { directory: secondDirectory } },
       event: { subscribe: (opts) => feedWith("debug-note-unparseable", secondDirectory, "ws-debug-note") },
@@ -2170,8 +2215,10 @@ test("a journal drop emits one unconditional log naming the journal and count", 
   } finally {
     console.warn = oldWarn
   }
-  assert.ok(logged.some((line) => line.includes("drop-log-session") && /\b5\b/.test(line)),
-    "the journal drop emitted no unconditional log naming the journal and count")
+  const dropped = await waitForLog(logged, /drop-log-session/,
+    "the journal drop")
+  assert.ok(dropped.some((line) => /\b5\b/.test(line)),
+    "the journal drop emitted no unconditional log naming the journal and count 5")
 })
 
 test("per-event caps and kin passthrough survive the throttle", async () => {
@@ -2179,13 +2226,15 @@ test("per-event caps and kin passthrough survive the throttle", async () => {
   // chunks one event may attempt. Red if the idle path exceeds maxChunks, or if kinBin,
   // the per-path timeout, or the configured env no longer reach the spawn.
   const projectDirectory = join(root, "caps-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-caps-passthrough-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const spawned = spawnRecorder()
   const ctx = {
     options: {
       ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
       kinBin: "kin-throttled", env: { KINDEX_TEST_ENV: "passthrough" },
       chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000,
+      stateRoot,
     },
     location: { directory: projectDirectory, workspaceID: "ws-caps", project: { directory: projectDirectory } },
     session: {
@@ -2197,7 +2246,7 @@ test("per-event caps and kin passthrough survive the throttle", async () => {
     event: { subscribe: (opts) => feedWith("caps-session", projectDirectory, "ws-caps") },
   }
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("caps-kin-passthrough"))).default.setup(ctx)
     const capped = await waitFor(async () => compactHookCalls(spawned) >= options.maxChunks)
     assert.equal(capped, true)
     await new Promise((resolve) => setTimeout(resolve, 50))
@@ -2272,7 +2321,8 @@ test("the chunk kill timer bounds a kin call that never returns", async () => {
   // through the plugin's own idle capture path, which calls that runner with the per-path
   // timeout. The fake child never resolves `exited`, so only the timer can end the pass.
   const projectDirectory = join(root, "kill-timer-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-kill-timer-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const message = userMessage("u1", "payload behind a hung kin")
   const text = serializeMessage(message)
 
@@ -2301,6 +2351,7 @@ test("the chunk kill timer bounds a kin call that never returns", async () => {
       // The idle capture path takes chunkTimeoutMs (index.js:228-230, includeRecent false);
       // compactChunkTimeoutMs only governs the compaction and stale-sweep paths.
       chunkTimeoutMs: 40, compactChunkTimeoutMs: 40,
+      stateRoot,
     },
     location: { directory: projectDirectory, workspaceID: "ws-kill", project: { directory: projectDirectory } },
     session: { async context() { return [message] }, async hook() {} },
@@ -2308,7 +2359,7 @@ test("the chunk kill timer bounds a kin call that never returns", async () => {
   }
   const startedAt = Date.now()
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("chunk-kill-timer"))).default.setup(ctx)
     const timedOut = await waitFor(async () => {
       const journal = await store.read("kill-timer-session")
       return journal.messages.some((item) => item.id === "u1" &&
@@ -2692,7 +2743,7 @@ test("memory plugin skips orientation while a capture holds the kin lock", async
 // project directory and a shared temp stateRoot, small cooldown, and a per-instance
 // spawn sink so one instance's kin calls never land in another instance's recorder.
 const idleCooldownFixture = async ({
-  moduleUrl = "../plugins/kindex-compaction/index.js",
+  moduleUrl,
   stateRoot, directory, workspaceID, sessionID, messages,
   idleCooldownMs, captureOnIdle = true, extraOptions = {}, contextFails = false,
 }) => {
@@ -2782,6 +2833,7 @@ test("idle cooldown 0 captures immediately and never writes the heartbeat file",
   const spawned = spawnRecorder()
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-zero"),
       stateRoot, directory, workspaceID: "ws-idle-zero", sessionID: "idle-zero-session",
       messages: [userMessage("u1", "idle cooldown zero capture")], idleCooldownMs: 0,
     })
@@ -2807,6 +2859,7 @@ test("idle cooldown defers capture until the machine has been quiet for the cool
     const spawned = spawnRecorder()
     try {
       const fixture = await idleCooldownFixture({
+        moduleUrl: compactionUrl("idle-defer"),
         stateRoot, directory, workspaceID: "ws-idle-defer", sessionID: "idle-defer-session",
         messages: [userMessage("u1", "idle cooldown deferred capture")], idleCooldownMs: 100,
       })
@@ -2840,6 +2893,7 @@ test("idle events closer together than the cooldown keep deferring the capture",
   const GAP_MS = 50
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-debounce"),
       stateRoot, directory, workspaceID: "ws-idle-debounce", sessionID: "idle-debounce-session",
       messages: [userMessage("u1", "idle debounce capture")], idleCooldownMs: COOLDOWN_MS,
     })
@@ -2873,12 +2927,12 @@ test("another instance's idle heartbeat defers this instance's cooldown fire", a
   const spawned = spawnRecorder()
   try {
     const a = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-a",
+      moduleUrl: compactionUrl("idle-shared-a"),
       stateRoot, directory: dirA, workspaceID: "ws-idle-shared", sessionID: "idle-shared-a",
       messages, idleCooldownMs: 100,
     })
     const b = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-b",
+      moduleUrl: compactionUrl("idle-shared-b"),
       stateRoot, directory: dirB, workspaceID: "ws-idle-shared", sessionID: "idle-shared-b",
       messages, idleCooldownMs: 100,
     })
@@ -2907,6 +2961,7 @@ test("an idle event from another location is ignored and does not hold the heart
   const spawned = spawnRecorder()
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-foreign"),
       stateRoot, directory, workspaceID: "ws-idle-foreign", sessionID: "idle-foreign-session",
       messages: [userMessage("u1", "foreign location probe")], idleCooldownMs: 60,
     })
@@ -2946,6 +3001,7 @@ test("the cooldown fire still honours a closed needsFlush gate", async () => {
   const spawned = spawnRecorder()
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-gate"),
       stateRoot, directory, workspaceID: "ws-idle-gate", sessionID: "idle-gate-session",
       messages: captured, idleCooldownMs: 60,
     })
@@ -2980,6 +3036,7 @@ test("deleting a session pending in the cooldown flushes it before the drain", a
   console.warn = (...args) => { warnings.push(args.join(" ")) }
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-delete"),
       stateRoot, directory, workspaceID: "ws-idle-delete", sessionID: "idle-delete-session",
       messages: [userMessage("u1", "recent turn before deletion")], idleCooldownMs: 400,
     })
@@ -3010,7 +3067,8 @@ test("deleting a session pending in the cooldown flushes it before the drain", a
         }
       }, 100, 5)
       assert.equal(dropped, true, "criterion: the deleted session's journal must still be dropped")
-      assert.ok(warnings.some((line) => line.includes("idle-delete-session") && line.includes("dropped")))
+      await waitForLog(warnings, /idle-delete-session.*dropped/,
+        "criterion: the deleted session's journal")
       // Cross the 400ms cooldown, plus a margin for a loaded machine, so the timer the
       // delete left running fires INSIDE this window. The recorder is re-read here, not
       // from a snapshot taken before the sleep, which would hide a late spawn.
@@ -3043,7 +3101,7 @@ test("the compaction hook is not debounced by the idle cooldown", async () => {
   const hooks = new Map()
   const spawned = spawnRecorder()
   try {
-    const mod = await import("../plugins/kindex-compaction/index.js")
+    const mod = await import(compactionUrl("compaction-hook-not-debounced"))
     const ctx = {
       options: {
         ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
@@ -3208,7 +3266,7 @@ test("idle capture still waits for the machine-wide lock instead of skipping its
   try {
     const spawned = spawnRecorder()
     fixture = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-lock",
+      moduleUrl: compactionUrl("idle-lock"),
       stateRoot, directory, workspaceID: "ws-idle-lock", sessionID: "idle-lock-session",
       messages: [userMessage("u1", "idle capture while lock is held")],
       idleCooldownMs: 0,
@@ -3252,7 +3310,7 @@ test("the deleted-session tail capture still waits for the machine-wide lock", a
   try {
     const spawned = spawnRecorder()
     fixture = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=tail-lock",
+      moduleUrl: compactionUrl("tail-lock"),
       stateRoot, directory, workspaceID: "ws-tail-lock", sessionID: "tail-lock-session",
       messages: [message], idleCooldownMs: 0,
       extraOptions: { interactiveLockWaitMs: 250 },
@@ -3303,12 +3361,12 @@ test("idle and deleted-tail capture never run two kin children at once", async (
   }
   try {
     const a = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=serial-a",
+      moduleUrl: compactionUrl("serial-a"),
       stateRoot, directory: dirA, workspaceID: "ws-serial", sessionID: "serial-session-a",
       messages: [userMessage("u1", "serialised idle capture a")], idleCooldownMs: 0,
     })
     const b = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=serial-b",
+      moduleUrl: compactionUrl("serial-b"),
       stateRoot, directory: dirB, workspaceID: "ws-serial", sessionID: "serial-session-b",
       messages: [userMessage("u1", "serialised idle capture b")], idleCooldownMs: 0,
     })
@@ -3391,7 +3449,7 @@ test("a turn that outlives the cooldown is never captured under", async () => {
   let fixture
   try {
     fixture = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=turn-long",
+      moduleUrl: compactionUrl("turn-long"),
       stateRoot, directory, workspaceID: "ws-turn-long", sessionID,
       messages: [userMessage("u1", "a turn that runs past the cooldown")],
       idleCooldownMs: COOLDOWN_MS,
@@ -3732,9 +3790,8 @@ test("a deleted session's journal drains even when the recent-turn capture fails
       // branch's own wording plus this session: the startup sweep's `sweep skipped` line
       // and the debounce write's failure line both name the same session and both come
       // from a failing session.context(), so either would satisfy a looser match.
-      assert.ok(lines.some((line) =>
-        line.includes(sessionID) && line.includes("tail capture failed for deleted session")),
-        `criterion: the failed recent-turn capture must be logged (captured lines=${lines.join(" | ")})`)
+      await waitForLog(lines, /^(?=.*tail capture failed for deleted session)(?=.*tail-fail-session).*$/,
+        `criterion: the failed recent-turn capture`)
     } finally {
       console.warn = realWarn
       console.error = realError
@@ -4408,9 +4465,15 @@ test("logs one warning when the session prime times out", async () => {
 
     assert.ok(fixture.spawned.some(({ args }) => args.includes("prime")),
       `premise: the context hook must spawn kin prime (spawned=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    // Poll for the expected warning first (it lands asynchronously), then keep the
+    // "exactly one" strength on the full session-naming set, not just on the match.
+    const timedOutWarnings = await waitForLog(lines,
+      /^(?=.*prime-timeout-session)(?=.*timed out).*$/, "criterion: a timed-out prime")
     const warnings = lines.filter((line) => line.includes(sessionID))
     assert.equal(warnings.length, 1,
       `criterion: a timed-out prime must write exactly one warning naming the session (stderr=${lines.join(" | ")})`)
+    assert.equal(timedOutWarnings.length, 1,
+      `criterion: a timed-out prime must write exactly one timed-out warning (stderr=${lines.join(" | ")})`)
     assert.match(warnings[0], STAMP_PREFIX,
       `criterion: the warning must follow the "${'${stamp()}'} <message>" convention (found ${warnings[0]})`)
     assert.match(warnings[0], /timed out/,
@@ -4454,9 +4517,15 @@ test("logs one warning when the session prime exits non-zero", async () => {
 
     assert.ok(fixture.spawned.some(({ args }) => args.includes("prime")),
       "premise: the context hook must spawn kin prime")
+    // Poll for the expected warning first (it lands asynchronously), then keep the
+    // "exactly one" strength on the full session-naming set, not just on the match.
+    const failedWarnings = await waitForLog(lines,
+      /^(?=.*prime-exit-session)(?=.*kin: graph unavailable).*$/, "criterion: a non-zero-exit prime")
     const warnings = lines.filter((line) => line.includes(sessionID))
     assert.equal(warnings.length, 1,
       `criterion: a non-zero-exit prime must write exactly one warning naming the session (stderr=${lines.join(" | ")})`)
+    assert.equal(failedWarnings.length, 1,
+      `criterion: a non-zero-exit prime must write exactly one failure warning (stderr=${lines.join(" | ")})`)
     assert.match(warnings[0], STAMP_PREFIX,
       `criterion: the warning must lead with "${'${stamp()}'}" (found ${warnings[0]})`)
     assert.match(warnings[0], /kin: graph unavailable/,
@@ -4925,7 +4994,7 @@ test("the idle watermark still matches its own key when tool output is capped", 
   const oldError = console.error
   console.error = () => {}
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("toolcap-idle-watermark"))).default.setup(ctx)
     const store = createJournalStore(stateHome, projectDirectory)
     assert.ok(await waitFor(async () => {
       const journal = await store.read("toolcap-wm-session")
@@ -6382,4 +6451,22 @@ test("A15 a drain that stops early re-arms the idle timer", async () => {
     resetKinLockForTests()
     delete globalThis.Bun
   }
+})
+
+test("the log wait helper observes a late line and fails when none arrives", async () => {
+  // Regression this catches: waitForLog is the oracle every converted log assertion depends
+  // on, so it has to be falsifiable in both directions. Falsifier for half 1: replace the poll
+  // with a single `lines.some(...)` check — the line is pushed by a macrotask after the call,
+  // so a one-shot read sees an empty array and the positive assert goes red. Falsifier for
+  // half 2: drop the assert.ok and return the filtered array — the call then resolves to [] and
+  // assert.rejects goes red. Half 2 runs the helper's full default poll budget (~1s); that cost
+  // is accepted rather than shrinking the budget through a parameter.
+  const lines = []
+  setTimeout(() => lines.push("a9-late-line-session finished the tail capture"), 20)
+  const late = await waitForLog(lines, /a9-late-line-session/, "A9")
+  assert.equal(late.length, 1,
+    `criterion A9: waitForLog must return exactly the one line matching the pattern (matched=${JSON.stringify(late)})`)
+
+  await assert.rejects(() => waitForLog([], /a-session-that-never-logs/, "A9"), /never logged/,
+    "criterion A9: waitForLog must throw when the line never arrives, not return silently")
 })
