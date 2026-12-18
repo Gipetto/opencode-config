@@ -9,6 +9,9 @@ permissions:
   - action: edit
     resource: "./**"
     effect: allow
+  - action: edit
+    resource: "/Users/shawn/Projects/model-eval/workspaces/**"
+    effect: allow
   - action: shell
     resource: "*"
     effect: deny
