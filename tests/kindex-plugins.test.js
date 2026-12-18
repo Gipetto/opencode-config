@@ -218,10 +218,11 @@ test("does not attempt extraction or report success when durable journal write f
 
 test("continues handling idle events after one transient session-context failure", async () => {
   let contextCalls = 0
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-transient-state-"))
   const feed = eventFeed()
   const messages = [userMessage("u1", "source after transient failure")]
   const ctx = {
-    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0 },
+    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0, stateRoot },
     location: { directory: root, workspaceID: "workspace-test", project: { directory: root } },
     session: {
       async context() {
@@ -237,7 +238,7 @@ test("continues handling idle events after one transient session-context failure
   console.error = () => {}
   try {
     const cleanup = await (await import(compactionUrl("idle-transient-context"))).default.setup(ctx)
-    const store = createJournalStore(sharedStateHome, root)
+    const store = createJournalStore(stateRoot, root)
     // The idle trigger is session.execution.succeeded (OpenCode 2.4.5 never emits session.idle).
     feed.push({
       type: "session.execution.succeeded",
@@ -295,8 +296,9 @@ test("uses the active conversation topic for Kindex context and falls back only 
       }
     },
   }
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-topic-context-state-"))
   const ctx = {
-    options: { ...options, prime: false, maxFlushChunks: 0 },
+    options: { ...options, prime: false, maxFlushChunks: 0, stateRoot },
     location: { directory: root, workspaceID: "workspace-test", project: { directory: root } },
     session: {
       async context({ sessionID }) { return messagesBySession.get(sessionID) },
@@ -343,8 +345,9 @@ test("runs Kindex from the current project directory rather than a subdirectory 
       }
     },
   }
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-project-cwd-state-"))
   const ctx = {
-    options: { ...options, prime: false, maxFlushChunks: 0 },
+    options: { ...options, prime: false, maxFlushChunks: 0, stateRoot },
     location: {
       directory: subdirectory,
       project: { id: "project-test", directory: projectDirectory, canonical: canonicalDirectory },
@@ -409,8 +412,9 @@ test("routes idle events by workspace and resolves missing ownership from the se
       }
     },
   }
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-idle-route-state-"))
   const ctx = {
-    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0 },
+    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0, stateRoot },
     location: {
       directory: currentDirectory,
       workspaceID,
@@ -432,7 +436,7 @@ test("routes idle events by workspace and resolves missing ownership from the se
     },
     event: { subscribe: (opts) => feed.subscribe(opts) },
   }
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const store = createJournalStore(stateRoot, projectDirectory)
 
   try {
     const cleanup = await (await import(compactionUrl("idle-route-workspace"))).default.setup(ctx)
@@ -787,7 +791,8 @@ test("does not recapture replayed messages after a revert regresses the boundary
 
 test("flushes the tail and garbage-collects the journal when a session is deleted", async () => {
   const projectDirectory = join(root, "delete-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-delete-tail-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const seed = (sessionID, messages = [userMessage("u-seed", `seeded ${sessionID}`)]) => flushJournal({
     store, sessionID, messages,
     options, includeRecent: true, runKin: async () => ({ status: "failure", error: "kin down" }),
@@ -819,7 +824,7 @@ test("flushes the tail and garbage-collects the journal when a session is delete
     },
   }
   const ctx = {
-    options: { ...options, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-delete", project: { directory: projectDirectory } },
     session: {
       async context() {
@@ -878,7 +883,8 @@ test("flushes the tail and garbage-collects the journal when a session is delete
 
 test("sweeps stale startup journals for this location and leaves fresh ones alone", async () => {
   const projectDirectory = join(root, "sweep-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-sweep-stale-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   await mkdir(store.dir, { recursive: true, mode: 0o700 })
   const seedFile = async (sessionID, mtime) => {
     const file = join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`)
@@ -909,7 +915,7 @@ test("sweeps stale startup journals for this location and leaves fresh ones alon
   const ctx = {
     options: {
       ...options, dropRecentTurns: 2, prime: false,
-      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000,
+      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot,
     },
     location: { directory: projectDirectory, workspaceID: "ws-sweep", project: { directory: projectDirectory } },
     session: {
@@ -945,7 +951,8 @@ test("sweeps stale startup journals for this location and leaves fresh ones alon
 
 test("parses the staged count from real kin stdout", async () => {
   const projectDirectory = join(root, "staged-stdout-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-staged-stdout-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   await mkdir(store.dir, { recursive: true, mode: 0o700 })
   const payload = "payload staged through real stdout"
   const text = `session\n\n${payload}`
@@ -981,7 +988,7 @@ test("parses the staged count from real kin stdout", async () => {
     },
   }
   const ctx = {
-    options: { ...options, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-staged", project: { directory: projectDirectory } },
     session: {
       async context() { return [] },
@@ -1031,7 +1038,8 @@ test("a success without a staged line leaves the chunk unparseable", async () =>
   // N". Driven through the real spawn path so the stdout parsing seam is exercised, not a
   // hand-built runKin result.
   const projectDirectory = join(root, "unparseable-stdout-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-unparseable-stdout-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const text = `session\n\n${"payload kin accepts with unparseable stdout"}`
   await seedJournal(store, "unparseable-stdout-session", [{
     key: messageKey({ id: "u1" }, text), id: "u1", source: text, topic: "session",
@@ -1048,7 +1056,7 @@ test("a success without a staged line leaves the chunk unparseable", async () =>
   })
   const ctx = {
     options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
-      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-unparseable", project: { directory: projectDirectory } },
     session: { async context() { return [] }, async hook() {} },
     event: { subscribe: (opts) => feed.subscribe(opts) },
@@ -1236,7 +1244,8 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
   // compact-hook spawn, or if the captured-content watermark lives only in memory so a
   // fresh store/module instance re-captures the same content.
   const projectDirectory = join(root, "gate-backlog-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-gate-backlog-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const backlog = Array.from({ length: 2000 }, (_, index) => ({
     key: `backlog-${index}`, id: `b${index}`, source: `backlog source ${index}`, topic: "backlog",
     chunks: [{
@@ -1262,7 +1271,7 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
     location: { directory: projectDirectory, workspaceID: "ws-gate" },
   })
   const ctx = {
-    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0 },
+    options: { ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-gate", project: { directory: projectDirectory } },
     session: {
       async context({ sessionID }) {
@@ -1282,7 +1291,7 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
     assert.equal(gateClosed, true, "idle did not record the captured-content watermark")
     assert.equal(compactHookCalls(spawned), 0)
 
-    const freshStore = createJournalStore(sharedStateHome, projectDirectory)
+    const freshStore = createJournalStore(stateRoot, projectDirectory)
     const journal = await freshStore.read("gate-captured-marker")
     assert.ok(needsFlush(captured, journal, { minCaptureChars: 0 }) === false,
       "the watermark is memory-only: a fresh store instance still reports uncaptured content")
@@ -1963,7 +1972,8 @@ test("live capture still runs past minCaptureChars and stays closed across a res
   // for a throttle. Criterion 6 has its own deliberately-red guard: "a chunk in backoff no
   // longer blocks capture of newer messages".
   const projectDirectory = join(root, "live-capture-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-live-capture-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const now = Date.now()
   const old = userMessage("u-old", "old chunk held in backoff")
   const oldText = serializeMessage(old)
@@ -1980,7 +1990,7 @@ test("live capture still runs past minCaptureChars and stays closed across a res
 
   const spawned = spawnRecorder()
   const ctx = {
-    options: { ...options, prime: false, dropRecentTurns: 0, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, prime: false, dropRecentTurns: 0, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-live", project: { directory: projectDirectory } },
     session: { async context() { return [old, userMessage("u-live", live)] }, async hook() {} },
     event: { subscribe: (opts) => feedWith("live-capture-session", projectDirectory, "ws-live") },
@@ -2010,7 +2020,8 @@ test("a journal with abandoned chunks still captures new content past minCapture
   // never reaches kin. This is the amended criterion 3's central guarantee: abandonment is
   // per chunk, so the post-abandonment steady state must not gate capture.
   const projectDirectory = join(root, "abandoned-live-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-abandoned-live-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const old = userMessage("u-old", "eight day old backlog chunk")
   const oldText = serializeMessage(old)
   const live = "live capture payload after abandonment ".repeat(400)
@@ -2024,7 +2035,7 @@ test("a journal with abandoned chunks still captures new content past minCapture
   const spawned = spawnRecorder()
   const ctx = {
     options: { ...options, prime: false, dropRecentTurns: 0, minCaptureChars: 6000,
-      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+      chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-abandoned-live",
       project: { directory: projectDirectory } },
     session: { async context() { return [old, userMessage("u-live", live)] }, async hook() {} },
@@ -2081,7 +2092,8 @@ test("the debug note for a kin attempt reports the new state names", async () =>
   // contains. Red if the kin-attempt note omits state staged / state unparseable for the
   // two success shapes.
   const projectDirectory = join(root, "debug-note-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-debug-note-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const firstText = "session\n\npayload staged for the debug note"
   await seedJournal(store, "debug-note-staged", [{
     key: messageKey({ id: "u1" }, firstText), id: "u1", source: firstText, topic: "session",
@@ -2104,7 +2116,7 @@ test("the debug note for a kin attempt reports the new state names", async () =>
   // The gate opens on the seeded due pending chunk alone (needsFlush retry branch), so
   // minCaptureChars is irrelevant here; context returns [] so no new content is journaled.
   const ctx = {
-    options: { ...options, prime: false, debug: true, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, prime: false, debug: true, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-debug-note", project: { directory: projectDirectory } },
     session: { async context() { return [] }, async hook() {} },
     event: { subscribe: (opts) => feedWith("debug-note-staged", projectDirectory, "ws-debug-note") },
@@ -2131,7 +2143,7 @@ test("the debug note for a kin attempt reports the new state names", async () =>
     // session's already-terminal journal and add a spurious kin attempt. The idle gate
     // opens because the seeded chunk is pending and due.
     const secondDirectory = join(root, "debug-note-proj-second")
-    const secondStore = createJournalStore(sharedStateHome, secondDirectory)
+    const secondStore = createJournalStore(stateRoot, secondDirectory)
     const secondText = "session\n\npayload unparseable for the debug note"
     await seedJournal(secondStore, "debug-note-unparseable", [{
       key: messageKey({ id: "u1" }, secondText), id: "u1", source: secondText, topic: "session",
@@ -2193,13 +2205,15 @@ test("per-event caps and kin passthrough survive the throttle", async () => {
   // chunks one event may attempt. Red if the idle path exceeds maxChunks, or if kinBin,
   // the per-path timeout, or the configured env no longer reach the spawn.
   const projectDirectory = join(root, "caps-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-caps-passthrough-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const spawned = spawnRecorder()
   const ctx = {
     options: {
       ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
       kinBin: "kin-throttled", env: { KINDEX_TEST_ENV: "passthrough" },
       chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000,
+      stateRoot,
     },
     location: { directory: projectDirectory, workspaceID: "ws-caps", project: { directory: projectDirectory } },
     session: {
@@ -2286,7 +2300,8 @@ test("the chunk kill timer bounds a kin call that never returns", async () => {
   // through the plugin's own idle capture path, which calls that runner with the per-path
   // timeout. The fake child never resolves `exited`, so only the timer can end the pass.
   const projectDirectory = join(root, "kill-timer-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-kill-timer-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const message = userMessage("u1", "payload behind a hung kin")
   const text = serializeMessage(message)
 
@@ -2315,6 +2330,7 @@ test("the chunk kill timer bounds a kin call that never returns", async () => {
       // The idle capture path takes chunkTimeoutMs (index.js:228-230, includeRecent false);
       // compactChunkTimeoutMs only governs the compaction and stale-sweep paths.
       chunkTimeoutMs: 40, compactChunkTimeoutMs: 40,
+      stateRoot,
     },
     location: { directory: projectDirectory, workspaceID: "ws-kill", project: { directory: projectDirectory } },
     session: { async context() { return [message] }, async hook() {} },
