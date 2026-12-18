@@ -1,0 +1,72 @@
+diff --git a/src/kindex/store.py b/src/kindex/store.py
+--- a/src/kindex/store.py	2026-12-09 09:34:19
++++ b/src/kindex/store.py	2026-12-09 09:34:19
+@@ -296,7 +296,10 @@
+     expires_at = lock.get("expires_at")
+     if expires_at:
+         try:
+-            if datetime.fromisoformat(expires_at) <= datetime.now():
++            expiry = datetime.fromisoformat(expires_at)
++            if expiry.tzinfo is not None:
++                expiry = expiry.astimezone().replace(tzinfo=None)
++            if expiry <= datetime.now():
+                 return None
+         except (ValueError, TypeError):
+             pass  # unparseable expiry — keep the lock active rather than dropping it
+@@ -4064,6 +4067,15 @@
+         import json as _json
+ 
+         now = datetime.now()
++
++        # Rows written through the MCP server store UTC ("Z") timestamps while
++        # the decay clock is naive local; comparing the two raises TypeError and
++        # aborts the whole cron pass. Fold every parsed value to naive local.
++        def _naive(value):
++            parsed = datetime.fromisoformat(value)
++            if parsed.tzinfo is not None:
++                parsed = parsed.astimezone().replace(tzinfo=None)
++            return parsed
+ 
+         # Checkpoint read, row updates, and stamp are ONE serialized unit:
+         # BEGIN IMMEDIATE takes the write lock up front, so two concurrent
+@@ -4083,7 +4095,7 @@
+             prev = None
+             if prev_raw:
+                 try:
+-                    prev = datetime.fromisoformat(prev_raw)
++                    prev = _naive(prev_raw)
+                 except (ValueError, TypeError):
+                     prev = None
+             if prev is None:
+@@ -4120,7 +4132,7 @@
+                 written = 0
+                 for row in rows:
+                     try:
+-                        base = datetime.fromisoformat(row[base_column])
++                        base = _naive(row[base_column])
+                     except (ValueError, TypeError):
+                         continue
+                     key = f"_wtr.{kind}.{row['id']}"
+@@ -4129,7 +4141,7 @@
+                     if snapshot is not None:
+                         try:
+                             if float(snapshot["w_stored"]) == float(row["weight"]):
+-                                row_prev = datetime.fromisoformat(snapshot["ts"])
++                                row_prev = _naive(snapshot["ts"])
+                                 true_weight = float(snapshot["w_true"])
+                                 valid = True
+                         except (ValueError, TypeError, KeyError):
+diff --git a/src/kindex/daemon.py b/src/kindex/daemon.py
+--- a/src/kindex/daemon.py	2026-12-09 09:34:19
++++ b/src/kindex/daemon.py	2026-12-09 09:34:19
+@@ -800,6 +800,10 @@
+             updated_dt = _dt.datetime.fromisoformat(updated) if updated else _dt.datetime.min
+         except (ValueError, TypeError):
+             updated_dt = _dt.datetime.min
++        # `stale_cutoff` is naive local, so an orphan stamped UTC ("Z") makes the
++        # comparison below raise TypeError and abort graph hygiene. Fold to naive.
++        if updated_dt.tzinfo is not None:
++            updated_dt = updated_dt.astimezone().replace(tzinfo=None)
+ 
+         is_stale = weight < 0.15 and updated_dt < stale_cutoff
+ 
