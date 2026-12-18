@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
+import { parseProfiles } from "./helpers/parse-profiles.js"
 
 // Config-level assertions for registering the NemoChonk model in opencode.json
 // and the `nemo` profile in profiles.yaml (ACCEPTANCE.md AC1-AC3 plus the
@@ -49,22 +49,6 @@ const readConfig = async () =>
   JSON.parse(await readFile(join(repo, "opencode.json"), "utf8"))
 
 const omlxModels = async () => (await readConfig()).providers.omlx.models
-
-// Parses profiles.yaml into { profileName: { agent|"(model)": ref } } using yq,
-// the same tool and jq-wrapper-flavor invocation as single-h-model.test.js.
-const parseProfiles = () => {
-  const out = execFileSync("yq", ["-j", ".profiles", join(repo, "profiles.yaml")], {
-    encoding: "utf8",
-  })
-  const profiles = JSON.parse(out)
-  const flat = {}
-  for (const [name, body] of Object.entries(profiles)) {
-    const refs = { ...(body.agents ?? {}) }
-    if (body.model) refs["(model)"] = body.model
-    flat[name] = refs
-  }
-  return flat
-}
 
 // AC3: the nemo profile's full expected ref map (top-level model plus the 11
 // agent entries, all on the NemoChonk model). The explicit compaction override
@@ -123,7 +107,7 @@ test("AC3: profiles.yaml gains a nemo profile with the exact NemoChonk refs and 
   // override is dropped (the profile would inherit the global oQ4h#fast pin and
   // thrash models on every compaction), or if any agent ref moves off NemoChonk
   // or off its AC3 variant.
-  const nemo = parseProfiles().nemo
+  const nemo = parseProfiles(repo).nemo
   assert.ok(nemo, "profiles.yaml has no nemo profile")
   assert.deepEqual(nemo, NEMO_REFS)
 })

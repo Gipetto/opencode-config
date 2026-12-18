@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
+import { parseProfiles } from "./helpers/parse-profiles.js"
 
 // Config-level assertions for making oQ4h the primary model: the `single` ->
 // `single-e` rename with an explicit oQ4e `model:` line, the default-profile
@@ -35,25 +35,6 @@ const SINGLE_H_REFS = {
   test: `omlx/${NEW}#fast`,
   scout: `omlx/${NEW}#fast`,
   verify: `omlx/${NEW}#fast`,
-}
-
-// Parses profiles.yaml into { profileName: { agent|"(model)": ref } } using yq,
-// the same tool bin/render-profile relies on. This machine's yq is the
-// jq-wrapper flavor (kislyuk-style), which takes jq-style filters and has no
-// -o=json; -j/--indent-output selects JSON output, matching how
-// bin/render-profile invokes yq with jq filters.
-const parseProfiles = () => {
-  const out = execFileSync("yq", ["-j", ".profiles", join(repo, "profiles.yaml")], {
-    encoding: "utf8",
-  })
-  const profiles = JSON.parse(out)
-  const flat = {}
-  for (const [name, body] of Object.entries(profiles)) {
-    const refs = { ...(body.agents ?? {}) }
-    if (body.model) refs["(model)"] = body.model
-    flat[name] = refs
-  }
-  return flat
 }
 
 // Expected single-e refs, derived from ACCEPTANCE.md criterion 2: an explicit
@@ -121,13 +102,13 @@ const QWEN4_REFS = {
 }
 
 test("criterion 1: profiles.yaml defines exactly nemo, qwen4, single-e, single-h, split", () => {
-  const profiles = parseProfiles()
+  const profiles = parseProfiles(repo)
   assert.deepEqual(Object.keys(profiles).sort(), ["nemo", "qwen4", "single-e", "single-h", "split"])
   assert.equal(profiles.single, undefined, "a profile named `single` still exists")
 })
 
 test("criterion 2: single-e sets an explicit oQ4e model plus the former single profile's 10 agent refs, suffixes unchanged", () => {
-  const singleE = parseProfiles()["single-e"]
+  const singleE = parseProfiles(repo)["single-e"]
   assert.ok(singleE, "profiles.yaml has no single-e profile")
   assert.equal(singleE["(model)"], OQ4E, "single-e does not set an explicit oQ4e model")
   assert.equal(singleE.compaction, `${OQ4E}#fast`,
@@ -137,7 +118,7 @@ test("criterion 2: single-e sets an explicit oQ4e model plus the former single p
 })
 
 test("criterion 3: single-h refs are all oQ4h with unchanged variant suffixes", () => {
-  const singleH = parseProfiles()["single-h"]
+  const singleH = parseProfiles(repo)["single-h"]
   assert.ok(singleH, "profiles.yaml has no single-h profile")
   assert.deepEqual(singleH, SINGLE_H_REFS)
 })
@@ -157,7 +138,7 @@ test("criterion 4: both default-profile declarations name single-h and it exists
   assert.ok(scriptDefault, 'bin/render-profile has no `PROFILE="${PROFILE:-<name>}"` declaration')
   assert.equal(makeDefault[1], "single-h", "Makefile's default profile is not single-h")
   assert.equal(scriptDefault[1], "single-h", "bin/render-profile's default profile is not single-h")
-  const profiles = parseProfiles()
+  const profiles = parseProfiles(repo)
   assert.ok(profiles["single-h"], "the declared default profile is not defined in profiles.yaml")
 })
 
@@ -186,7 +167,7 @@ test("criterion 7: split states an explicit oQ4e model and compaction, its 10 ag
   // split has no model of its own beyond oQ4e plus the 27B build; with the
   // top-level fallback moved to oQ4h, an unstated base model would silently
   // move split's unlisted agents onto oQ4h. It must state both explicitly.
-  const split = parseProfiles().split
+  const split = parseProfiles(repo).split
   assert.ok(split, "profiles.yaml has no split profile")
   assert.equal(split["(model)"], OQ4E,
     "split does not pin its base model to oQ4e; it inherits the oQ4h fallback")
@@ -197,11 +178,11 @@ test("criterion 7: split states an explicit oQ4e model and compaction, its 10 ag
 })
 
 test("criterion 8: qwen4 is untouched", () => {
-  assert.deepEqual(parseProfiles().qwen4, QWEN4_REFS)
+  assert.deepEqual(parseProfiles(repo).qwen4, QWEN4_REFS)
 })
 
 test("keep: only single/single-e changed; no oQ4h leaks outside single-h", () => {
-  const profiles = parseProfiles()
+  const profiles = parseProfiles(repo)
   // Allowed model(s) per profile, from ACCEPTANCE.md criterion 9: split
   // deliberately assigns the 27B build to some agents alongside oQ4e.
   const others = {
