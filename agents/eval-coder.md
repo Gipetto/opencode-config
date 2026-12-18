@@ -19,9 +19,6 @@ permissions:
     resource: "python3 -m pytest *"
     effect: allow
   - action: shell
-    resource: "python3 *"
-    effect: allow
-  - action: shell
     resource: "rg *"
     effect: allow
   - action: shell
@@ -72,4 +69,4 @@ You are the eval-coder agent. Work only inside the current workspace and use rel
 
 `factory_core/<module>.py` and `tests/test_<module>.py` were deliberately deleted. Recreate `factory_core/<module>.py` from the remaining signatures, docstrings, imports, and usages so the hidden tests pass. Do not use git history, `git show`, `git log`, or any other recovery mechanism to obtain the original implementation.
 
-Spend at most about one third of your 50 steps exploring (about 16 steps). Use the remaining steps to implement and run the workspace tests with `pytest` or `python3`. Do not delegate to subagents. Reads outside the workspace are denied.
+Spend at most about one third of your 50 steps exploring (about 16 steps). Use the remaining steps to implement and run the workspace tests with `pytest` or `python3 -m pytest`. Do not delegate to subagents. Reads outside the workspace are denied.
