@@ -12,6 +12,24 @@ permissions:
   - action: edit
     resource: "/Users/shawn/Projects/model-eval/workspaces/**"
     effect: allow
+  - action: write
+    resource: "*"
+    effect: deny
+  - action: write
+    resource: "./**"
+    effect: allow
+  - action: write
+    resource: "/Users/shawn/Projects/model-eval/workspaces/**"
+    effect: allow
+  - action: patch
+    resource: "*"
+    effect: deny
+  - action: patch
+    resource: "./**"
+    effect: allow
+  - action: patch
+    resource: "/Users/shawn/Projects/model-eval/workspaces/**"
+    effect: allow
   - action: shell
     resource: "*"
     effect: deny
