@@ -183,7 +183,7 @@ export const sweepOnce = async ({ ctx, store }) => {
     try {
       const journal = await store.read(sessionID)
       if (allChunksTerminal(journal)) continue
-      await ctx.capture(sessionID, mtimeMs < staleBefore)
+      await ctx.capture(sessionID, mtimeMs < staleBefore, undefined, "startup sweep")
     }
     catch (error) { console.error(stamp(), "sweep skipped", sessionID, error.message) }
   }
@@ -237,7 +237,7 @@ export const createJournalStore = (root, projectKey) => {
       try { await parent.sync() } finally { await parent.close() }
       liveSessions.add(token)
     },
-    async list() {
+    async list({ includeLive = false } = {}) {
       let names
       try { names = await readdir(dir) } catch (error) {
         if (error.code === "ENOENT") return []
@@ -249,7 +249,11 @@ export const createJournalStore = (root, projectKey) => {
           const journal = JSON.parse(await readFile(join(dir, name), "utf8"))
           if (journal.version !== 1 || !Array.isArray(journal.messages)) continue
           const sessionID = journal.session
-          if (typeof sessionID !== "string" || liveSessions.has(`${hash(projectKey)}:${sessionID}`)) continue
+          if (typeof sessionID !== "string") continue
+          // liveSessions hides this process's own journals from the startup sweep,
+          // but the idle drain must see them: the owning session may never fire its
+          // own idle event, so this process's queue is the only way to that journal.
+          if (!includeLive && liveSessions.has(`${hash(projectKey)}:${sessionID}`)) continue
           found.push({ sessionID, mtimeMs: (await stat(join(dir, name))).mtimeMs })
         } catch {}
       }
@@ -419,7 +423,7 @@ export const purgeJournal = async ({ store, sessionID, options, now = Date.now()
   return enqueue ? enqueue(sessionID, task) : task()
 }
 
-export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now(), lockWaitMs, persistOnly = false, quietCheck = null }) => {
+export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now(), lockWaitMs, persistOnly = false, quietCheck = null, passName = "machine" }) => {
   // The compaction path is exempt from the quiet gate, whatever a caller passes:
   // it exists to save content before it leaves the context window, so yielding
   // there would lose captures rather than protect the machine.
@@ -475,7 +479,7 @@ export const flushJournal = async ({ store, sessionID, messages, options, runKin
       // Checked before any mutation, so a deferral needs no extra write: the
       // chunk is still exactly as the last pass left it.
       if (gate && !await gate()) {
-        console.warn(`${stamp()} capture deferred for session ${sessionID}; machine busy after ${attempted} chunk(s)`)
+        console.warn(`${stamp()} capture deferred for session ${sessionID}; ${passName} busy after ${attempted} chunk(s)`)
         return { attempted, failed: false, deferred: true, journal }
       }
       chunk.state = "inflight"
@@ -511,7 +515,7 @@ export const flushJournal = async ({ store, sessionID, messages, options, runKin
   return { attempted, failed: false, journal }
 }
 
-export const flushStoredJournal = async ({ store, sessionID, options, runKin, now = Date.now() }) => {
+export const flushStoredJournal = async ({ store, sessionID, options, runKin, now = Date.now(), maxChunks = Infinity, quietCheck = null, respectBackoff = true, passName = "machine" }) => {
   const journal = await store.read(sessionID)
   if (!journal) return { attempted: 0, failed: false }
   resetAgedInflight(journal, options, now)
@@ -520,13 +524,31 @@ export const flushStoredJournal = async ({ store, sessionID, options, runKin, no
   let attempted = 0
   for (const item of journal.messages) {
     for (const chunk of item.chunks) {
+      if (attempted >= maxChunks) return { attempted, failed: false, incomplete: true }
       if (chunk.state !== "pending") continue
+      if (respectBackoff && chunk.nextAttemptAt > now) continue
+      // Checked before any mutation, so a deferral needs no extra write: the
+      // chunk is still exactly as the last pass left it.
+      if (quietCheck && !await quietCheck()) {
+        console.warn(`${stamp()} capture deferred for session ${sessionID}; ${passName} busy after ${attempted} chunk(s)`)
+        return { attempted, failed: false, deferred: true }
+      }
       chunk.state = "inflight"
       chunk.attempts++
       await store.write(sessionID, journal)
       attempted++
       const result = await runKin(`${item.topic}\n\n${chunk.body}`,
         options.compactChunkTimeoutMs ?? options.chunkTimeoutMs)
+      if (result.status === "skipped") {
+        // Lock contention is not the chunk's failure: revert the attempt and the
+        // inflight mark, no backoff, so a later flush retries it untouched.
+        // nextAttemptAt is left as-is on purpose — a skip earns no penalty.
+        chunk.state = "pending"
+        chunk.attempts--
+        await store.write(sessionID, journal)
+        console.warn(`${stamp()} capture skipped for session ${sessionID}; kin lock busy`)
+        return { attempted, failed: false, skipped: true }
+      }
       recordAttempt(chunk, result, now)
       if (result.status === "failure") {
         chunk.state = "pending"
@@ -542,6 +564,42 @@ export const flushStoredJournal = async ({ store, sessionID, options, runKin, no
   trimEmptyPayloads(journal)
   await store.write(sessionID, journal)
   return { attempted, failed: false }
+}
+
+// Idle events only reach the sessions that fire them, so a journal whose session
+// never idles would sit forever. The idle flush calls this after its own pending
+// set: journals need no live session, so every stored one is reachable.
+export const drainStoredJournals = async ({ store, options, runKin, enqueue, quietCheck = null, skip = null, limit = options.maxChunks, now = Date.now(), shouldStop = () => false }) => {
+  const journals = (await store.list({ includeLive: true })).sort((a, b) => a.mtimeMs - b.mtimeMs)
+  let attempted = 0
+  let drained = 0
+  let incomplete = false
+  for (const { sessionID } of journals) {
+    if (shouldStop()) break
+    if (attempted >= limit) {
+      incomplete = true
+      break
+    }
+    if (skip && skip.has(sessionID)) continue
+    const journal = await store.read(sessionID)
+    if (!journal) continue
+    if (!journal.messages.some((item) => item.chunks.some((chunk) =>
+      chunk.state === "pending" && (chunk.nextAttemptAt ?? 0) <= now))) continue
+    const result = await enqueue(sessionID, () => flushStoredJournal({
+      store, sessionID, options, runKin, now,
+      maxChunks: limit - attempted, quietCheck, passName: "journal drain",
+    }))
+    attempted += result.attempted
+    if (result.attempted > 0) drained++
+    if (result.deferred || result.failed || result.skipped || result.incomplete) {
+      incomplete = true
+      break
+    }
+  }
+  if (attempted > 0) {
+    console.warn(`${stamp()} journal drain attempted ${attempted} chunk(s) across ${drained} journal(s)`)
+  }
+  return { attempted, incomplete }
 }
 
 const run = async (bin, args, input, timeoutMs, cwd, env) => {
@@ -648,9 +706,9 @@ export default Plugin.define({
       queues.set(sessionID, current)
       return current.finally(() => { if (queues.get(sessionID) === current) queues.delete(sessionID) })
     }
-    const capture = (sessionID, includeRecent, lockWaitMs) => enqueue(sessionID, async () => {
+    const capture = (sessionID, includeRecent, lockWaitMs, passName) => enqueue(sessionID, async () => {
       const messages = await serialize(sessionID)
-      const result = await flushJournal({ store, sessionID, messages, options: opt, runKin: kinAttempt, includeRecent, lockWaitMs, quietCheck: machineQuiet })
+      const result = await flushJournal({ store, sessionID, messages, options: opt, runKin: kinAttempt, includeRecent, lockWaitMs, quietCheck: machineQuiet, passName })
       if (result.failed) console.warn(`${stamp()} capture failed for session ${sessionID}; source remains in the private journal`)
       note("capture", sessionID, result.attempted, result.failed ? "failed" : "attempted")
       return { messages, failed: result.failed, skipped: result.skipped, deferred: result.deferred }
@@ -677,9 +735,16 @@ export default Plugin.define({
     const captureIdleSession = async (sessionID) => {
       const messages = await serialize(sessionID)
       const journal = await store.read(sessionID)
-      if (needsFlush(messages, journal, opt)) await capture(sessionID, false)
+      if (needsFlush(messages, journal, opt)) {
+        const result = await capture(sessionID, false, undefined, "idle flush")
+        await markCaptured(sessionID, messages)
+        // A capture that deferred, failed, or was skipped leaves its chunk
+        // pending, so the pass still has work due and must re-arm the idle timer.
+        return Boolean(result && (result.deferred || result.failed || result.skipped))
+      }
       else note("idle gate closed", sessionID)
       await markCaptured(sessionID, messages)
+      return false
     }
     const persistIdleSession = async (sessionID) => {
       try {
@@ -696,24 +761,43 @@ export default Plugin.define({
       if (disposed) return
       const sessions = [...pendingIdle]
       pendingIdle.clear()
+      let captureIncomplete = false
       for (const sessionID of sessions) {
         if (disposed) return
         try {
-          await captureIdleSession(sessionID)
+          if (await captureIdleSession(sessionID)) captureIncomplete = true
         } catch (error) {
           console.error(stamp(), "debounced idle flush failed", sessionID, error)
         }
       }
+      let drainIncomplete = false
+      try {
+        const drain = await drainStoredJournals({
+          store, options: opt, runKin: kinAttempt, enqueue,
+          quietCheck: machineQuiet, skip: new Set(sessions),
+          shouldStop: () => disposed || activeSignal.aborted,
+        })
+        drainIncomplete = Boolean(drain && drain.incomplete)
+      } catch (error) {
+        console.error(stamp(), "journal drain failed", error)
+      }
+      // The idle timer is armed only by idle events, so a pass that leaves work
+      // behind must re-arm it: a machine that goes quiet afterwards would never
+      // get another event to continue the backlog.
+      if ((captureIncomplete || drainIncomplete) && !disposed && !activeSignal.aborted) armIdleFlush()
     }
     // Re-check the shared heartbeat on EVERY fire: if any location idled more
     // recently than the cooldown, re-arm for the remaining time instead of
     // flushing, so capture only runs once the whole machine has been quiet.
+    // The heartbeat read yields, so a timer armed during that await must be
+    // cleared here or it becomes uncancellable.
     const idleQuietThenFlush = async () => {
       if (disposed) return
       const hb = await readIdleHeartbeat()
       if (disposed) return
       const remaining = opt.idleCooldownMs - (Date.now() - hb)
       if (remaining > 0) {
+        if (idleTimer) clearTimeout(idleTimer)
         idleTimer = setTimeout(() => {
           idleTimer = null
           void idleQuietThenFlush().catch((e) => console.error(stamp(), "idle cooldown check failed", e))
@@ -817,6 +901,9 @@ export default Plugin.define({
     })
 
     const controller = new AbortController()
+    // Declared before the event loop: flushPendingIdle's drain reads it, and it
+    // must exist before an event can arrive.
+    const activeSignal = controller.signal
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         try {
@@ -853,9 +940,15 @@ export default Plugin.define({
                   console.warn(`${stamp()} tail capture failed for deleted session ${sessionID}; draining journal`, error.message)
                 }
               }
-              const { failed } = await enqueue(sessionID, () =>
-                flushStoredJournal({ store, sessionID, options: opt, runKin: kinAttempt }))
-              if (failed) {
+              const { failed, skipped } = await enqueue(sessionID, () =>
+                // Last chance for this journal: it is removed as soon as this
+                // returns without failure, so a chunk still in backoff has no
+                // later pass and skipping it would drop it silently.
+                flushStoredJournal({ store, sessionID, options: opt, runKin: kinAttempt, respectBackoff: false }))
+              if (failed || skipped) {
+                // On a skip the chunk is back to pending and the idle journal drain
+                // can reach this journal later, so removing it here would drop a
+                // capture that never ran.
                 console.warn(`${stamp()} tail capture failed for deleted session ${sessionID}; journal retained`)
                 continue
               }
