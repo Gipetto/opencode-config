@@ -12,8 +12,10 @@ const tempRoot = join(process.env.TMPDIR || tmpdir(), "opencode")
 await mkdir(tempRoot, { recursive: true })
 const root = await mkdtemp(join(tempRoot, "kindex-plugin-tests-"))
 process.env.XDG_STATE_HOME = join(root, "state")
-// Pinned: several tests reassign XDG_STATE_HOME for their own plugin instance, and a
-// test that read the env var later would seed its journal into another test's store.
+// Pinned: process.env.XDG_STATE_HOME is set once above and is never reassigned by any
+// test. The real shared-state hazard is sharedStateHome below: tests that build stores on
+// it enumerate each other's journals, so a startup sweep in one test can act on another
+// test's store.
 const sharedStateHome = join(root, "state")
 process.env.KINDEX_POLICY_PATH = join(root, "policy.md")
 await writeFile(process.env.KINDEX_POLICY_PATH, "policy one")
@@ -32,6 +34,11 @@ const sweepOnce = compactionPlugin.sweepOnce ?? null
 // kinChain is module-scope state: a kin call that never settles poisons every later test's
 // call, so any test that gates a kin child must reset it in its finally.
 const resetKinLockForTests = compactionPlugin.resetKinLockForTests
+
+// Module-scope state (idleTimer, pendingIdle, sweptLocations, liveSessions, kinChain) is
+// per module instance. One shared instance lets a timer armed by one test fire inside the
+// next test's spawn recorder, so every test that calls setup() loads its own instance.
+const compactionUrl = (label) => `../plugins/kindex-compaction/index.js?instance=${label}`
 
 const options = {
   dropRecentTurns: 0,
@@ -2692,7 +2699,7 @@ test("memory plugin skips orientation while a capture holds the kin lock", async
 // project directory and a shared temp stateRoot, small cooldown, and a per-instance
 // spawn sink so one instance's kin calls never land in another instance's recorder.
 const idleCooldownFixture = async ({
-  moduleUrl = "../plugins/kindex-compaction/index.js",
+  moduleUrl,
   stateRoot, directory, workspaceID, sessionID, messages,
   idleCooldownMs, captureOnIdle = true, extraOptions = {}, contextFails = false,
 }) => {
@@ -2782,6 +2789,7 @@ test("idle cooldown 0 captures immediately and never writes the heartbeat file",
   const spawned = spawnRecorder()
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-zero"),
       stateRoot, directory, workspaceID: "ws-idle-zero", sessionID: "idle-zero-session",
       messages: [userMessage("u1", "idle cooldown zero capture")], idleCooldownMs: 0,
     })
@@ -2807,6 +2815,7 @@ test("idle cooldown defers capture until the machine has been quiet for the cool
     const spawned = spawnRecorder()
     try {
       const fixture = await idleCooldownFixture({
+        moduleUrl: compactionUrl("idle-defer"),
         stateRoot, directory, workspaceID: "ws-idle-defer", sessionID: "idle-defer-session",
         messages: [userMessage("u1", "idle cooldown deferred capture")], idleCooldownMs: 100,
       })
@@ -2840,6 +2849,7 @@ test("idle events closer together than the cooldown keep deferring the capture",
   const GAP_MS = 50
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-debounce"),
       stateRoot, directory, workspaceID: "ws-idle-debounce", sessionID: "idle-debounce-session",
       messages: [userMessage("u1", "idle debounce capture")], idleCooldownMs: COOLDOWN_MS,
     })
@@ -2873,12 +2883,12 @@ test("another instance's idle heartbeat defers this instance's cooldown fire", a
   const spawned = spawnRecorder()
   try {
     const a = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-a",
+      moduleUrl: compactionUrl("idle-shared-a"),
       stateRoot, directory: dirA, workspaceID: "ws-idle-shared", sessionID: "idle-shared-a",
       messages, idleCooldownMs: 100,
     })
     const b = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-b",
+      moduleUrl: compactionUrl("idle-shared-b"),
       stateRoot, directory: dirB, workspaceID: "ws-idle-shared", sessionID: "idle-shared-b",
       messages, idleCooldownMs: 100,
     })
@@ -2907,6 +2917,7 @@ test("an idle event from another location is ignored and does not hold the heart
   const spawned = spawnRecorder()
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-foreign"),
       stateRoot, directory, workspaceID: "ws-idle-foreign", sessionID: "idle-foreign-session",
       messages: [userMessage("u1", "foreign location probe")], idleCooldownMs: 60,
     })
@@ -2946,6 +2957,7 @@ test("the cooldown fire still honours a closed needsFlush gate", async () => {
   const spawned = spawnRecorder()
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-gate"),
       stateRoot, directory, workspaceID: "ws-idle-gate", sessionID: "idle-gate-session",
       messages: captured, idleCooldownMs: 60,
     })
@@ -2980,6 +2992,7 @@ test("deleting a session pending in the cooldown flushes it before the drain", a
   console.warn = (...args) => { warnings.push(args.join(" ")) }
   try {
     const fixture = await idleCooldownFixture({
+      moduleUrl: compactionUrl("idle-delete"),
       stateRoot, directory, workspaceID: "ws-idle-delete", sessionID: "idle-delete-session",
       messages: [userMessage("u1", "recent turn before deletion")], idleCooldownMs: 400,
     })
@@ -3208,7 +3221,7 @@ test("idle capture still waits for the machine-wide lock instead of skipping its
   try {
     const spawned = spawnRecorder()
     fixture = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=idle-lock",
+      moduleUrl: compactionUrl("idle-lock"),
       stateRoot, directory, workspaceID: "ws-idle-lock", sessionID: "idle-lock-session",
       messages: [userMessage("u1", "idle capture while lock is held")],
       idleCooldownMs: 0,
@@ -3252,7 +3265,7 @@ test("the deleted-session tail capture still waits for the machine-wide lock", a
   try {
     const spawned = spawnRecorder()
     fixture = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=tail-lock",
+      moduleUrl: compactionUrl("tail-lock"),
       stateRoot, directory, workspaceID: "ws-tail-lock", sessionID: "tail-lock-session",
       messages: [message], idleCooldownMs: 0,
       extraOptions: { interactiveLockWaitMs: 250 },
@@ -3303,12 +3316,12 @@ test("idle and deleted-tail capture never run two kin children at once", async (
   }
   try {
     const a = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=serial-a",
+      moduleUrl: compactionUrl("serial-a"),
       stateRoot, directory: dirA, workspaceID: "ws-serial", sessionID: "serial-session-a",
       messages: [userMessage("u1", "serialised idle capture a")], idleCooldownMs: 0,
     })
     const b = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=serial-b",
+      moduleUrl: compactionUrl("serial-b"),
       stateRoot, directory: dirB, workspaceID: "ws-serial", sessionID: "serial-session-b",
       messages: [userMessage("u1", "serialised idle capture b")], idleCooldownMs: 0,
     })
@@ -3391,7 +3404,7 @@ test("a turn that outlives the cooldown is never captured under", async () => {
   let fixture
   try {
     fixture = await idleCooldownFixture({
-      moduleUrl: "../plugins/kindex-compaction/index.js?instance=turn-long",
+      moduleUrl: compactionUrl("turn-long"),
       stateRoot, directory, workspaceID: "ws-turn-long", sessionID,
       messages: [userMessage("u1", "a turn that runs past the cooldown")],
       idleCooldownMs: COOLDOWN_MS,
