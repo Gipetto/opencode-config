@@ -236,7 +236,7 @@ test("continues handling idle events after one transient session-context failure
   const oldError = console.error
   console.error = () => {}
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("idle-transient-context"))).default.setup(ctx)
     const store = createJournalStore(sharedStateHome, root)
     // The idle trigger is session.execution.succeeded (OpenCode 2.4.5 never emits session.idle).
     feed.push({
@@ -306,7 +306,7 @@ test("uses the active conversation topic for Kindex context and falls back only 
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("topic-context-fallback"))).default.setup(ctx)
     await hooks.get("compaction")({ sessionID: "topic-session", system: [] })
     await hooks.get("compaction")({ sessionID: "fallback-session", system: [] })
 
@@ -357,7 +357,7 @@ test("runs Kindex from the current project directory rather than a subdirectory 
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("project-directory-cwd"))).default.setup(ctx)
     await hooks.get("compaction")({ sessionID: "location-session", system: [] })
 
     assert.equal(spawned.length, 1)
@@ -435,7 +435,7 @@ test("routes idle events by workspace and resolves missing ownership from the se
   const store = createJournalStore(sharedStateHome, projectDirectory)
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("idle-route-workspace"))).default.setup(ctx)
     const emit = (sessionID, location) => feed.push({
       type: "session.execution.succeeded",
       data: { sessionID },
@@ -564,8 +564,9 @@ test("compaction does not wait for an in-flight idle capture before it returns",
 
   let cleanup
   let hookCall
+  const queuedMod = await import(compactionUrl("compaction-no-wait-idle"))
   try {
-    cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    cleanup = await queuedMod.default.setup(ctx)
     const idle = {
       type: "session.execution.succeeded",
       data: { sessionID: "queued-session" },
@@ -604,7 +605,7 @@ test("compaction does not wait for an in-flight idle capture before it returns",
     releaseKin(0)
     hookCall?.catch(() => {})
     await cleanup?.()
-    resetKinLockForTests()
+    queuedMod.resetKinLockForTests()
     delete globalThis.Bun
   }
 })
@@ -836,7 +837,7 @@ test("flushes the tail and garbage-collects the journal when a session is delete
   const realWarn = console.warn
   console.warn = (...args) => { warnings.push(args.join(" ")) }
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("delete-tail-gc-journal"))).default.setup(ctx)
     feed.push({
       type: "session.deleted", data: { sessionID: "foreign-session" },
       location: { directory: join(root, "elsewhere"), workspaceID: "ws-delete" },
@@ -923,7 +924,7 @@ test("sweeps stale startup journals for this location and leaves fresh ones alon
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("sweep-stale-startup-journals"))).default.setup(ctx)
     for (let i = 0; i < 100 && !spawned.some((args) => args.includes("compact-hook")); i++) {
       await new Promise((resolve) => setTimeout(resolve, 5))
     }
@@ -990,7 +991,7 @@ test("parses the staged count from real kin stdout", async () => {
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("spawn-staged-count"))).default.setup(ctx)
     let journal = await store.read("spawn-staged-session")
     for (let i = 0; i < 100 && !("kinStaged" in journal.messages[0].chunks[0]); i++) {
       await new Promise((resolve) => setTimeout(resolve, 5))
@@ -1054,7 +1055,7 @@ test("a success without a staged line leaves the chunk unparseable", async () =>
   }
 
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("unparseable-stdout"))).default.setup(ctx)
     const settled = await waitFor(async () => {
       const journal = await store.read("unparseable-stdout-session")
       return journal.messages.some((item) => item.chunks.every((chunk) =>
@@ -1275,7 +1276,7 @@ test("idle gate ignores a pending backlog and stays closed across a fresh store 
   assert.equal(needsFlush(captured, await store.read("gate-captured-marker"), { minCaptureChars: 0 }), true,
     "fixture is wrong: the gate already reports no new content, so zero kin proves nothing")
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("idle-gate-backlog-watermark"))).default.setup(ctx)
     const gateClosed = await waitFor(async () => compactHookCalls(spawned) === 0 &&
       (await store.read("gate-captured-marker")).messages.some((item) => item.captured === true))
     assert.equal(gateClosed, true, "idle did not record the captured-content watermark")
@@ -1359,6 +1360,12 @@ test("the stale-journal sweep runs at most once per process", async () => {
     location: { directory: otherDirectory, workspaceID: "ws-sweep-once-other", project: { directory: otherDirectory } },
   }
   const otherStore = createJournalStore(sharedStateHome, otherDirectory)
+  // sweptLocations is module-scope, so the sweepOnce probe and the setup() calls must
+  // come from ONE module instance — a bare-export probe would consume the once-guard of
+  // a different instance and the setup() half would prove nothing. The top-level bare
+  // sweepOnce is shadowed here on purpose; the tests that use it do not call setup().
+  const mod = await import(compactionUrl("sweep-once-per-process"))
+  const { sweepOnce } = mod
   try {
     assert.ok(sweepOnce, "sweepOnce must be exported — criterion 2 (sweep once per location)")
     // Seam check: the guard has to actually suppress a second pass, otherwise the
@@ -1368,7 +1375,7 @@ test("the stale-journal sweep runs at most once per process", async () => {
     assert.equal(probe.swept, true, "an unswept location must sweep")
     const again = await sweepOnce({ ctx: otherCtx, store: otherStore })
     assert.equal(again.swept, false, "the same location swept twice in one process")
-    const plugin = (await import("../plugins/kindex-compaction/index.js")).default
+    const plugin = mod.default
     const first = await plugin.setup(ctx)
     const swept = await waitFor(async () => compactHookCalls(spawned) > 0)
     assert.equal(swept, true, "the sweep never ran for a stale journal")
@@ -1982,7 +1989,7 @@ test("live capture still runs past minCaptureChars and stays closed across a res
     { minCaptureChars: 6000 })
   assert.equal(idleGateClosed, true, "the idle gate never opens for content past minCaptureChars")
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("live-capture-minchars"))).default.setup(ctx)
     const capturedLive = await waitFor(async () => compactHookCalls(spawned) > 0)
     assert.equal(capturedLive, true, "live content past minCaptureChars was not captured")
     const journal = await store.read("live-capture-session")
@@ -2024,7 +2031,7 @@ test("a journal with abandoned chunks still captures new content past minCapture
     event: { subscribe: (opts) => feedWith("abandoned-live-session", projectDirectory, "ws-abandoned-live") },
   }
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("abandoned-live-capture"))).default.setup(ctx)
     const capturedLive = await waitFor(async () => compactHookCalls(spawned) > 0)
     assert.equal(capturedLive, true,
       "a journal holding an abandoned chunk captured nothing for new content past minCaptureChars")
@@ -2106,7 +2113,7 @@ test("the debug note for a kin attempt reports the new state names", async () =>
   const oldError = console.error
   console.error = (...args) => logged.push(args.join(" "))
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("debug-note-state-names"))).default.setup(ctx)
     const stagedNoted = await waitFor(async () => logged.some((line) => line.includes("state staged")))
     assert.equal(stagedNoted, true,
       `the kin-attempt note never reported "state staged" (logged=${logged.join(" | ")})`)
@@ -2130,7 +2137,7 @@ test("the debug note for a kin attempt reports the new state names", async () =>
       key: messageKey({ id: "u1" }, secondText), id: "u1", source: secondText, topic: "session",
       chunks: [{ body: secondText, state: "pending", attempts: 0, nextAttemptAt: 0 }],
     }])
-    const secondCleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup({
+    const secondCleanup = await (await import(compactionUrl("debug-note-state-names"))).default.setup({
       ...ctx,
       location: { directory: secondDirectory, workspaceID: "ws-debug-note", project: { directory: secondDirectory } },
       event: { subscribe: (opts) => feedWith("debug-note-unparseable", secondDirectory, "ws-debug-note") },
@@ -2204,7 +2211,7 @@ test("per-event caps and kin passthrough survive the throttle", async () => {
     event: { subscribe: (opts) => feedWith("caps-session", projectDirectory, "ws-caps") },
   }
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("caps-kin-passthrough"))).default.setup(ctx)
     const capped = await waitFor(async () => compactHookCalls(spawned) >= options.maxChunks)
     assert.equal(capped, true)
     await new Promise((resolve) => setTimeout(resolve, 50))
@@ -2315,7 +2322,7 @@ test("the chunk kill timer bounds a kin call that never returns", async () => {
   }
   const startedAt = Date.now()
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("chunk-kill-timer"))).default.setup(ctx)
     const timedOut = await waitFor(async () => {
       const journal = await store.read("kill-timer-session")
       return journal.messages.some((item) => item.id === "u1" &&
@@ -3056,7 +3063,7 @@ test("the compaction hook is not debounced by the idle cooldown", async () => {
   const hooks = new Map()
   const spawned = spawnRecorder()
   try {
-    const mod = await import("../plugins/kindex-compaction/index.js")
+    const mod = await import(compactionUrl("compaction-hook-not-debounced"))
     const ctx = {
       options: {
         ...options, prime: false, minCaptureChars: 0, dropRecentTurns: 0,
@@ -4938,7 +4945,7 @@ test("the idle watermark still matches its own key when tool output is capped", 
   const oldError = console.error
   console.error = () => {}
   try {
-    const cleanup = await (await import("../plugins/kindex-compaction/index.js")).default.setup(ctx)
+    const cleanup = await (await import(compactionUrl("toolcap-idle-watermark"))).default.setup(ctx)
     const store = createJournalStore(stateHome, projectDirectory)
     assert.ok(await waitFor(async () => {
       const journal = await store.read("toolcap-wm-session")
