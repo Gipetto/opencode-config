@@ -31,8 +31,13 @@ const [{
 const compactionPlugin = await import("../plugins/kindex-compaction/index.js")
 const purgeJournal = compactionPlugin.purgeJournal ?? null
 const sweepOnce = compactionPlugin.sweepOnce ?? null
-// kinChain is module-scope state: a kin call that never settles poisons every later test's
-// call, so any test that gates a kin child must reset it in its finally.
+// kinChain is module-scope state, but only withGlobalKinLock writes it and only kinAttempt
+// calls that, so the chain is reachable only through setup() (index.js:116, 689). A gated kin
+// child that never settles therefore poisons later tests only when it came from the BARE
+// module handle's setup() — that is the test titled "never runs two kin children at once
+// across plugin instances", the one test this call actually protects.
+// Tests that inject runKin straight into flushJournal/flushStoredJournal never touch the
+// chain, so their reset is inert; the calls are kept as defensive, per the house convention.
 const resetKinLockForTests = compactionPlugin.resetKinLockForTests
 
 // Module-scope state (idleTimer, pendingIdle, sweptLocations, liveSessions, kinChain) is
@@ -1918,33 +1923,44 @@ test("purge is serialized behind an in-flight flush for the same session", async
   const kinGate = new Promise((resolve) => { releaseKin = resolve })
   let markKinStarted
   const kinStarted = new Promise((resolve) => { markKinStarted = resolve })
-  const flushPromise = flushJournal({
-    store, sessionID: "purge-queue-session", messages: [userMessage("u1", "payload under active capture")],
-    options, includeRecent: true,
-    runKin: async () => { markKinStarted(); await kinGate; return { status: "success", staged: 1 } },
-  })
-  await kinStarted
+  let flushPromise
+  let purgePromise
+  try {
+    flushPromise = flushJournal({
+      store, sessionID: "purge-queue-session", messages: [userMessage("u1", "payload under active capture")],
+      options, includeRecent: true,
+      runKin: async () => { markKinStarted(); await kinGate; return { status: "success", staged: 1 } },
+    })
+    await kinStarted
 
-  let purgeFinished = false
-  assert.ok(purgeJournal, "purgeJournal must be exported — criterion 5 (purge runs through the per-session queue)")
-  const purgePromise = purgeJournal({
-    store, sessionID: "purge-queue-session",
-    options: { ...options, compactChunkTimeoutMs: 90_000 },
-    // The per-session queue lives inside setup(); the purge seam must expose it so purge
-    // and an in-flight flush contend for the same lane. Shape is implementer's choice.
-    enqueue: (sessionID, task) => {
-      const previous = flushPromise
-      const current = previous.catch(() => {}).then(task)
-      return current
-    },
-  }).then(() => { purgeFinished = true })
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(purgeFinished, false, "purge ran while a flush for the same session was in flight")
+    let purgeFinished = false
+    assert.ok(purgeJournal, "purgeJournal must be exported — criterion 5 (purge runs through the per-session queue)")
+    purgePromise = purgeJournal({
+      store, sessionID: "purge-queue-session",
+      options: { ...options, compactChunkTimeoutMs: 90_000 },
+      // The per-session queue lives inside setup(); the purge seam must expose it so purge
+      // and an in-flight flush contend for the same lane. Shape is implementer's choice.
+      enqueue: (sessionID, task) => {
+        const previous = flushPromise
+        const current = previous.catch(() => {}).then(task)
+        return current
+      },
+    }).then(() => { purgeFinished = true })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(purgeFinished, false, "purge ran while a flush for the same session was in flight")
 
-  releaseKin()
-  await Promise.all([flushPromise, purgePromise])
-  assert.equal(purgeFinished, true)
-  await assert.rejects(access(join(store.dir, `${createHash("sha256").update("purge-queue-session").digest("hex")}.json`)))
+    releaseKin()
+    await Promise.all([flushPromise, purgePromise])
+    assert.equal(purgeFinished, true)
+    await assert.rejects(access(join(store.dir, `${createHash("sha256").update("purge-queue-session").digest("hex")}.json`)))
+  } finally {
+    // Release the gate first: if an assertion above threw, the flush would otherwise never
+    // settle and leave a journal with pending chunks on disk. Their rejections are swallowed
+    // so the original assertion failure is what surfaces.
+    releaseKin?.()
+    if (flushPromise) { await flushPromise.catch(() => {}) }
+    if (purgePromise) { await purgePromise.catch(() => {}) }
+  }
 })
 
 test("a chunk in backoff no longer blocks capture of newer messages", async () => {
