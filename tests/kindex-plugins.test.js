@@ -872,7 +872,9 @@ test("flushes the tail and garbage-collects the journal when a session is delete
     await access(failedFile)
     assert.equal(spawned.filter((args) => args.includes("compact-hook")).length, 2)
     assert.equal((await store.read("foreign-session")).messages.length, 1)
-    assert.ok(warnings.some((line) => line.includes("gone-session") && line.includes("dropped")),
+    const droppedLines = await waitForLog(warnings, /gone-session.*dropped/,
+      "criterion 8: the deleted-session drain")
+    assert.ok(droppedLines.length >= 1,
       "criterion 8: the deleted-session drain removed a journal with no unconditional log line")
     await cleanup()
   } finally {
@@ -1213,6 +1215,14 @@ const waitFor = async (predicate, attempts = 200, delayMs = 5) => {
   return false
 }
 
+// The plugin writes its log lines from an async path, so an assertion that reads a captured
+// array once can run before the line lands. Poll the array instead.
+const waitForLog = async (lines, pattern, label) => {
+  const found = await waitFor(() => lines.some((line) => pattern.test(line)))
+  assert.ok(found, `${label}: never logged ${pattern} (captured=${JSON.stringify(lines)})`)
+  return lines.filter((line) => pattern.test(line))
+}
+
 // A test that performs real capture must not leave a flush running: the spawn seam is the
 // shared globalThis.Bun, which the next test replaces, so a late spawn lands in that test's
 // recorder and corrupts its count. Settled means no chunk is inflight and none is due; the
@@ -1507,8 +1517,10 @@ test("a pending chunk past the age threshold is abandoned without silencing its 
       "the aged pending chunk did not transition to the terminal abandoned state")
     assert.equal(result.attempted, 1,
       "the aged chunk took the whole flush with it instead of being skipped per chunk")
-    assert.ok(logged.some((line) => line.includes("abandon-age-session") && /\b1\b/.test(line)),
-      "the abandonment transition emitted no unconditional log naming the journal and count")
+    const abandoned = await waitForLog(logged, /abandon-age-session/,
+      "the abandonment transition")
+    assert.ok(abandoned.some((line) => /\b1\b/.test(line)),
+      "the abandonment transition emitted no unconditional log naming the journal and count 1")
 
     // No journal-level flag: a second flush of the same journal must still perform kin for
     // the non-abandoned due chunk. A sticky journal flag returns { attempted: 0 } here.
@@ -1576,8 +1588,10 @@ test("a legacy journal with no per-chunk firstSeenAt abandons on journal age", a
       "abandonment was recorded as a journal-level flag instead of per chunk")
     assert.equal(journal.createdAt, now - 8 * DAY_MS,
       "the creation stamp refreshed on write, so an actively replayed backlog never ages out")
-    assert.ok(logged.some((line) => line.includes("abandon-legacy-age-session") && /\b3\b/.test(line)),
-      "the abandonment transition emitted no unconditional log naming the journal and count")
+    const abandoned = await waitForLog(logged, /abandon-legacy-age-session/,
+      "the abandonment transition")
+    assert.ok(abandoned.some((line) => /\b3\b/.test(line)),
+      "the abandonment transition emitted no unconditional log naming the journal and count 3")
   } finally {
     console.warn = oldWarn
     delete globalThis.Bun
@@ -1629,8 +1643,10 @@ test("a backlog past the pending-count threshold abandons the oldest excess chun
       "the flush did not proceed with the newest eligible chunks after abandoning the excess")
     assert.equal(journal.abandoned, undefined,
       "abandonment was recorded as a journal-level flag instead of per chunk")
-    assert.ok(logged.some((line) => line.includes("abandon-count-session") && /\b3\b/.test(line)),
-      "the abandonment batch emitted no unconditional log naming the journal and count")
+    const abandoned = await waitForLog(logged, /abandon-count-session/,
+      "the abandonment batch")
+    assert.ok(abandoned.some((line) => /\b3\b/.test(line)),
+      "the abandonment batch emitted no unconditional log naming the journal and count 3")
   } finally {
     console.warn = oldWarn
   }
@@ -1855,8 +1871,10 @@ test("a body-GC batch emits one unconditional log naming the journal and count",
   } finally {
     console.warn = oldWarn
   }
-  assert.ok(logged.some((line) => line.includes("body-gc-log-session") && /\b1\b/.test(line)),
-    "the body-GC batch emitted no unconditional log naming the journal and count")
+  const garbageCollected = await waitForLog(logged, /body-gc-log-session/,
+    "the body-GC batch")
+  assert.ok(garbageCollected.some((line) => /\b1\b/.test(line)),
+    "the body-GC batch emitted no unconditional log naming the journal and count 1")
 })
 
 test("purge resets an aged inflight chunk and a later flush cannot resurrect the journal", async () => {
@@ -2196,8 +2214,10 @@ test("a journal drop emits one unconditional log naming the journal and count", 
   } finally {
     console.warn = oldWarn
   }
-  assert.ok(logged.some((line) => line.includes("drop-log-session") && /\b5\b/.test(line)),
-    "the journal drop emitted no unconditional log naming the journal and count")
+  const dropped = await waitForLog(logged, /drop-log-session/,
+    "the journal drop")
+  assert.ok(dropped.some((line) => /\b5\b/.test(line)),
+    "the journal drop emitted no unconditional log naming the journal and count 5")
 })
 
 test("per-event caps and kin passthrough survive the throttle", async () => {
@@ -3046,7 +3066,8 @@ test("deleting a session pending in the cooldown flushes it before the drain", a
         }
       }, 100, 5)
       assert.equal(dropped, true, "criterion: the deleted session's journal must still be dropped")
-      assert.ok(warnings.some((line) => line.includes("idle-delete-session") && line.includes("dropped")))
+      await waitForLog(warnings, /idle-delete-session.*dropped/,
+        "criterion: the deleted session's journal")
       // Cross the 400ms cooldown, plus a margin for a loaded machine, so the timer the
       // delete left running fires INSIDE this window. The recorder is re-read here, not
       // from a snapshot taken before the sleep, which would hide a late spawn.
@@ -3768,9 +3789,8 @@ test("a deleted session's journal drains even when the recent-turn capture fails
       // branch's own wording plus this session: the startup sweep's `sweep skipped` line
       // and the debounce write's failure line both name the same session and both come
       // from a failing session.context(), so either would satisfy a looser match.
-      assert.ok(lines.some((line) =>
-        line.includes(sessionID) && line.includes("tail capture failed for deleted session")),
-        `criterion: the failed recent-turn capture must be logged (captured lines=${lines.join(" | ")})`)
+      await waitForLog(lines, /^(?=.*tail capture failed for deleted session)(?=.*tail-fail-session).*$/,
+        `criterion: the failed recent-turn capture`)
     } finally {
       console.warn = realWarn
       console.error = realError
@@ -4444,9 +4464,15 @@ test("logs one warning when the session prime times out", async () => {
 
     assert.ok(fixture.spawned.some(({ args }) => args.includes("prime")),
       `premise: the context hook must spawn kin prime (spawned=${fixture.spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
+    // Poll for the expected warning first (it lands asynchronously), then keep the
+    // "exactly one" strength on the full session-naming set, not just on the match.
+    const timedOutWarnings = await waitForLog(lines,
+      /^(?=.*prime-timeout-session)(?=.*timed out).*$/, "criterion: a timed-out prime")
     const warnings = lines.filter((line) => line.includes(sessionID))
     assert.equal(warnings.length, 1,
       `criterion: a timed-out prime must write exactly one warning naming the session (stderr=${lines.join(" | ")})`)
+    assert.equal(timedOutWarnings.length, 1,
+      `criterion: a timed-out prime must write exactly one timed-out warning (stderr=${lines.join(" | ")})`)
     assert.match(warnings[0], STAMP_PREFIX,
       `criterion: the warning must follow the "${'${stamp()}'} <message>" convention (found ${warnings[0]})`)
     assert.match(warnings[0], /timed out/,
@@ -4490,9 +4516,15 @@ test("logs one warning when the session prime exits non-zero", async () => {
 
     assert.ok(fixture.spawned.some(({ args }) => args.includes("prime")),
       "premise: the context hook must spawn kin prime")
+    // Poll for the expected warning first (it lands asynchronously), then keep the
+    // "exactly one" strength on the full session-naming set, not just on the match.
+    const failedWarnings = await waitForLog(lines,
+      /^(?=.*prime-exit-session)(?=.*kin: graph unavailable).*$/, "criterion: a non-zero-exit prime")
     const warnings = lines.filter((line) => line.includes(sessionID))
     assert.equal(warnings.length, 1,
       `criterion: a non-zero-exit prime must write exactly one warning naming the session (stderr=${lines.join(" | ")})`)
+    assert.equal(failedWarnings.length, 1,
+      `criterion: a non-zero-exit prime must write exactly one failure warning (stderr=${lines.join(" | ")})`)
     assert.match(warnings[0], STAMP_PREFIX,
       `criterion: the warning must lead with "${'${stamp()}'}" (found ${warnings[0]})`)
     assert.match(warnings[0], /kin: graph unavailable/,
@@ -6418,4 +6450,22 @@ test("A15 a drain that stops early re-arms the idle timer", async () => {
     resetKinLockForTests()
     delete globalThis.Bun
   }
+})
+
+test("the log wait helper observes a late line and fails when none arrives", async () => {
+  // Regression this catches: waitForLog is the oracle every converted log assertion depends
+  // on, so it has to be falsifiable in both directions. Falsifier for half 1: replace the poll
+  // with a single `lines.some(...)` check — the line is pushed by a macrotask after the call,
+  // so a one-shot read sees an empty array and the positive assert goes red. Falsifier for
+  // half 2: drop the assert.ok and return the filtered array — the call then resolves to [] and
+  // assert.rejects goes red. Half 2 runs the helper's full default poll budget (~1s); that cost
+  // is accepted rather than shrinking the budget through a parameter.
+  const lines = []
+  setTimeout(() => lines.push("a9-late-line-session finished the tail capture"), 20)
+  const late = await waitForLog(lines, /a9-late-line-session/, "A9")
+  assert.equal(late.length, 1,
+    `criterion A9: waitForLog must return exactly the one line matching the pattern (matched=${JSON.stringify(late)})`)
+
+  await assert.rejects(() => waitForLog([], /a-session-that-never-logs/, "A9"), /never logged/,
+    "criterion A9: waitForLog must throw when the line never arrives, not return silently")
 })
