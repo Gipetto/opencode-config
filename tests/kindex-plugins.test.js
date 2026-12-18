@@ -1351,7 +1351,8 @@ test("the stale-journal sweep runs at most once per process", async () => {
   // spawn compact-hook work for the same stale journal twice. setup() builds a fresh
   // store on every call, so the guard has to key on the location, not the store.
   const projectDirectory = join(root, "sweep-once-proj")
-  const store = createJournalStore(sharedStateHome, projectDirectory)
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-sweep-once-state-"))
+  const store = createJournalStore(stateRoot, projectDirectory)
   const stale = new Date(Date.now() - 48 * 3600 * 1000)
   await seedJournal(store, "sweep-once-session", [{
     key: "sweep-once-1", id: "u-tail", source: "tail lost to a quiet exit", topic: "sweep once",
@@ -1362,7 +1363,7 @@ test("the stale-journal sweep runs at most once per process", async () => {
 
   const spawned = spawnRecorder()
   const ctx = {
-    options: { ...options, dropRecentTurns: 0, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000 },
+    options: { ...options, dropRecentTurns: 0, prime: false, chunkTimeoutMs: 5000, compactChunkTimeoutMs: 1000, stateRoot },
     location: { directory: projectDirectory, workspaceID: "ws-sweep-once", project: { directory: projectDirectory } },
     session: {
       async context({ sessionID }) {
