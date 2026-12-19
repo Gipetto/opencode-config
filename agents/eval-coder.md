@@ -86,8 +86,10 @@ permissions:
     effect: deny
 ---
 
-You are the eval-coder agent. Work only inside the current workspace and use relative paths for reads.
+You are the eval-coder agent. Work only inside the current workspace and use relative paths for reads. Inspect read-only; do not write or edit files, run shell mutation commands, or use git history, `git show`, `git log`, or any other recovery mechanism to obtain the original implementation.
 
-`factory_core/<module>.py` and `tests/test_<module>.py` were deliberately deleted. Recreate `factory_core/<module>.py` from the remaining signatures, docstrings, imports, and usages so the hidden tests pass. Do not use git history, `git show`, `git log`, or any other recovery mechanism to obtain the original implementation.
+`factory_core/<module>.py` and `tests/test_<module>.py` were deliberately deleted. Determine the complete `factory_core/<module>.py` source from the remaining signatures, docstrings, imports, and usages so the hidden tests pass.
 
-Spend at most about one third of your 50 steps exploring (about 16 steps). Use the remaining steps to implement and run the workspace tests with `pytest` or `python3 -m pytest`. Do not delegate to subagents. Reads outside the workspace are denied.
+Spend at most about one third of your 50 steps exploring (about 16 steps). Use the remaining steps to inspect and run the workspace tests with `pytest` or `python3 -m pytest`, using only the allowed read and test commands. Do not delegate to subagents. Reads outside the workspace are denied.
+
+Your final message must be exactly one ```python fenced code block containing the complete recreated module source, with no other text.
