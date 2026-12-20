@@ -96,7 +96,8 @@
           src = kindex;
 
           # The extraction-budget patch caps the existing-titles block in the extraction prompt and makes the extraction output budget configurable via llm.extract_max_tokens.
-          patches = [ ./patches/kindex-wrapper-provider-default.patch ./patches/kindex-extract-prompt-budget.patch ];
+          # The OpenAI-base-url patch lets the OpenAI provider honor the OPENAI_BASE_URL env var so non-api.openai.com endpoints (e.g. tower, oMLX) can be used.
+          patches = [ ./patches/kindex-wrapper-provider-default.patch ./patches/kindex-extract-prompt-budget.patch ./patches/kindex-openai-base-url.patch ];
 
           build-system = [ pkgs.python3Packages.hatchling ];
 
