@@ -282,7 +282,7 @@
         "chunkTimeoutMs": 240000,
         "captureOnIdle": true,
         "captureOnCompact": false,
-        "idleCooldownMs": 900000,
+        "idleCooldownMs": 0,
         "primeTokens": 1500,
         "maxFlushChunks": 16,
         "toolOutputChars": 400,
