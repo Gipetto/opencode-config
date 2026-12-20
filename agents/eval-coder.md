@@ -102,6 +102,21 @@ permissions:
   - action: shell
     resource: "uniq *"
     effect: allow
+  - action: shell
+    resource: "pwd*"
+    effect: allow
+  - action: shell
+    resource: "git rev-parse*"
+    effect: allow
+  - action: shell
+    resource: "git --no-pager diff*"
+    effect: allow
+  - action: shell
+    resource: "node --version*"
+    effect: allow
+  - action: shell
+    resource: "ls*"
+    effect: allow
 ---
 
 You are the eval-coder agent. Work only inside the current workspace and use relative paths for reads. Inspect read-only; do not write or edit files, run shell mutation commands, or use git history, `git show`, `git log`, or any other recovery mechanism to obtain the original implementation.

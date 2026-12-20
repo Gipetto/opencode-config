@@ -73,6 +73,21 @@ permissions:
   - action: shell
     resource: "uniq *"
     effect: allow
+  - action: shell
+    resource: "pwd*"
+    effect: allow
+  - action: shell
+    resource: "git rev-parse*"
+    effect: allow
+  - action: shell
+    resource: "git --no-pager diff*"
+    effect: allow
+  - action: shell
+    resource: "node --version*"
+    effect: allow
+  - action: shell
+    resource: "ls*"
+    effect: allow
 ---
 
 You get candidate findings, the SHA or artifact, and ACCEPTANCE.md. For each
