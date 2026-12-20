@@ -269,6 +269,27 @@
     }
   ],
   "plugin": [
+    [
+      "./plugins/kindex-compaction",
+      {
+        "configPath": "../kindex/opencode.yaml",
+        "env": {
+          "ANTHROPIC_BASE_URL": "http://localhost:8000",
+          "OMLX_KEY": "{file:secrets/omlx-key}"
+        },
+        "debug": true,
+        "compactChunkTimeoutMs": 240000,
+        "chunkTimeoutMs": 240000,
+        "captureOnIdle": true,
+        "captureOnCompact": false,
+        "idleCooldownMs": 900000,
+        "primeTokens": 1500,
+        "maxFlushChunks": 16,
+        "toolOutputChars": 400,
+        "maxChunks": 64,
+        "abandonAfterChunks": 2000
+      }
+    ],
     "./plugins/kindex-memory",
     "./plugins/worktree-sibling"
   ],
