@@ -57,6 +57,21 @@ permissions:
   - action: gitnexus_impact
     resource: "*"
     effect: allow
+  - action: shell
+    resource: "git branch --show-current*"
+    effect: allow
+  - action: shell
+    resource: "git ls-files *"
+    effect: allow
+  - action: shell
+    resource: "tail *"
+    effect: allow
+  - action: shell
+    resource: "sort *"
+    effect: allow
+  - action: shell
+    resource: "uniq *"
+    effect: allow
 ---
 
 ## Primer

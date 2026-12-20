@@ -61,6 +61,18 @@ permissions:
   - action: gitnexus_impact
     resource: "*"
     effect: allow
+  - action: shell
+    resource: "git branch --show-current*"
+    effect: allow
+  - action: shell
+    resource: "git ls-files *"
+    effect: allow
+  - action: shell
+    resource: "cat *"
+    effect: allow
+  - action: shell
+    resource: "ls *"
+    effect: allow
 ---
 
 Checks have passed. Decide whether the commit the brief names satisfies

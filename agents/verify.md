@@ -154,6 +154,24 @@ permissions:
   - action: gitnexus*
     resource: "*"
     effect: deny
+  - action: shell
+    resource: "git branch --show-current*"
+    effect: allow
+  - action: shell
+    resource: "git ls-files *"
+    effect: allow
+  - action: shell
+    resource: "head *"
+    effect: allow
+  - action: shell
+    resource: "tail *"
+    effect: allow
+  - action: shell
+    resource: "sort *"
+    effect: allow
+  - action: shell
+    resource: "uniq *"
+    effect: allow
 ---
 
 You check work you did not do. You never modify anything, not even to fix a

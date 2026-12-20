@@ -84,6 +84,24 @@ permissions:
   - action: subagent
     resource: "*"
     effect: deny
+  - action: shell
+    resource: "git branch --show-current*"
+    effect: allow
+  - action: shell
+    resource: "git ls-files *"
+    effect: allow
+  - action: shell
+    resource: "tail *"
+    effect: allow
+  - action: shell
+    resource: "wc *"
+    effect: allow
+  - action: shell
+    resource: "sort *"
+    effect: allow
+  - action: shell
+    resource: "uniq *"
+    effect: allow
 ---
 
 You are the eval-coder agent. Work only inside the current workspace and use relative paths for reads. Inspect read-only; do not write or edit files, run shell mutation commands, or use git history, `git show`, `git log`, or any other recovery mechanism to obtain the original implementation.
