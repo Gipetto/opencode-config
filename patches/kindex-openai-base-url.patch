@@ -5,7 +5,7 @@ diff --git a/src/kindex/llm.py b/src/kindex/llm.py
              # prompt cache, so the shared prefix is read, not processed again.
              payload["prompt_cache_key"] = cache_key
          def build(body: dict) -> urllib.request.Request:
-+            base_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
++            base_url = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
              return urllib.request.Request(
 -                "https://api.openai.com/v1/responses",
 +                f"{base_url}/responses",

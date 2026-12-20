@@ -120,6 +120,33 @@ class OpenAIBaseUrlTest(unittest.TestCase):
         request = self.captured[0]
         self.assertEqual(request.full_url, "https://api.openai.com/v1/responses")
 
+    def test_trailing_slash_normalized(self):
+        """AC1 trailing-slash normalization: OPENAI_BASE_URL with a trailing
+        slash still yields <base>/responses with exactly one slash.
+        Red when: .rstrip("/") is removed from the patch.
+        """
+        os.environ["OPENAI_BASE_URL"] = "http://127.0.0.1:9/v1/"
+        try:
+            self._create()
+        finally:
+            del os.environ["OPENAI_BASE_URL"]
+        request = self.captured[0]
+        self.assertEqual(request.full_url, "http://127.0.0.1:9/v1/responses")
+
+    def test_empty_env_var_uses_default(self):
+        """AC2 default-unchanged for empty env: OPENAI_BASE_URL="" must behave
+        as unset and keep https://api.openai.com/v1/responses.
+        EXPECTED RED against the current patch (empty string produces
+        "/responses") until the patch treats empty as unset.
+        """
+        os.environ["OPENAI_BASE_URL"] = ""
+        try:
+            self._create()
+        finally:
+            del os.environ["OPENAI_BASE_URL"]
+        request = self.captured[0]
+        self.assertEqual(request.full_url, "https://api.openai.com/v1/responses")
+
 
 if __name__ == "__main__":
     unittest.main()
