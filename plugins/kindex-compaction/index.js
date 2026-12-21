@@ -934,7 +934,10 @@ export default Plugin.define({
     await ctx.session.hook("compaction", async (event) => {
       const { messages } = opt.captureOnCompact
         ? await capture(event.sessionID, true, opt.interactiveLockWaitMs)
-        : await compactionSnapshot(event.sessionID)
+        : await compactionSnapshot(event.sessionID).catch((error) => {
+            console.error(stamp(), "compaction snapshot failed", event.sessionID, error)
+            return { messages: [] }
+          })
       const block = await contextBlock(conversationTopic(messages, fallbackTopic))
       if (block) event.system.push({ type: "text", text: `Durable project memory from Kindex:\n\n${block}` })
     })
