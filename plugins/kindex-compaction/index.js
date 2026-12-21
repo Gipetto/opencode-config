@@ -423,20 +423,21 @@ export const purgeJournal = async ({ store, sessionID, options, now = Date.now()
   return enqueue ? enqueue(sessionID, task) : task()
 }
 
-export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now(), lockWaitMs, persistOnly = false, quietCheck = null, passName = "machine" }) => {
+export const flushJournal = async ({ store, sessionID, messages, options, runKin, includeRecent = false, now = Date.now(), lockWaitMs, persistOnly = false, sideEffectFree = false, quietCheck = null, passName = "machine" }) => {
   // The compaction path is exempt from the quiet gate, whatever a caller passes:
   // it exists to save content before it leaves the context window, so yielding
   // there would lose captures rather than protect the machine.
   const gate = includeRecent ? null : quietCheck
   const journal = await store.read(sessionID)
-  const reset = resetAgedInflight(journal, options, now)
-  const abandoned = abandonChunks(journal, sessionID, options, now)
+  const sideEffectFreePersist = persistOnly && sideEffectFree
+  const reset = sideEffectFreePersist ? 0 : resetAgedInflight(journal, options, now)
+  const abandoned = sideEffectFreePersist ? 0 : abandonChunks(journal, sessionID, options, now)
   if (abandoned) await store.write(sessionID, journal)
   const existing = new Set(journal.messages.map((item) => item.key))
   const messagesBefore = journal.messages.length
   const source = latestBoundary(messages)
   const boundaryIds = new Set(source.map((message) => message.id))
-  const collected = collectTerminalBodies(journal, sessionID, boundaryIds)
+  const collected = sideEffectFreePersist ? 0 : collectTerminalBodies(journal, sessionID, boundaryIds)
   const candidates = includeRecent ? source : idleMessages(source, options.dropRecentTurns)
   for (const message of candidates) {
     const text = serializeMessage(message, options)
@@ -706,6 +707,44 @@ export default Plugin.define({
       queues.set(sessionID, current)
       return current.finally(() => { if (queues.get(sessionID) === current) queues.delete(sessionID) })
     }
+    const compactionPersists = new Map()
+    const trackCompactionPersist = (sessionID, promise) => {
+      const tracked = promise.catch((error) => {
+        console.error(stamp(), "compaction journal write failed", sessionID, error)
+      })
+      const pending = compactionPersists.get(sessionID) || new Set()
+      compactionPersists.set(sessionID, pending)
+      pending.add(tracked)
+      void tracked.then(() => {
+        pending.delete(tracked)
+        if (!pending.size && compactionPersists.get(sessionID) === pending) {
+          compactionPersists.delete(sessionID)
+        }
+      })
+      return tracked
+    }
+    const waitForCompactionPersists = async (sessionID) => {
+      while (true) {
+        const pending = sessionID
+          ? [...(compactionPersists.get(sessionID) || [])]
+          : [...compactionPersists.values()].flatMap((set) => [...set])
+        if (!pending.length) return
+        await Promise.allSettled(pending)
+      }
+    }
+    const scheduleCompactionPersist = (sessionID, snapshot) => {
+      const pending = Promise.resolve(snapshot).then((messages) => enqueue(sessionID, () =>
+        flushJournal({
+          store, sessionID, messages, options: opt, runKin: kinAttempt,
+          persistOnly: true, sideEffectFree: true, includeRecent: true,
+        })))
+      return trackCompactionPersist(sessionID, pending)
+    }
+    const compactionSnapshot = async (sessionID) => {
+      const snapshot = serialize(sessionID)
+      scheduleCompactionPersist(sessionID, snapshot)
+      return { messages: await snapshot }
+    }
     const capture = (sessionID, includeRecent, lockWaitMs, passName) => enqueue(sessionID, async () => {
       const messages = await serialize(sessionID)
       const result = await flushJournal({ store, sessionID, messages, options: opt, runKin: kinAttempt, includeRecent, lockWaitMs, quietCheck: machineQuiet, passName })
@@ -895,7 +934,7 @@ export default Plugin.define({
     await ctx.session.hook("compaction", async (event) => {
       const { messages } = opt.captureOnCompact
         ? await capture(event.sessionID, true, opt.interactiveLockWaitMs)
-        : { messages: await serialize(event.sessionID) }
+        : await compactionSnapshot(event.sessionID)
       const block = await contextBlock(conversationTopic(messages, fallbackTopic))
       if (block) event.system.push({ type: "text", text: `Durable project memory from Kindex:\n\n${block}` })
     })
@@ -927,6 +966,7 @@ export default Plugin.define({
             // session that stayed in runningTurns would hold the machine-wide
             // heartbeat for the full runningTurnMaxMs.
             endRunningTurn(sessionID)
+            await waitForCompactionPersists(sessionID)
             try {
               // A session deleted inside the cooldown would otherwise be dropped
               // by the pending set, so capture its recent turns before draining.
@@ -998,11 +1038,12 @@ export default Plugin.define({
     })().catch((error) => { if (!controller.signal.aborted) console.error(stamp(), "event subscription failed", error) })
     void sweepOnce({ ctx: { capture, signal: controller.signal, options: opt, location: ctx.location }, store })
       .catch((error) => { if (!controller.signal.aborted) console.error(stamp(), "startup sweep failed", error) })
-    return () => {
+    return async () => {
       disposed = true
       if (idleTimer) clearTimeout(idleTimer)
       if (runningTurnTimer) clearInterval(runningTurnTimer)
       controller.abort()
+      await waitForCompactionPersists()
     }
   },
 })

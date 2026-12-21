@@ -6486,3 +6486,304 @@ test("the log wait helper observes a late line and fails when none arrives", asy
   await assert.rejects(() => waitForLog([], /a-session-that-never-logs/, "A9"), /never logged/,
     "criterion A9: waitForLog must throw when the line never arrives, not return silently")
 })
+
+test("persist-on-compaction criterion 1: false mode journals the pre-compaction tail without capture", async () => {
+  // Regression: the false-mode hook currently only reads context and injects memory, so
+  // this is red until compaction schedules a pending journal snapshot. The falsifier is
+  // removing that scheduled write; the no-compact-hook assertion also forbids an inline
+  // capture being used to make the journal appear.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-persist-c1-state-"))
+  const directory = join(root, "persist-c1-proj")
+  const sessionID = "persist-c1-session"
+  const tail = "pre-compaction tail criterion 1"
+  const messages = [userMessage("u1", tail)]
+  const spawned = spawnRecorder()
+  let fixture
+  try {
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=persist-c1",
+      stateRoot, directory, workspaceID: "ws-persist-c1", sessionID, messages,
+      idleCooldownMs: 0, captureOnIdle: false,
+      extraOptions: { captureOnCompact: false },
+    })
+    await fixture.hooks.get("compaction")({ sessionID, system: [] })
+    const store = createJournalStore(stateRoot, directory)
+    const persisted = await waitFor(async () =>
+      (await store.read(sessionID)).messages.some((item) => item.source?.includes(tail)), 100, 5)
+    assert.equal(persisted, true, "criterion 1: compaction must persist the pre-compaction tail")
+    const item = (await store.read(sessionID)).messages.find((entry) => entry.source?.includes(tail))
+    assert.ok(item.chunks.length > 0, "criterion 1: the persisted tail must have journal chunks")
+    assert.ok(item.chunks.every((chunk) => chunk.state === "pending" && chunk.attempts === 0),
+      "criterion 1: compaction persistence must leave new chunks pending and unattempted")
+    assert.equal(compactHookCalls(spawned), 0,
+      "criterion 1: captureOnCompact=false must not invoke kin compact-hook")
+    assert.ok(spawned.some(({ args }) => args.includes("context")),
+      "criterion 2 keep-property: bounded kin context injection must still run")
+  } finally {
+    await fixture?.cleanup()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+test("persist-on-compaction criterion 2: false mode does not await an in-flight capture", async () => {
+  // Regression: if compaction joins the per-session queue or awaits an active compact-hook
+  // child, this hook call times out while the child is gated. The existing bounded context
+  // call must still complete; this is a keep-property test and may be green before the new
+  // persistence behavior is implemented.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-persist-c2-state-"))
+  const directory = join(root, "persist-c2-proj")
+  const sessionID = "persist-c2-session"
+  const messages = [userMessage("u1", "active capture criterion 2")]
+  let releaseKin
+  const kinGate = new Promise((resolve) => { releaseKin = resolve })
+  let markKinStarted
+  const kinStarted = new Promise((resolve) => { markKinStarted = resolve })
+  globalThis.Bun = {
+    spawn(args) {
+      if (args.includes("compact-hook")) {
+        markKinStarted()
+        return { stdout: readableStream(""), stderr: readableStream(""), exited: kinGate, kill() {} }
+      }
+      return { stdout: readableStream("context"), stderr: readableStream(""), exited: Promise.resolve(0), kill() {} }
+    },
+  }
+  let fixture
+  let hookCall
+  try {
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=persist-c2",
+      stateRoot, directory, workspaceID: "ws-persist-c2", sessionID, messages,
+      idleCooldownMs: 0, captureOnIdle: true,
+      extraOptions: { captureOnCompact: false, interactiveLockWaitMs: 100 },
+    })
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-persist-c2"))
+    await kinStarted
+    hookCall = fixture.hooks.get("compaction")({ sessionID, system: [] })
+    hookCall.catch(() => {})
+    const outcome = await Promise.race([
+      hookCall.then(() => "hook"),
+      sleep(1000).then(() => "timeout"),
+    ])
+    assert.equal(outcome, "hook",
+      "criterion 2: compaction must return while another session capture is still in flight")
+    assert.equal(compactHookCalls(fixture.spawned), 1,
+      "criterion 2 premise: the gated capture must actually have started")
+  } finally {
+    releaseKin(0)
+    hookCall?.catch(() => {})
+    await sleep(20)
+    await fixture?.cleanup()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+test("persist-on-compaction criterion 3: repeated compaction preserves existing journal state", async () => {
+  // Regression: a persist-only implementation that reuses the normal flush mutations will
+  // abandon the old pending chunk, reset the aged inflight chunk, and collect the terminal
+  // body/source. Red before implementation because no new tail is written; red after a naive
+  // implementation if any seeded item changes or the second compaction duplicates chunks.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-persist-c3-state-"))
+  const directory = join(root, "persist-c3-proj")
+  const sessionID = "persist-c3-session"
+  const spawned = spawnRecorder()
+  let fixture
+  try {
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=persist-c3",
+      stateRoot, directory, workspaceID: "ws-persist-c3", sessionID,
+      messages: [], idleCooldownMs: 0, captureOnIdle: false,
+      extraOptions: {
+        captureOnCompact: false, abandonAfterMs: 7 * DAY_MS,
+        abandonAfterChunks: 256, compactChunkTimeoutMs: 1000,
+      },
+    })
+    const store = createJournalStore(stateRoot, directory)
+    const now = Date.now()
+    await seedJournal(store, sessionID, [{
+      key: "old-pending-key", id: "old-pending", source: "old pending source", topic: "old",
+      chunks: [{ body: "old pending body", state: "pending", attempts: 1, nextAttemptAt: 0,
+        firstSeenAt: now - 8 * DAY_MS }],
+    }, {
+      key: "old-inflight-key", id: "old-inflight", source: "old inflight source", topic: "old",
+      chunks: [{ body: "old inflight body", state: "inflight", attempts: 1, nextAttemptAt: 0,
+        lastAttemptAt: now - 10 * DAY_MS, firstSeenAt: now - 10 * DAY_MS }],
+    }, {
+      key: "old-terminal-key", id: "old-terminal", source: "old terminal source", topic: "old",
+      chunks: [{ body: "old terminal body", state: "staged", attempts: 1, nextAttemptAt: 0 }],
+    }])
+    const before = await store.read(sessionID)
+    const tail = "new pre-compaction tail criterion 3"
+    fixture.ctx.session.context = async () => [userMessage("u-new", tail)]
+    const hook = fixture.hooks.get("compaction")
+    await hook({ sessionID, system: [] })
+    const firstPersisted = await waitFor(async () =>
+      (await store.read(sessionID)).messages.some((item) => item.source?.includes(tail)), 100, 5)
+    assert.equal(firstPersisted, true, "criterion 3 premise: the first compaction must persist a new tail")
+    const first = await store.read(sessionID)
+    const firstNew = first.messages.find((item) => item.source?.includes(tail))
+    const firstChunkCount = firstNew.chunks.length
+
+    await hook({ sessionID, system: [] })
+    await sleep(50)
+    const after = await store.read(sessionID)
+    const newItems = after.messages.filter((item) => item.source?.includes(tail))
+    assert.equal(newItems.length, 1, "criterion 3: repeated compaction duplicated the snapshot message")
+    assert.equal(newItems[0].chunks.length, firstChunkCount,
+      "criterion 3: repeated compaction duplicated chunks")
+    for (const item of before.messages) {
+      assert.deepEqual(after.messages.find((entry) => entry.key === item.key), item,
+        `criterion 3: existing ${item.id} chunk state, body, or source changed`)
+    }
+    assert.equal(compactHookCalls(spawned), 0,
+      "criterion 3: persistence-only compaction must not capture existing chunks")
+  } finally {
+    await fixture?.cleanup()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+test("persist-on-compaction criterion 4: persistence failure is logged without blocking context", async () => {
+  // Regression: an unhandled persistence rejection can prevent the compaction hook from
+  // reaching contextBlock. The invalid journal directory forces the persistence I/O path to
+  // fail while the sibling kin lock remains usable. Red before implementation because no
+  // persistence error is logged; the context assertion is the keep-property.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-persist-c4-state-"))
+  const directory = join(root, "persist-c4-proj")
+  const sessionID = "persist-c4-session"
+  const store = createJournalStore(stateRoot, directory)
+  await mkdir(dirname(store.dir), { recursive: true })
+  await writeFile(store.dir, "not a directory")
+  const spawned = spawnRecorder()
+  const lines = []
+  const oldError = console.error
+  const oldWarn = console.warn
+  console.error = (...args) => lines.push(args.join(" "))
+  console.warn = (...args) => lines.push(args.join(" "))
+  let fixture
+  try {
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=persist-c4",
+      stateRoot, directory, workspaceID: "ws-persist-c4", sessionID,
+      messages: [userMessage("u1", "context survives persistence failure")],
+      idleCooldownMs: 0, captureOnIdle: false,
+      extraOptions: { captureOnCompact: false },
+    })
+    const event = { sessionID, system: [] }
+    await fixture.hooks.get("compaction")(event)
+    const logged = await waitFor(() => lines.some((line) =>
+      line.includes(sessionID) && !line.includes("sweep skipped")), 100, 5)
+    assert.equal(logged, true, "criterion 4: persistence failure must be caught and logged")
+    assert.ok(event.system.some((part) => part.type === "text" &&
+      String(part.text).startsWith("Durable project memory from Kindex:")),
+    "criterion 4: a persistence failure must not prevent bounded context injection")
+    assert.equal(compactHookCalls(spawned), 0,
+      "criterion 4: a failed persistence write must not turn into a capture")
+  } finally {
+    await fixture?.cleanup()
+    console.error = oldError
+    console.warn = oldWarn
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+test("persist-on-compaction criterion 5: disposal does not cancel scheduled tail persistence", async () => {
+  // Regression: disposal while a compaction persistence task is queued behind an active
+  // capture must not remove the journal or cancel the pre-compaction tail. Red before
+  // implementation because the tail is never persisted; red if disposal deletes the seeded
+  // journal while the capture gate is still closed.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-persist-c5-state-"))
+  const directory = join(root, "persist-c5-proj")
+  const sessionID = "persist-c5-session"
+  let releaseKin
+  const kinGate = new Promise((resolve) => { releaseKin = resolve })
+  let markKinStarted
+  const kinStarted = new Promise((resolve) => { markKinStarted = resolve })
+  globalThis.Bun = {
+    spawn(args) {
+      if (args.includes("compact-hook")) {
+        markKinStarted()
+        return { stdout: readableStream(""), stderr: readableStream(""), exited: kinGate, kill() {} }
+      }
+      return { stdout: readableStream("context"), stderr: readableStream(""), exited: Promise.resolve(0), kill() {} }
+    },
+  }
+  let fixture
+  let hookCall
+  let cleanupDone = false
+  const dispose = async () => {
+    if (cleanupDone) return
+    cleanupDone = true
+    await fixture?.cleanup()
+  }
+  try {
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=persist-c5",
+      stateRoot, directory, workspaceID: "ws-persist-c5", sessionID,
+      messages: [userMessage("u-idle", "idle capture criterion 5")],
+      idleCooldownMs: 0, captureOnIdle: true,
+      extraOptions: { captureOnCompact: false, interactiveLockWaitMs: 100 },
+    })
+    const store = createJournalStore(stateRoot, directory)
+    await seedJournal(store, sessionID, [{
+      key: "sentinel-key", id: "sentinel", source: "sentinel source", topic: "sentinel",
+      chunks: [{ body: "sentinel body", state: "pending", attempts: 0,
+        nextAttemptAt: Date.now() + 3_600_000, firstSeenAt: Date.now() }],
+    }])
+    const journalFile = join(store.dir, `${createHash("sha256").update(sessionID).digest("hex")}.json`)
+    fixture.feed.push(idleEvent(sessionID, directory, "ws-persist-c5"))
+    await kinStarted
+    const tail = "pre-compaction tail criterion 5"
+    fixture.ctx.session.context = async () => [userMessage("u-tail", tail)]
+    hookCall = fixture.hooks.get("compaction")({ sessionID, system: [] })
+    hookCall.catch(() => {})
+    // Let the hook reach its persistence/context path while the capture remains gated.
+    await sleep(150)
+    await dispose()
+    await access(journalFile)
+    releaseKin(0)
+    await hookCall
+    const persisted = await waitFor(async () =>
+      (await store.read(sessionID)).messages.some((item) => item.source?.includes(tail)), 100, 5)
+    assert.equal(persisted, true,
+      "criterion 5: disposal must not cancel the scheduled pre-compaction tail write")
+    await access(journalFile)
+  } finally {
+    releaseKin(0)
+    hookCall?.catch(() => {})
+    await sleep(20)
+    await dispose()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
+test("persist-on-compaction criterion 6: true mode still captures inline", async () => {
+  // Keep-property: captureOnCompact=true must retain the existing inline compact-hook
+  // capture. Red if the true branch is changed to persist-only or disabled.
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-persist-c6-state-"))
+  const directory = join(root, "persist-c6-proj")
+  const sessionID = "persist-c6-session"
+  const spawned = spawnRecorder()
+  let fixture
+  try {
+    fixture = await idleCooldownFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=persist-c6",
+      stateRoot, directory, workspaceID: "ws-persist-c6", sessionID,
+      messages: [userMessage("u1", "inline capture criterion 6")],
+      idleCooldownMs: 0, captureOnIdle: false,
+      extraOptions: { captureOnCompact: true },
+    })
+    await fixture.hooks.get("compaction")({ sessionID, system: [] })
+    const captured = await waitFor(() => compactHookCalls(fixture.spawned) > 0, 100, 5)
+    assert.equal(captured, true, "criterion 6: captureOnCompact=true must still invoke compact-hook")
+    await waitForDrain(createJournalStore(stateRoot, directory), sessionID, "criterion 6 capture")
+  } finally {
+    await fixture?.cleanup()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
