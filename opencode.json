@@ -699,7 +699,8 @@
     }
   },
   "experimental": {
-    "subagent_depth": 1
+    "subagent_depth": 1,
+    "location_idle_timeout": false
   },
   "agent": {},
   "shell": "zsh"
