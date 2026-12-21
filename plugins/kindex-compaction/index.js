@@ -886,13 +886,20 @@ export default Plugin.define({
       clearInterval(runningTurnTimer)
       runningTurnTimer = null
     }
-    const contextBlock = async (topic) => {
+    const contextBlock = async (topic, nonblocking = false) => {
       const args = ["context", "--topic", topic, "--level", opt.contextLevel, "--tokens", String(opt.contextTokens), "--format", "raw"]
       if (opt.trustedOnly) args.push("--trusted-only")
       const runContext = () => run(opt.kinBin, kinArgs(args), null, opt.contextTimeoutMs, directory, opt.env)
       let result
       try {
-        result = await withBoundedKinLock(kinLockDir, runContext, opt.interactiveLockWaitMs)
+        if (nonblocking) {
+          // Deferred-capture compaction must not wait behind an in-flight capture.
+          // Read-only context may run unlocked, as withBoundedKinLock already permits.
+          const held = await tryKinFileLock(kinLockDir, runContext)
+          result = held === null ? await runContext() : held
+        } else {
+          result = await withBoundedKinLock(kinLockDir, runContext, opt.interactiveLockWaitMs)
+        }
       } catch (error) {
         // Context injection is best-effort; lock acquisition failure must not suppress it.
         note("kin context lock failed", error.message)
@@ -945,7 +952,7 @@ export default Plugin.define({
             console.error(stamp(), "compaction snapshot failed", event.sessionID, error)
             return { messages: [] }
           })
-      const block = await contextBlock(conversationTopic(messages, fallbackTopic))
+      const block = await contextBlock(conversationTopic(messages, fallbackTopic), !opt.captureOnCompact)
       if (block) event.system.push({ type: "text", text: `Durable project memory from Kindex:\n\n${block}` })
     })
 
