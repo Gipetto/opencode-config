@@ -889,8 +889,15 @@ export default Plugin.define({
     const contextBlock = async (topic) => {
       const args = ["context", "--topic", topic, "--level", opt.contextLevel, "--tokens", String(opt.contextTokens), "--format", "raw"]
       if (opt.trustedOnly) args.push("--trusted-only")
-      const result = await withBoundedKinLock(kinLockDir, () =>
-        run(opt.kinBin, kinArgs(args), null, opt.contextTimeoutMs, directory, opt.env), opt.interactiveLockWaitMs)
+      const runContext = () => run(opt.kinBin, kinArgs(args), null, opt.contextTimeoutMs, directory, opt.env)
+      let result
+      try {
+        result = await withBoundedKinLock(kinLockDir, runContext, opt.interactiveLockWaitMs)
+      } catch (error) {
+        // Context injection is best-effort; lock acquisition failure must not suppress it.
+        note("kin context lock failed", error.message)
+        result = await runContext()
+      }
       return result.status === "success" && result.stdout && !result.stdout.includes("No relevant context") ? result.stdout : ""
     }
     const eventMatchesLocation = async (event) => {
