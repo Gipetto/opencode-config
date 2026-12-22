@@ -247,6 +247,8 @@ test("AC5: no file outside tests/ references the removed model keys or the qwen4
   // mentions a removed key or the qwen4 profile.
   const PATTERNS = [
     ["Qwen3.8-27B-MLX-4bit", "removed key Qwen3.8-27B-MLX-4bit"],
+    // Do not let the base key match the previously removed 32k key.
+    [/Qwen3\.8-27B-MLX-6bit(?![A-Za-z0-9_-])/, "removed key Qwen3.8-27B-MLX-6bit"],
     ["Qwen3.8-27B-MLX-6bit-32k", "removed key Qwen3.8-27B-MLX-6bit-32k"],
     ["Qwen4-35B-A3B-oQ4e-mtp", "removed key Qwen4-35B-A3B-oQ4e-mtp"],
     ["Qwen4-35B-A3B-oQ8e-mtp", "removed key mlx-community/Qwen4-35B-A3B-oQ8e-mtp"],
