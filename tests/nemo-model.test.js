@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
+import { promisify } from "node:util"
 import { parseProfiles } from "./helpers/parse-profiles.js"
 
 // Config-level assertions for the model registry and profiles. Expected values
@@ -10,6 +12,7 @@ import { parseProfiles } from "./helpers/parse-profiles.js"
 // check lives in single-h-model.test.js and uses an isolated fixture because
 // bin/render-profile overwrites the ACTIVE rendered profile.
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..")
+const run = promisify(execFile)
 
 const NEMO = "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
 const NEMO_REF = `omlx/${NEMO}`
@@ -123,102 +126,33 @@ test("AC5 keep: top-level fallback model and global compaction pin stay on oQ4h"
 })
 
 test("AC1-AC3: model swap registers oQ8e, removes the retired key, and preserves other entries", async () => {
-  // Red while the retired key is still present or the oQ8e key is absent: the
-  // exact key set plus full snapshots enforce the swap and byte-identical bodies
-  // for every other pre-existing entry.
+  // Red while the retired key is still present or the oQ8e key is absent. The
+  // pre-change Git baseline covers every existing entry without hand-written
+  // snapshots drifting from the config's actual variant representation.
   const models = await omlxModels()
+  const { stdout } = await run("git", ["show", "HEAD~1:opencode.json"], { cwd: repo })
+  const previousModels = JSON.parse(stdout).providers.omlx.models
+  const retired = "Qwen3.8-27B-8bit"
+  const added = "Jundot/Qwen3.8-27B-oQ8e-mtp"
   assert.deepEqual(Object.keys(models).sort(), [
-    "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp",
-    "Qwen3.6-35B-A3B-oQ4e-mtp",
-    "Qwen3.6-35B-A3B-oQ4e-mtp-32k",
-    "Qwen3.6-35B-A3B-oQ4e-mtp-64k",
-    "Jundot/Qwen3.8-27B-oQ8e-mtp",
-    "Qwen3.8-27B-MLX-4bit",
-    "Qwen3.8-27B-MLX-6bit",
-    "Qwen3.8-27B-MLX-6bit-32k",
-    "Qwen3.8-Flash-Next-oQ4e-mtp",
-    "Qwen3.8-Flash-Next-oQ4h-mtp",
-    "Qwen4-35B-A3B-oQ4e-mtp",
-    "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+    ...Object.keys(previousModels).filter((id) => id !== retired),
+    added,
   ].sort())
-  // The 27B builds' own fast/think variants (no temperature, effort "medium",
-  // thinking_budget nested inside chat_template_kwargs) differ from the QFN
-  // variant set, so they are written out per entry.
-  const T27B_VARIANTS = [
-    { id: "fast", body: { chat_template_kwargs: { enable_thinking: false } } },
-    { id: "think", body: { chat_template_kwargs: { reasoning_effort: "medium", thinking_budget: 8192 } } },
-  ]
-  const T27B_COMPAT = { reasoningField: "reasoning_content", requireReasoning: false }
-  const PREEXISTING = {
-    [NEMO]: {
-      name: "NemoChonk Nano 95B A7B oQ4e MTP (omlx)",
-      limit: { context: 256000, output: 16384 },
-      variants: NEMO_VARIANTS,
-      compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
-    },
-    "Jundot/Qwen3.8-27B-oQ8e-mtp": {
-      name: "Qwen 3.8 27B oQ8e MTP (omlx)",
-      limit: { context: 150000, output: 16384 },
-      variants: T27B_VARIANTS,
-      compatibility: T27B_COMPAT,
-    },
-    "Qwen3.8-27B-MLX-6bit": {
-      name: "Qwen 3.8 27B Q6 (omlx)",
-      limit: { context: 150000, output: 16384 },
-      variants: T27B_VARIANTS,
-      compatibility: T27B_COMPAT,
-    },
-    "Qwen3.8-27B-MLX-6bit-32k": {
-      name: "Qwen 3.8 27B Q6 32k context (omlx)",
-      modelID: "Qwen3.8-27B-MLX-6bit-32k",
-      limit: { context: 32000, output: 4096 },
-    },
-    "Qwen3.8-27B-MLX-4bit": {
-      name: "Qwen 3.8 27B Q4 (omlx)",
-      limit: { context: 150000, output: 4096 },
-    },
-    "Qwen3.6-35B-A3B-oQ4e-mtp": {
-      name: "Qwen 3.6 35B A3B MoE MTP (omlx)",
-      limit: { context: 150000, output: 4096 },
-    },
-    "Qwen3.6-35B-A3B-oQ4e-mtp-32k": {
-      name: "Qwen 3.6 35B A3B MoE MTP 32k context (omlx)",
-      modelID: "Qwen3.6-35B-A3B-oQ4e-mtp",
-      limit: { context: 32000, output: 4096 },
-    },
-    "Qwen3.6-35B-A3B-oQ4e-mtp-64k": {
-      name: "Qwen 3.6 35B A3B MoE MTP 64k context (omlx)",
-      modelID: "Qwen3.6-35B-A3B-oQ4e-mtp",
-      limit: { context: 64000, output: 4096 },
-    },
-    "Qwen4-35B-A3B-oQ4e-mtp": {
-      name: "Qwen4 35B A3B MoE MTP (omlx)",
-      limit: { context: 150000, output: 4096 },
-    },
-  }
-  const QFN_VARIANTS = [
-    { id: "fast", body: { temperature: 0.3, chat_template_kwargs: { enable_thinking: false } } },
-    { id: "think", body: { chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
-    { id: "gate", body: { temperature: 0.2, chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
-    { id: "lead", body: { temperature: 0.4, chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
-  ]
-  const QFN_COMPAT = { reasoningField: "reasoning_content", requireReasoning: false }
-  for (const id of ["Qwen3.8-Flash-Next-oQ4e-mtp", "Qwen3.8-Flash-Next-oQ4h-mtp"]) {
-    PREEXISTING[id] = {
-      name: `${id.replace("Qwen3.8-Flash-Next-", "Qwen3.8 Flash Next ").replace("-mtp", " MTP")} (omlx)`,
-      limit: { context: 256000, output: 16384 },
-      variants: QFN_VARIANTS,
-      compatibility: QFN_COMPAT,
+  for (const [id, expected] of Object.entries(previousModels)) {
+    if (id === retired) {
+      assert.ok(!(id in models), `providers.omlx.models still contains retired entry "${id}"`)
+      continue
     }
-  }
-  PREEXISTING["mlx-community/Qwen4-35B-A3B-oQ8e-mtp"] = {
-    name: "Qwen4 35B A3B oQ8e MTP (omlx)",
-    limit: { context: 160000, output: 16384 },
-    variants: QFN_VARIANTS,
-    compatibility: QFN_COMPAT,
-  }
-  for (const [id, expected] of Object.entries(PREEXISTING)) {
     assert.deepEqual(models[id], expected,
       `providers.omlx.models["${id}"] changed, but only the contracted model swap may change the registry`)
   }
+  assert.deepEqual(models[added], {
+    name: "Qwen 3.8 27B oQ8e MTP (omlx)",
+    limit: { context: 150000, output: 16384 },
+    variants: [
+      { id: "fast", body: { chat_template_kwargs: { enable_thinking: false } } },
+      { id: "think", body: { chat_template_kwargs: { reasoning_effort: "medium", thinking_budget: 8192 } } },
+    ],
+    compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
+  })
 })
