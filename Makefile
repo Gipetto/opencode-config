@@ -1,4 +1,4 @@
-.PHONY: init install check update personal-skills render test capture-stats
+.PHONY: init install check update personal-skills render test test-embeddings capture-stats
 
 PROFILE ?= single-h
 
@@ -14,7 +14,10 @@ check:
 test:                      # run the repo's node:test suites
 	# both flags mandatory, not tuning: without --test-force-exit the suite never
 	# exits; --test-timeout bounds a hung test to 3m instead of hanging the job
-	node --test --test-timeout=180000 --test-force-exit tests/*.test.js
+	node --test --test-timeout=180000 --test-force-exit $(filter-out tests/kindex-embeddings-local.test.js,$(wildcard tests/*.test.js))
+
+test-embeddings:            # opt in: migration-phase embedding tests on a nix-enabled machine
+	KINDEX_MIGRATION_POST=1 node --test tests/kindex-embeddings-local.test.js
 
 capture-stats:             # report observed kindex capture durations from the plugin journals
 	bin/capture-stats
