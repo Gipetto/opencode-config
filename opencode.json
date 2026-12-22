@@ -305,8 +305,8 @@
         "apiKey": "{file:secrets/omlx-api-key}"
       },
       "models": {
-        "Qwen3.8-27B-8bit": {
-          "name": "Qwen 3.8 27B Q8 (omlx)",
+        "Jundot/Qwen3.8-27B-oQ8e-mtp": {
+          "name": "Qwen 3.8 27B oQ8e MTP (omlx)",
           "limit": {
             "context": 150000,
             "output": 16384

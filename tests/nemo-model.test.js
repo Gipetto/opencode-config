@@ -5,13 +5,10 @@ import { fileURLToPath } from "node:url"
 import { test } from "node:test"
 import { parseProfiles } from "./helpers/parse-profiles.js"
 
-// Config-level assertions for registering the NemoChonk model in opencode.json
-// and the `nemo` profile in profiles.yaml (ACCEPTANCE.md AC1-AC3 plus the
-// opencode.json halves of AC5). Like single-h-model.test.js, these assert
-// against literal expected values transcribed from ACCEPTANCE.md, never read
-// back from the config. bin/render-profile is the provider/model#variant
-// validator and must NOT be invoked from a test (it overwrites the ACTIVE
-// rendered profile).
+// Config-level assertions for the model registry and profiles. Expected values
+// are literal contract values, not read back from the config. The AC5 render
+// check lives in single-h-model.test.js and uses an isolated fixture because
+// bin/render-profile overwrites the ACTIVE rendered profile.
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..")
 
 const NEMO = "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
@@ -125,17 +122,17 @@ test("AC5 keep: top-level fallback model and global compaction pin stay on oQ4h"
     "opencode.json's global compaction pin is no longer oQ4h#fast")
 })
 
-test("AC5 keep: every other providers.omlx.models entry is unchanged", async () => {
-  // Red if writing the NemoChonk entry edits or deletes any other model: the
-  // exact key set (NemoChonk added, nothing else) plus a byte-identical body for
-  // each pre-existing entry, snapshotted from the config before the change.
+test("AC1-AC3: model swap registers oQ8e, removes the retired key, and preserves other entries", async () => {
+  // Red while the retired key is still present or the oQ8e key is absent: the
+  // exact key set plus full snapshots enforce the swap and byte-identical bodies
+  // for every other pre-existing entry.
   const models = await omlxModels()
   assert.deepEqual(Object.keys(models).sort(), [
     "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp",
     "Qwen3.6-35B-A3B-oQ4e-mtp",
     "Qwen3.6-35B-A3B-oQ4e-mtp-32k",
     "Qwen3.6-35B-A3B-oQ4e-mtp-64k",
-    "Qwen3.8-27B-8bit",
+    "Jundot/Qwen3.8-27B-oQ8e-mtp",
     "Qwen3.8-27B-MLX-4bit",
     "Qwen3.8-27B-MLX-6bit",
     "Qwen3.8-27B-MLX-6bit-32k",
@@ -153,8 +150,14 @@ test("AC5 keep: every other providers.omlx.models entry is unchanged", async () 
   ]
   const T27B_COMPAT = { reasoningField: "reasoning_content", requireReasoning: false }
   const PREEXISTING = {
-    "Qwen3.8-27B-8bit": {
-      name: "Qwen 3.8 27B Q8 (omlx)",
+    [NEMO]: {
+      name: "NemoChonk Nano 95B A7B oQ4e MTP (omlx)",
+      limit: { context: 256000, output: 16384 },
+      variants: NEMO_VARIANTS,
+      compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
+    },
+    "Jundot/Qwen3.8-27B-oQ8e-mtp": {
+      name: "Qwen 3.8 27B oQ8e MTP (omlx)",
       limit: { context: 150000, output: 16384 },
       variants: T27B_VARIANTS,
       compatibility: T27B_COMPAT,
@@ -216,6 +219,6 @@ test("AC5 keep: every other providers.omlx.models entry is unchanged", async () 
   }
   for (const [id, expected] of Object.entries(PREEXISTING)) {
     assert.deepEqual(models[id], expected,
-      `providers.omlx.models["${id}"] changed, but only the NemoChonk entry may be added`)
+      `providers.omlx.models["${id}"] changed, but only the contracted model swap may change the registry`)
   }
 })

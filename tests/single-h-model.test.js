@@ -1,22 +1,28 @@
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
+import { execFile } from "node:child_process"
+import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
+import { promisify } from "node:util"
 import { parseProfiles } from "./helpers/parse-profiles.js"
 
 // Config-level assertions for making oQ4h the primary model: the `single` ->
 // `single-e` rename with an explicit oQ4e `model:` line, the default-profile
 // switch to `single-h`, and moving opencode.json's top-level fallback default
-// to oQ4h. The provider/model#variant existence check is owned by
-// bin/render-profile and is deliberately NOT re-implemented here (and must not
-// be invoked from a test: it overwrites the ACTIVE rendered profile). These
-// tests cover only what that validator does not: the exact set of profile
-// names, each profile's model refs and variant suffixes, the two
-// default-profile declarations agreeing, the fallback default model, the global
-// pin on the built-in compaction agent, and the other profiles' explicit
-// compaction overrides.
+// to oQ4h. bin/render-profile owns provider/model#variant existence validation. The
+// config-level tests below do not invoke it; the AC5 test uses an isolated
+// temporary copy so rendering cannot overwrite the ACTIVE rendered profile.
+// These tests cover the exact set of profile names, each profile's model refs
+// and variant suffixes, the two default-profile declarations agreeing, the
+// fallback default model, the global pin on the built-in compaction agent, and
+// the other profiles' explicit compaction overrides.
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..")
+const run = promisify(execFile)
+const tempRoot = join(process.env.TMPDIR || tmpdir(), "opencode")
+const SPLIT_OQ8E = "omlx/Jundot/Qwen3.8-27B-oQ8e-mtp"
+const SPLIT_OQ8E_REF = `${SPLIT_OQ8E}#fast`
 
 const OLD = "Qwen3.8-Flash-Next-oQ3h-mtp"
 const NEW = "Qwen3.8-Flash-Next-oQ4h-mtp"
@@ -80,8 +86,8 @@ const SPLIT_AGENTS = {
   proportionality: `${OQ4E}#gate`,
   implement: `${OQ4E}#fast`,
   test: `${OQ4E}#fast`,
-  scout: "omlx/Qwen3.8-27B-8bit#fast",
-  verify: "omlx/Qwen3.8-27B-8bit#fast",
+  scout: SPLIT_OQ8E_REF,
+  verify: SPLIT_OQ8E_REF,
 }
 // Expected qwen4 refs: criterion 8 says untouched, so this is the pre-change
 // ground truth, including its oQ8e compaction override.
@@ -187,7 +193,7 @@ test("keep: only single/single-e changed; no oQ4h leaks outside single-h", () =>
   // deliberately assigns the 27B build to some agents alongside oQ4e.
   const others = {
     "single-e": [OQ4E],
-    split: ["omlx/Qwen3.8-27B-8bit", OQ4E],
+    split: [SPLIT_OQ8E, OQ4E],
     qwen4: [QWEN4],
   }
   // The rename must not leak outside single-h: no other profile may gain a
@@ -204,5 +210,30 @@ test("keep: only single/single-e changed; no oQ4h leaks outside single-h", () =>
       assert.ok(allowed.some((model) => ref.startsWith(`${model}#`) || ref === model),
         `profile ${name} references ${ref}, expected only ${allowed.join(" or ")}`)
     }
+  }
+})
+
+test("AC5: PROFILE=split ./bin/render-profile renders scout and verify on the oQ8e fast variant", async () => {
+  await mkdir(tempRoot, { recursive: true })
+  const fixture = await mkdtemp(join(tempRoot, "render-profile-"))
+  try {
+    await mkdir(join(fixture, "bin"), { recursive: true })
+    await Promise.all([
+      copyFile(join(repo, "bin/render-profile"), join(fixture, "bin/render-profile")),
+      copyFile(join(repo, "profiles.yaml"), join(fixture, "profiles.yaml")),
+      copyFile(join(repo, "opencode.json"), join(fixture, "opencode.json")),
+      cp(join(repo, "agents"), join(fixture, "agents"), { recursive: true }),
+    ])
+    await chmod(join(fixture, "bin/render-profile"), 0o755)
+    // A resolved execFile promise is the exit-0 assertion; a nonzero exit rejects.
+    await run("./bin/render-profile", [], {
+      cwd: fixture,
+      env: { ...process.env, PROFILE: "split" },
+    })
+    const rendered = JSON.parse(await readFile(join(fixture, "opencode.profile.local.json"), "utf8"))
+    assert.equal(rendered.agents.scout.model, SPLIT_OQ8E_REF)
+    assert.equal(rendered.agents.verify.model, SPLIT_OQ8E_REF)
+  } finally {
+    await rm(fixture, { recursive: true, force: true })
   }
 })
