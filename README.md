@@ -15,13 +15,16 @@ it. Reports and PRs say so instead of claiming independent verification.
 
 ## Models
 
-The `omlx` provider (OpenAI-compatible, local) defines Qwen 3.8 and Qwen 3.6
-MLX variants at 4/6/8-bit quantizations, 32k–150k context. The primary model
-is `omlx/Qwen3.8-Flash-Next-oQ4h-mtp`; `single-h` and `single-e` are the two
-single-model profiles, for oQ4h and oQ4e respectively. `opencode.json`'s
-top-level `model` is the fallback used when a profile sets no `model:` key.
-`default_agent` is `orchestrator` and `subagent_depth` is 1, so subagents do
-not spawn further subagents.
+The `omlx` provider (OpenAI-compatible, local) defines the Qwen 3.8
+Flash-Next models (oQ4e and oQ4h, 256k context), the Qwen 3.6 35B A3B MoE
+(oQ4e, 150k context with 32k/64k variants), the Jundot Qwen 3.8 27B oQ8e MTP
+(150k context), and NemoChonk Nano 95B A7B Preview. The primary model is
+`omlx/Qwen3.8-Flash-Next-oQ4h-mtp`; `single-h` and `single-e` are single-model
+profiles for oQ4h and oQ4e, `nemo` is a single-model profile for NemoChonk,
+and `split` uses oQ4e for most agents with the 27B oQ8e for scout/verify.
+`opencode.json`'s top-level `model` is the fallback used when a profile sets
+no `model:` key. `default_agent` is `orchestrator` and `subagent_depth` is 1,
+so subagents do not spawn further subagents.
 
 `profiles.yaml` maps agents to models per profile. `PROFILE=split make render`
 writes the gitignored `opencode.profile.local.json` and reloads the server;
@@ -46,6 +49,8 @@ moves all of them to NemoChonk Nano 95B.
 | review | subagent | Final gate: traces the committed SHA against ACCEPTANCE.md; STALE, INCOMPLETE, FAIL, HUMAN_REVIEW_REQUIRED (critical), or PASS. | 35 | edit/write deny; bash read-only allowlist (git diff/show/log/status, grep, rg, head, tail, wc, sort, uniq) |
 | critic | subagent | Adversarial reviewer for plans and clean critical results; can apply a persona skill. Temperature from the server default for varied samples. | 20 | edit deny; bash `sim`, read-only git, rg |
 | refute | subagent | Tries to disprove each review or critic finding in a fresh context; only survivors go back to implement. | 20 | edit deny; bash read-only git, rg |
+| eval-coder | subagent | Recreates a deliberately deleted factory module in an isolated evaluation workspace so the hidden tests pass. | 50 | edit/write/patch deny by default; allowed in ./** and /Users/shawn/Projects/model-eval/workspaces/**; shell limited to pytest/rg/grep/ls/cat/head/tail/wc/sort/uniq/pwd and read-only git; no subagents |
+| wt-cleanup | subagent | Weekly worktree cleanup: removes merged/closed worktrees safely via Worktrunk, reports the rest. | 60 | edit deny; shell allowlist (wt, ls, jq, gh pr/repo view, read-only git) with push/branch-delete/reset/checkout/switch/pull/fetch/merge/rebase/rm denied |
 
 ## Workflow
 
@@ -134,9 +139,12 @@ under `agents.verify.permissions`, which merges with the global rules in
 
 ## Skills
 
-Available skills: gitnexus-exploring, gitnexus-impact-analysis,
-gitnexus-debugging, gitnexus-refactoring, gitnexus-pr-review, gitnexus-cli,
-gitnexus-guide, rebase, merge, worktree, and open-pr.
+Available skills: commit, common-footguns, deps-refresh, github-gh,
+gitnexus-cli, gitnexus-debugging, gitnexus-exploring, gitnexus-guide,
+gitnexus-impact-analysis, gitnexus-pr-review, gitnexus-refactoring, html-to-pdf,
+kindex-candidate-acceptance, merge, omlx-gist-sync, open-pr,
+postgres-schema-first, pr-description-what-why, rebase, safari-safaridriver,
+security-audit, sentry-mcp-usage, worker-brief, and worktree.
 
 Persona review skills (ask-jeremy, ask-devon, ask-shawn) are personal and live
 in private repositories, so this public repo never tracks them. List their
