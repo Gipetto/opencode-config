@@ -892,6 +892,7 @@ export default Plugin.define({
           result = await withBoundedKinLock(kinLockDir, runContext, opt.interactiveLockWaitMs)
         }
       } catch (error) {
+        if (!nonblocking) throw error
         // Context injection is best-effort; lock acquisition failure must not suppress it.
         note("kin context lock failed", error.message)
         result = await runContext()
