@@ -723,15 +723,6 @@ export default Plugin.define({
       })
       return tracked
     }
-    const waitForCompactionPersists = async (sessionID) => {
-      while (true) {
-        const pending = sessionID
-          ? [...(compactionPersists.get(sessionID) || [])]
-          : [...compactionPersists.values()].flatMap((set) => [...set])
-        if (!pending.length) return
-        await Promise.allSettled(pending)
-      }
-    }
     const scheduleCompactionPersist = (sessionID, snapshot) => {
       const pending = Promise.resolve(snapshot).then((messages) => enqueue(sessionID, () =>
         flushJournal({
@@ -983,7 +974,6 @@ export default Plugin.define({
             // session that stayed in runningTurns would hold the machine-wide
             // heartbeat for the full runningTurnMaxMs.
             endRunningTurn(sessionID)
-            await waitForCompactionPersists(sessionID)
             try {
               // A session deleted inside the cooldown would otherwise be dropped
               // by the pending set, so capture its recent turns before draining.
@@ -1055,12 +1045,11 @@ export default Plugin.define({
     })().catch((error) => { if (!controller.signal.aborted) console.error(stamp(), "event subscription failed", error) })
     void sweepOnce({ ctx: { capture, signal: controller.signal, options: opt, location: ctx.location }, store })
       .catch((error) => { if (!controller.signal.aborted) console.error(stamp(), "startup sweep failed", error) })
-    return async () => {
+    return () => {
       disposed = true
       if (idleTimer) clearTimeout(idleTimer)
       if (runningTurnTimer) clearInterval(runningTurnTimer)
       controller.abort()
-      await waitForCompactionPersists()
     }
   },
 })
