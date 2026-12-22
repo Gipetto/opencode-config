@@ -234,6 +234,10 @@ def command_reset(args):
                 "Stop kindex, then run again."
             )
 
+        # Re-read the schema under the exclusive lock so a concurrent
+        # CREATE TABLE between the initial scan and the lock cannot leave
+        # a derived vector table undropped.
+        tables = table_names(conn)
         derived = [name for name in DERIVED_TABLES if name in tables]
         if not derived:
             print(f"kin-embed: {path} has none of the vector tables; nothing to drop")
