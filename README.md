@@ -29,8 +29,8 @@ writes the gitignored `opencode.profile.local.json` and reloads the server;
 applied after it, so a `model:` line there wins over the profile; the agent
 files keep theirs commented out. Without the rendered file, every agent runs
 the default `model` with no variant, so render `single-h` at minimum. A profile can also
-set the default `model` and built-in agents such as `compaction`; `qwen4`
-moves all of them to Qwen4 35B.
+set the default `model` and built-in agents such as `compaction`; `nemo`
+moves all of them to NemoChonk Nano 95B.
 
 ## Agent roster
 

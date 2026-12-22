@@ -49,21 +49,6 @@ profiles:
       scout: omlx/Jundot/Qwen3.8-27B-oQ8e-mtp#fast
       verify: omlx/Jundot/Qwen3.8-27B-oQ8e-mtp#fast
 
-  qwen4:
-    model: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp
-    agents:
-      compaction: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
-      orchestrator: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#lead
-      plan: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#think
-      critic: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#think
-      review: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#think
-      refute: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#gate
-      proportionality: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#gate
-      implement: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
-      test: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
-      scout: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
-      verify: omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp#fast
-
   nemo:
     model: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp
     agents:

@@ -365,21 +365,6 @@
             "requireReasoning": false
           }
         },
-        "Qwen3.8-27B-MLX-6bit-32k": {
-          "name": "Qwen 3.8 27B Q6 32k context (omlx)",
-          "modelID": "Qwen3.8-27B-MLX-6bit-32k",
-          "limit": {
-            "context": 32000,
-            "output": 4096
-          }
-        },
-        "Qwen3.8-27B-MLX-4bit": {
-          "name": "Qwen 3.8 27B Q4 (omlx)",
-          "limit": {
-            "context": 150000,
-            "output": 4096
-          }
-        },
         "Qwen3.6-35B-A3B-oQ4e-mtp": {
           "name": "Qwen 3.6 35B A3B MoE MTP (omlx)",
           "limit": {
@@ -400,13 +385,6 @@
           "modelID": "Qwen3.6-35B-A3B-oQ4e-mtp",
           "limit": {
             "context": 64000,
-            "output": 4096
-          }
-        },
-        "Qwen4-35B-A3B-oQ4e-mtp": {
-          "name": "Qwen4 35B A3B MoE MTP (omlx)",
-          "limit": {
-            "context": 150000,
             "output": 4096
           }
         },
@@ -553,57 +531,6 @@
                 "temperature": 0.4,
                 "chat_template_kwargs": {
                   "reasoning_effort": "high"
-                },
-                "thinking_budget": 8192
-              }
-            }
-          ],
-          "compatibility": {
-            "reasoningField": "reasoning_content",
-            "requireReasoning": false
-          }
-        },
-        "mlx-community/Qwen4-35B-A3B-oQ8e-mtp": {
-          "name": "Qwen4 35B A3B oQ8e MTP (omlx)",
-          "limit": {
-            "context": 160000,
-            "output": 16384
-          },
-          "variants": [
-            {
-              "id": "fast",
-              "body": {
-                "temperature": 0.3,
-                "chat_template_kwargs": {
-                  "enable_thinking": false
-                }
-              }
-            },
-            {
-              "id": "think",
-              "body": {
-                "chat_template_kwargs": {
-                  "reasoning_effort": "xhigh"
-                },
-                "thinking_budget": 8192
-              }
-            },
-            {
-              "id": "gate",
-              "body": {
-                "temperature": 0.2,
-                "chat_template_kwargs": {
-                  "reasoning_effort": "xhigh"
-                },
-                "thinking_budget": 8192
-              }
-            },
-            {
-              "id": "lead",
-              "body": {
-                "temperature": 0.4,
-                "chat_template_kwargs": {
-                  "reasoning_effort": "xhigh"
                 },
                 "thinking_budget": 8192
               }

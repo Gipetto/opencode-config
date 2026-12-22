@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises"
+import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -12,7 +12,7 @@ import { parseProfiles } from "./helpers/parse-profiles.js"
 // `single-e` rename with an explicit oQ4e `model:` line, the default-profile
 // switch to `single-h`, and moving opencode.json's top-level fallback default
 // to oQ4h. bin/render-profile owns provider/model#variant existence validation. The
-// config-level tests below do not invoke it; the AC5 test uses an isolated
+// config-level tests below do not invoke it; the AC4 test uses an isolated
 // temporary copy so rendering cannot overwrite the ACTIVE rendered profile.
 // These tests cover the exact set of profile names, each profile's model refs
 // and variant suffixes, the two default-profile declarations agreeing, the
@@ -89,28 +89,14 @@ const SPLIT_AGENTS = {
   scout: SPLIT_OQ8E_REF,
   verify: SPLIT_OQ8E_REF,
 }
-// Expected qwen4 refs: criterion 8 says untouched, so this is the pre-change
-// ground truth, including its oQ8e compaction override.
-const QWEN4 = "omlx/mlx-community/Qwen4-35B-A3B-oQ8e-mtp"
-const QWEN4_REFS = {
-  "(model)": QWEN4,
-  compaction: `${QWEN4}#fast`,
-  orchestrator: `${QWEN4}#lead`,
-  plan: `${QWEN4}#think`,
-  critic: `${QWEN4}#think`,
-  review: `${QWEN4}#think`,
-  refute: `${QWEN4}#gate`,
-  proportionality: `${QWEN4}#gate`,
-  implement: `${QWEN4}#fast`,
-  test: `${QWEN4}#fast`,
-  scout: `${QWEN4}#fast`,
-  verify: `${QWEN4}#fast`,
-}
 
-test("criterion 1: profiles.yaml defines exactly nemo, qwen4, single-e, single-h, split", () => {
+test("criterion 1: profiles.yaml defines exactly nemo, single-e, single-h, split", () => {
+  // Red while the qwen4 profile still exists: the current change removes it
+  // (AC3), so the exact profile set is the four remaining profiles.
   const profiles = parseProfiles(repo)
-  assert.deepEqual(Object.keys(profiles).sort(), ["nemo", "qwen4", "single-e", "single-h", "split"])
+  assert.deepEqual(Object.keys(profiles).sort(), ["nemo", "single-e", "single-h", "split"])
   assert.equal(profiles.single, undefined, "a profile named `single` still exists")
+  assert.equal(profiles.qwen4, undefined, "the qwen4 profile still exists")
 })
 
 test("criterion 2: single-e sets an explicit oQ4e model plus the former single profile's 10 agent refs, suffixes unchanged", () => {
@@ -183,8 +169,10 @@ test("criterion 7: split states an explicit oQ4e model and compaction, its 10 ag
   assert.deepEqual(agents, SPLIT_AGENTS)
 })
 
-test("criterion 8: qwen4 is untouched", () => {
-  assert.deepEqual(parseProfiles(repo).qwen4, QWEN4_REFS)
+test("AC3: the qwen4 profile is removed from profiles.yaml", () => {
+  // Red while profiles.yaml still defines qwen4 (it is pinned entirely to the
+  // removed mlx-community/Qwen4-35B-A3B-oQ8e-mtp model).
+  assert.equal(parseProfiles(repo).qwen4, undefined, "profiles.yaml still has a qwen4 profile")
 })
 
 test("keep: only single/single-e changed; no oQ4h leaks outside single-h", () => {
@@ -194,7 +182,6 @@ test("keep: only single/single-e changed; no oQ4h leaks outside single-h", () =>
   const others = {
     "single-e": [OQ4E],
     split: [SPLIT_OQ8E, OQ4E],
-    qwen4: [QWEN4],
   }
   // The rename must not leak outside single-h: no other profile may gain a
   // reference to the h-model.
@@ -213,7 +200,12 @@ test("keep: only single/single-e changed; no oQ4h leaks outside single-h", () =>
   }
 })
 
-test("AC5: PROFILE=split ./bin/render-profile renders scout and verify on the oQ8e fast variant", async () => {
+test("AC4: PROFILE=<name> ./bin/render-profile exits 0 for each remaining profile", async () => {
+  // Keep-property: these profiles reference only models that stay in the
+  // registry, so rendering exits 0 both before and after the stale-model
+  // removal. Red after the removal if any remaining profile dangles a ref to a
+  // removed model. Runs in an isolated fixture because bin/render-profile
+  // overwrites the ACTIVE rendered profile.
   const activeProfile = join(repo, "opencode.profile.local.json")
   const activeProfileBefore = await readFile(activeProfile, "utf8")
   await mkdir(tempRoot, { recursive: true })
@@ -228,16 +220,56 @@ test("AC5: PROFILE=split ./bin/render-profile renders scout and verify on the oQ
     ])
     await chmod(join(fixture, "bin/render-profile"), 0o755)
     // A resolved execFile promise is the exit-0 assertion; a nonzero exit rejects.
-    await run("./bin/render-profile", [], {
-      cwd: fixture,
-      env: { ...process.env, PROFILE: "split" },
-    })
-    const rendered = JSON.parse(await readFile(join(fixture, "opencode.profile.local.json"), "utf8"))
-    assert.equal(rendered.agents.scout.model, SPLIT_OQ8E_REF)
-    assert.equal(rendered.agents.verify.model, SPLIT_OQ8E_REF)
+    for (const profile of ["single-e", "single-h", "split", "nemo"]) {
+      await run("./bin/render-profile", [], {
+        cwd: fixture,
+        env: { ...process.env, PROFILE: profile },
+      })
+      if (profile === "split") {
+        const rendered = JSON.parse(await readFile(join(fixture, "opencode.profile.local.json"), "utf8"))
+        assert.equal(rendered.agents.scout.model, SPLIT_OQ8E_REF)
+        assert.equal(rendered.agents.verify.model, SPLIT_OQ8E_REF)
+      }
+    }
     assert.equal(await readFile(activeProfile, "utf8"), activeProfileBefore,
       "rendering the fixture changed the active opencode.profile.local.json")
   } finally {
     await rm(fixture, { recursive: true, force: true })
   }
+})
+
+test("AC5: no file outside tests/ references the removed model keys or the qwen4 profile", async () => {
+  // Walks the working tree as text. Skips .git (history), tests/ (absence
+  // assertions and pre-removal snapshot literals are intentional there),
+  // node_modules and secrets (not repo source), ACCEPTANCE.md (git-excluded
+  // working artifact that quotes the criteria), and symlinks. Red while any
+  // repo file — currently the Makefile render comment and README.md — still
+  // mentions a removed key or the qwen4 profile.
+  const PATTERNS = [
+    ["Qwen3.8-27B-MLX-4bit", "removed key Qwen3.8-27B-MLX-4bit"],
+    ["Qwen3.8-27B-MLX-6bit-32k", "removed key Qwen3.8-27B-MLX-6bit-32k"],
+    ["Qwen4-35B-A3B-oQ4e-mtp", "removed key Qwen4-35B-A3B-oQ4e-mtp"],
+    ["Qwen4-35B-A3B-oQ8e-mtp", "removed key mlx-community/Qwen4-35B-A3B-oQ8e-mtp"],
+    [/qwen4/i, "qwen4 profile"],
+  ]
+  const SKIP_DIRS = new Set([".git", "tests", "node_modules", "secrets"])
+  const SKIP_FILES = new Set(["ACCEPTANCE.md"])
+  const hits = []
+  const walk = async (dir) => {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (!SKIP_DIRS.has(entry.name)) await walk(path)
+      } else if (entry.isFile() && !SKIP_FILES.has(entry.name)) {
+        const text = await readFile(path, "utf8")
+        for (const [pattern, label] of PATTERNS) {
+          const found = typeof pattern === "string" ? text.includes(pattern) : pattern.test(text)
+          if (found) hits.push(`${path}: ${label}`)
+        }
+      }
+    }
+  }
+  await walk(repo)
+  assert.deepEqual(hits, [])
 })

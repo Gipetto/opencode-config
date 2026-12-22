@@ -6,7 +6,7 @@ import { test } from "node:test"
 import { parseProfiles } from "./helpers/parse-profiles.js"
 
 // Config-level assertions for the model registry and profiles. Expected values
-// are literal contract values, not read back from the config. The AC5 render
+// are literal contract values, not read back from the config. The AC4 render
 // check lives in single-h-model.test.js and uses an isolated fixture because
 // bin/render-profile overwrites the ACTIVE rendered profile.
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..")
@@ -15,11 +15,15 @@ const NEMO = "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
 const NEMO_REF = `omlx/${NEMO}`
 const PRIMARY = "Qwen3.8-Flash-Next-oQ4h-mtp"
 
-// Fixed pre-swap registry snapshot from 178c071c92. Keep these as literals:
-// deriving the baseline from a Git ref makes the test depend on commit position.
-const PRE_SWAP_MODELS = {
-  "Qwen3.8-27B-8bit": {
-    name: "Qwen 3.8 27B Q8 (omlx)",
+// Fixed pre-removal registry snapshot from commit 6eb4d80860 (which includes
+// the Jundot/Qwen3.8-27B-oQ8e-mtp swap). Keep these as literals: deriving the
+// baseline from a Git ref makes the test depend on commit position. The four
+// stale keys removed by the current change stay in the snapshot as inert data
+// (faithful to the pre-removal registry) but are excluded from preservation
+// assertions and asserted absent instead.
+const PRE_REMOVAL_MODELS = {
+  "Jundot/Qwen3.8-27B-oQ8e-mtp": {
+    name: "Qwen 3.8 27B oQ8e MTP (omlx)",
     limit: { context: 150000, output: 16384 },
     variants: [
       { id: "fast", body: { chat_template_kwargs: { enable_thinking: false } } },
@@ -109,19 +113,18 @@ const PRE_SWAP_MODELS = {
   },
 }
 
-const PRESERVED_MODEL_IDS = [
-  "Qwen3.8-27B-MLX-6bit",
-  "Qwen3.8-27B-MLX-6bit-32k",
+// The 4 stale entries the current change removes (AC1). Every other snapshot
+// entry is preserved byte-identically (AC2): key set = snapshot keys minus
+// these 4.
+const REMOVED_MODEL_IDS = [
   "Qwen3.8-27B-MLX-4bit",
-  "Qwen3.6-35B-A3B-oQ4e-mtp",
-  "Qwen3.6-35B-A3B-oQ4e-mtp-32k",
-  "Qwen3.6-35B-A3B-oQ4e-mtp-64k",
+  "Qwen3.8-27B-MLX-6bit-32k",
   "Qwen4-35B-A3B-oQ4e-mtp",
-  "Qwen3.8-Flash-Next-oQ4e-mtp",
-  "Qwen3.8-Flash-Next-oQ4h-mtp",
-  "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp",
   "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
 ]
+const PRESERVED_MODEL_IDS = Object.keys(PRE_REMOVAL_MODELS).filter(
+  (id) => !REMOVED_MODEL_IDS.includes(id),
+)
 
 // AC1 + AC2, as one literal entry. Variants are asserted as an id -> body map
 // (the config's list order carries no meaning; the ids are checked exactly).
@@ -230,27 +233,18 @@ test("AC5 keep: top-level fallback model and global compaction pin stay on oQ4h"
     "opencode.json's global compaction pin is no longer oQ4h#fast")
 })
 
-test("AC1-AC3: model swap registers oQ8e, removes the retired key, and preserves other entries", async () => {
-  // Red if the retired key remains, the oQ8e key is absent, the key set changes,
-  // or any preserved entry differs from its fixed pre-swap literal snapshot.
+test("AC1-AC2: the 4 stale models are removed and every other registry entry is preserved", async () => {
+  // Red while any of the 4 stale keys remains, while the key set is not exactly
+  // the pre-removal snapshot minus those 4, or if any preserved entry differs
+  // from its fixed pre-removal literal snapshot.
   const models = await omlxModels()
-  const added = "Jundot/Qwen3.8-27B-oQ8e-mtp"
-  assert.deepEqual(Object.keys(models).sort(), [...PRESERVED_MODEL_IDS, added].sort())
-  assert.ok(!("Qwen3.8-27B-8bit" in models),
-    "providers.omlx.models still contains retired entry \"Qwen3.8-27B-8bit\"")
-  for (const id of PRESERVED_MODEL_IDS) {
-    assert.deepEqual(models[id], PRE_SWAP_MODELS[id],
-      `providers.omlx.models["${id}"] changed, but only the contracted model swap may change the registry`)
+  assert.deepEqual(Object.keys(models).sort(), [...PRESERVED_MODEL_IDS].sort())
+  for (const id of REMOVED_MODEL_IDS) {
+    assert.ok(!(id in models),
+      `providers.omlx.models still contains stale entry "${id}"`)
   }
-  assert.deepEqual(models[added], {
-    name: "Qwen 3.8 27B oQ8e MTP (omlx)",
-    limit: { context: 150000, output: 16384 },
-    variants: [
-      { id: "fast", body: { chat_template_kwargs: { enable_thinking: false } } },
-      { id: "think", body: { chat_template_kwargs: { reasoning_effort: "medium", thinking_budget: 8192 } } },
-    ],
-    compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
-  })
-  assert.ok(!("modelID" in models[added]),
-    "the oQ8e entry declares a modelID key, but the served id equals the config key")
+  for (const id of PRESERVED_MODEL_IDS) {
+    assert.deepEqual(models[id], PRE_REMOVAL_MODELS[id],
+      `providers.omlx.models["${id}"] changed, but only the 4 stale entries may be removed`)
+  }
 })
