@@ -283,13 +283,13 @@
 
         sim = pkgs.stdenvNoCC.mkDerivation {
           pname = "simulacrum";
-          version = "0-ae94636";
+          version = "0-e57687a";
 
           src = pkgs.fetchFromGitHub {
             owner = "wandercom";
             repo = "simulacrum";
-            rev = "ae946367ac78be301e376102b20be9a1530b124a";
-            hash = "sha256-XMwCbR7cDteYZeSR5+tVRUsjEoyKt4e8O8lovF+RuIg=";
+            rev = "e57687a8e1cf5a17fd26c392400a70bab0854c8d";
+            hash = "sha256-bVP5TAnqYs43pWjBDEVD3trhh2zDVPMGlAYMnGi9HbQ=";
           };
 
           nativeBuildInputs = [ pkgs.makeWrapper ];
