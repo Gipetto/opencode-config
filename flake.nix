@@ -97,7 +97,7 @@
 
           # The extraction-budget patch caps the existing-titles block in the extraction prompt and makes the extraction output budget configurable via llm.extract_max_tokens.
           # The OpenAI-base-url patch lets the OpenAI provider honor the OPENAI_BASE_URL env var so non-api.openai.com endpoints (e.g. tower, oMLX) can be used.
-          patches = [ ./patches/kindex-wrapper-provider-default.patch ./patches/kindex-extract-prompt-budget.patch ./patches/kindex-openai-base-url.patch ];
+          patches = [ ./patches/kindex-wrapper-provider-default.patch ./patches/kindex-extract-prompt-budget.patch ./patches/kindex-openai-base-url.patch ./patches/kindex-decay-tz-normalize.patch ];
 
           build-system = [ pkgs.python3Packages.hatchling ];
 
@@ -114,9 +114,12 @@
             sqlite-vec
             rfc8785
             cryptography
+            sentence-transformers
           ];
 
           doCheck = false;
+
+          pythonImportsCheck = [ "kindex" "sentence_transformers" ];
 
           meta = {
             description = "Persistent knowledge graph for AI workflows (kin, kin-mcp)";
@@ -316,6 +319,52 @@
           };
         };
 
+        # kin-embed — local-embedding helper: prime the Hugging Face model cache
+        # and reset a store's vector tables for a provider switch. Built on its
+        # own python env so it shares kindex's torch in the store. The helper
+        # lives in tools/kin-embed.py; the hyphenated binding is the flake
+        # package name, so the python module and pname stay underscore-safe.
+        kinEmbedPython = pkgs.python3.withPackages (pythonPackages: with pythonPackages; [
+          sentence-transformers
+          sqlite-vec
+        ]);
+
+        kin-embed = pkgs.stdenvNoCC.mkDerivation rec {
+          pname = "kin_embed";
+          version = kindex-pkg.version;
+
+          # Only tools/ is needed; `./.` would copy the whole repo, including
+          # secrets/ and config, into a world-readable store path.
+          src = ./tools;
+
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          dontBuild = true;
+
+          installPhase = ''
+            runHook preInstall
+            install -Dm644 kin-embed.py "$out/libexec/kin-embed/kin_embed.py"
+            makeWrapper ${kinEmbedPython}/bin/python "$out/bin/kin-embed" \
+              --add-flags "$out/libexec/kin-embed/kin_embed.py"
+            runHook postInstall
+          '';
+
+          # Catches a broken helper at build time rather than at the operator's
+          # first fetch or reset.
+          doInstallCheck = true;
+          installCheckPhase = ''
+            ${kinEmbedPython}/bin/python -c 'import sentence_transformers, sqlite_vec'
+            PYTHONPATH="$out/libexec/kin-embed" ${kinEmbedPython}/bin/python -c \
+              'import kin_embed; kin_embed.main(["fetch", "--help"])'
+          '';
+
+          meta = {
+            description = "Local embedding model cache and vector-index reset helper (kin-embed)";
+            license = pkgs.lib.licenses.mit;
+            mainProgram = "kin-embed";
+            platforms = pkgs.lib.platforms.all;
+          };
+        };
+
         # signet-eval — deterministic authorization for AI agent tool calls.
         signet-eval = pkgs.rustPlatform.buildRustPackage rec {
           pname = "signet-eval";
@@ -346,6 +395,7 @@
           gitnexus = gitnexus;
           inherit sim advocate meditate pact;
           inherit signet-eval;
+          kin-embed = kin-embed;
         };
       in
       {
