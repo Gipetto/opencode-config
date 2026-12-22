@@ -8,6 +8,13 @@ export PATH="/Users/shawn/.local/bin:/Users/shawn/.nix-profile/bin:/nix/var/nix/
 
 CONFIG="/Users/shawn/.config/kindex/opencode.yaml"
 LOG="/Users/shawn/.local/state/kindex/nightly.log"
+# Local oMLX endpoint and key for kin's LLM features; the nightly shell does
+# not inherit the plugin's env, so load them from the repo secrets file.
+export ANTHROPIC_BASE_URL="http://localhost:8000"
+if [ -z "${OMLX_KEY:-}" ]; then
+  OMLX_KEY="$(cat "/Users/shawn/.config/opencode/secrets/omlx-key")"
+  export OMLX_KEY
+fi
 
 ts() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 
