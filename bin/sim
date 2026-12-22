@@ -19,7 +19,7 @@ export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
 export ANTHROPIC_API_KEY="$(cat "$REPO/secrets/omlx-api-key")"
 # revisit when a second resident model fits (Qwen 4 dense): Qwen3.6-35B-A3B-MLX-mixed-4bit
 # Override per call to target an oMLX profile, e.g. one with thinking disabled.
-export SIMULACRUM_MODEL="${SIMULACRUM_MODEL:-Qwen3.8-Flash-Next-oQ4e-mtp}"
+export SIMULACRUM_MODEL="${SIMULACRUM_MODEL:-NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp}"
 # GENERALIST_MODEL stays unset: setting it adds a routing call that only picks
 # biography recall, which a critique never needs, on the same resident model.
 
