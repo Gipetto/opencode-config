@@ -1,10 +1,8 @@
 import assert from "node:assert/strict"
-import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
-import { promisify } from "node:util"
 import { parseProfiles } from "./helpers/parse-profiles.js"
 
 // Config-level assertions for the model registry and profiles. Expected values
@@ -12,11 +10,118 @@ import { parseProfiles } from "./helpers/parse-profiles.js"
 // check lives in single-h-model.test.js and uses an isolated fixture because
 // bin/render-profile overwrites the ACTIVE rendered profile.
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..")
-const run = promisify(execFile)
 
 const NEMO = "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
 const NEMO_REF = `omlx/${NEMO}`
 const PRIMARY = "Qwen3.8-Flash-Next-oQ4h-mtp"
+
+// Fixed pre-swap registry snapshot from 178c071c92. Keep these as literals:
+// deriving the baseline from a Git ref makes the test depend on commit position.
+const PRE_SWAP_MODELS = {
+  "Qwen3.8-27B-8bit": {
+    name: "Qwen 3.8 27B Q8 (omlx)",
+    limit: { context: 150000, output: 16384 },
+    variants: [
+      { id: "fast", body: { chat_template_kwargs: { enable_thinking: false } } },
+      { id: "think", body: { chat_template_kwargs: { reasoning_effort: "medium", thinking_budget: 8192 } } },
+    ],
+    compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
+  },
+  "Qwen3.8-27B-MLX-6bit": {
+    name: "Qwen 3.8 27B Q6 (omlx)",
+    limit: { context: 150000, output: 16384 },
+    variants: [
+      { id: "fast", body: { chat_template_kwargs: { enable_thinking: false } } },
+      { id: "think", body: { chat_template_kwargs: { reasoning_effort: "medium", thinking_budget: 8192 } } },
+    ],
+    compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
+  },
+  "Qwen3.8-27B-MLX-6bit-32k": {
+    name: "Qwen 3.8 27B Q6 32k context (omlx)",
+    modelID: "Qwen3.8-27B-MLX-6bit-32k",
+    limit: { context: 32000, output: 4096 },
+  },
+  "Qwen3.8-27B-MLX-4bit": {
+    name: "Qwen 3.8 27B Q4 (omlx)",
+    limit: { context: 150000, output: 4096 },
+  },
+  "Qwen3.6-35B-A3B-oQ4e-mtp": {
+    name: "Qwen 3.6 35B A3B MoE MTP (omlx)",
+    limit: { context: 150000, output: 4096 },
+  },
+  "Qwen3.6-35B-A3B-oQ4e-mtp-32k": {
+    name: "Qwen 3.6 35B A3B MoE MTP 32k context (omlx)",
+    modelID: "Qwen3.6-35B-A3B-oQ4e-mtp",
+    limit: { context: 32000, output: 4096 },
+  },
+  "Qwen3.6-35B-A3B-oQ4e-mtp-64k": {
+    name: "Qwen 3.6 35B A3B MoE MTP 64k context (omlx)",
+    modelID: "Qwen3.6-35B-A3B-oQ4e-mtp",
+    limit: { context: 64000, output: 4096 },
+  },
+  "Qwen4-35B-A3B-oQ4e-mtp": {
+    name: "Qwen4 35B A3B MoE MTP (omlx)",
+    limit: { context: 150000, output: 4096 },
+  },
+  "Qwen3.8-Flash-Next-oQ4e-mtp": {
+    name: "Qwen3.8 Flash Next oQ4e MTP (omlx)",
+    limit: { context: 256000, output: 16384 },
+    variants: [
+      { id: "fast", body: { temperature: 0.3, chat_template_kwargs: { enable_thinking: false } } },
+      { id: "think", body: { chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
+      { id: "gate", body: { temperature: 0.2, chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
+      { id: "lead", body: { temperature: 0.4, chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
+    ],
+    compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
+  },
+  "Qwen3.8-Flash-Next-oQ4h-mtp": {
+    name: "Qwen3.8 Flash Next oQ4h MTP (omlx)",
+    limit: { context: 256000, output: 16384 },
+    variants: [
+      { id: "fast", body: { temperature: 0.3, chat_template_kwargs: { enable_thinking: false } } },
+      { id: "think", body: { chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
+      { id: "gate", body: { temperature: 0.2, chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
+      { id: "lead", body: { temperature: 0.4, chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
+    ],
+    compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
+  },
+  "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp": {
+    name: "NemoChonk Nano 95B A7B oQ4e MTP (omlx)",
+    limit: { context: 256000, output: 16384 },
+    variants: [
+      { id: "fast", body: { temperature: 0.3, chat_template_kwargs: { reasoning_effort: "low" } } },
+      { id: "think", body: { chat_template_kwargs: { reasoning_effort: "high" }, thinking_budget: 8192 } },
+      { id: "gate", body: { temperature: 0.2, chat_template_kwargs: { reasoning_effort: "high" }, thinking_budget: 8192 } },
+      { id: "lead", body: { temperature: 0.4, chat_template_kwargs: { reasoning_effort: "high" }, thinking_budget: 8192 } },
+    ],
+    compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
+  },
+  "mlx-community/Qwen4-35B-A3B-oQ8e-mtp": {
+    name: "Qwen4 35B A3B oQ8e MTP (omlx)",
+    limit: { context: 160000, output: 16384 },
+    variants: [
+      { id: "fast", body: { temperature: 0.3, chat_template_kwargs: { enable_thinking: false } } },
+      { id: "think", body: { chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
+      { id: "gate", body: { temperature: 0.2, chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
+      { id: "lead", body: { temperature: 0.4, chat_template_kwargs: { reasoning_effort: "xhigh" }, thinking_budget: 8192 } },
+    ],
+    compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
+  },
+}
+
+const PRESERVED_MODEL_IDS = [
+  "Qwen3.8-27B-MLX-6bit",
+  "Qwen3.8-27B-MLX-6bit-32k",
+  "Qwen3.8-27B-MLX-4bit",
+  "Qwen3.6-35B-A3B-oQ4e-mtp",
+  "Qwen3.6-35B-A3B-oQ4e-mtp-32k",
+  "Qwen3.6-35B-A3B-oQ4e-mtp-64k",
+  "Qwen4-35B-A3B-oQ4e-mtp",
+  "Qwen3.8-Flash-Next-oQ4e-mtp",
+  "Qwen3.8-Flash-Next-oQ4h-mtp",
+  "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp",
+  "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+]
 
 // AC1 + AC2, as one literal entry. Variants are asserted as an id -> body map
 // (the config's list order carries no meaning; the ids are checked exactly).
@@ -126,24 +231,15 @@ test("AC5 keep: top-level fallback model and global compaction pin stay on oQ4h"
 })
 
 test("AC1-AC3: model swap registers oQ8e, removes the retired key, and preserves other entries", async () => {
-  // Red while the retired key is still present or the oQ8e key is absent. The
-  // pre-change Git baseline covers every existing entry without hand-written
-  // snapshots drifting from the config's actual variant representation.
+  // Red if the retired key remains, the oQ8e key is absent, the key set changes,
+  // or any preserved entry differs from its fixed pre-swap literal snapshot.
   const models = await omlxModels()
-  const { stdout } = await run("git", ["show", "HEAD~1:opencode.json"], { cwd: repo })
-  const previousModels = JSON.parse(stdout).providers.omlx.models
-  const retired = "Qwen3.8-27B-8bit"
   const added = "Jundot/Qwen3.8-27B-oQ8e-mtp"
-  assert.deepEqual(Object.keys(models).sort(), [
-    ...Object.keys(previousModels).filter((id) => id !== retired),
-    added,
-  ].sort())
-  for (const [id, expected] of Object.entries(previousModels)) {
-    if (id === retired) {
-      assert.ok(!(id in models), `providers.omlx.models still contains retired entry "${id}"`)
-      continue
-    }
-    assert.deepEqual(models[id], expected,
+  assert.deepEqual(Object.keys(models).sort(), [...PRESERVED_MODEL_IDS, added].sort())
+  assert.ok(!("Qwen3.8-27B-8bit" in models),
+    "providers.omlx.models still contains retired entry \"Qwen3.8-27B-8bit\"")
+  for (const id of PRESERVED_MODEL_IDS) {
+    assert.deepEqual(models[id], PRE_SWAP_MODELS[id],
       `providers.omlx.models["${id}"] changed, but only the contracted model swap may change the registry`)
   }
   assert.deepEqual(models[added], {
@@ -155,4 +251,6 @@ test("AC1-AC3: model swap registers oQ8e, removes the retired key, and preserves
     ],
     compatibility: { reasoningField: "reasoning_content", requireReasoning: false },
   })
+  assert.ok(!("modelID" in models[added]),
+    "the oQ8e entry declares a modelID key, but the served id equals the config key")
 })
