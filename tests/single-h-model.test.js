@@ -31,6 +31,10 @@ const NEW = "Qwen3.8-Flash-Next-oQ4h-mtp"
 // the 10 agent variant suffixes), not read from profiles.yaml.
 const SINGLE_H_REFS = {
   "(model)": `omlx/${NEW}`,
+  // Explicit, not inherited: a change to opencode.json's global pins must not
+  // silently move this profile to another model or effort.
+  compaction: `omlx/${NEW}#lead`,
+  title: `omlx/${NEW}#fast`,
   orchestrator: `omlx/${NEW}#lead`,
   plan: `omlx/${NEW}#think`,
   critic: `omlx/${NEW}#think`,

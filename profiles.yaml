@@ -6,7 +6,7 @@
 #
 # compaction must match the orchestrator's reasoning effort: the Qwen and
 # NemoChonk chat templates write the effort ahead of the conversation, so #fast
-# would miss the prompt cache. single-h inherits its pin from opencode.json.
+# would miss the prompt cache.
 
 profiles:
   single-e:
@@ -28,6 +28,8 @@ profiles:
   single-h:
     model: omlx/Qwen3.8-Flash-Next-oQ4h-mtp
     agents:
+      compaction: omlx/Qwen3.8-Flash-Next-oQ4h-mtp#lead
+      title: omlx/Qwen3.8-Flash-Next-oQ4h-mtp#fast
       orchestrator: omlx/Qwen3.8-Flash-Next-oQ4h-mtp#lead
       plan: omlx/Qwen3.8-Flash-Next-oQ4h-mtp#think
       critic: omlx/Qwen3.8-Flash-Next-oQ4h-mtp#think
