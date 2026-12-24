@@ -1,5 +1,5 @@
 {
-  description = "Vendored agent tooling for ~/.config/opencode (kindex, gitnexus, sim, advocate, meditate, pact, signet-eval)";
+  description = "Vendored agent tooling for ~/.config/opencode (opencode, kindex, gitnexus, sim, advocate, meditate, pact, signet-eval)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/0dd31db7e6dbf9ce05697c4545f6fe01accec994";
@@ -388,6 +388,42 @@
             platforms = pkgs.lib.platforms.all;
           };
         };
+
+        # OpenCode — upstream's prebuilt Bun single-file binary (Apple Silicon only).
+        # macOS can reject its embedded ad-hoc signature and SIGKILL it, so
+        # re-sign at install time. ripgrep is not bundled upstream.
+        opencode = pkgs.stdenvNoCC.mkDerivation rec {
+          pname = "opencode";
+          # Held at 2.5.1, the last release before the 2.6.0 web UI rewrite: on 2.6.7
+          # the web UI never finishes loading on mobile. Test on a phone before bumping.
+          version = "2.5.1";
+
+          src = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-${version}.tgz";
+            hash = "sha256-/sa675IrN84Ob5uLwB+hWnRQkaxMp4DS7d4ZFzBw6kc=";
+          };
+
+          sourceRoot = "package";
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 bin/opencode "$out/libexec/opencode/opencode"
+            /usr/bin/codesign --force --sign - "$out/libexec/opencode/opencode"
+            makeWrapper "$out/libexec/opencode/opencode" "$out/bin/opencode" \
+              --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.ripgrep ]}
+            runHook postInstall
+          '';
+
+          meta = {
+            description = "OpenCode AI coding agent (opencode)";
+            homepage = "https://github.com/anomalyco/opencode";
+            license = pkgs.lib.licenses.mit;
+            mainProgram = "opencode";
+            platforms = [ "aarch64-darwin" ];
+          };
+        };
+
         perSystemPackages = {
           # One derivation provides both kin and kin-mcp.
           kindex = kindex-pkg;
@@ -396,6 +432,8 @@
           inherit sim advocate meditate pact;
           inherit signet-eval;
           kin-embed = kin-embed;
+        } // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+          inherit opencode;
         };
       in
       {

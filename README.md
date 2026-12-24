@@ -184,18 +184,18 @@ committed deliberately, not automatically.
 
 This repo is a Nix flake that vendors the agent tooling. Layout:
 
-- `flake.nix` — pins and builds nine packages: `kindex` (bin `kin`),
+- `flake.nix` — pins and builds ten packages: `kindex` (bin `kin`),
   `kindex-mcp` (same derivation, bin `kin-mcp`), `kin-embed`, `gitnexus`,
-  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`. Two further
-  launchers, `opencoded` and `oc`, wrap a pre-installed `opencode` binary
-  and are not flake packages.
+  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, and
+  `opencode` (Apple Silicon only). Two further launchers, `opencoded` and
+  `oc`, wrap `bin/opencode` and are not flake packages.
 - `patches/` — patches applied to vendored builds (e.g. the kindex
   provider-default wrapper patch).
 - `bin/` — one launcher script per command. Each launcher resolves its own
   real path (so it works via a `~/.local/bin` symlink), builds from this
   repo's flake (`nix build --no-link --print-out-paths "$REPO#<pkg>"`), and
   execs the binary.
-- `install.sh` — symlinks the eleven launchers into `~/.local/bin`.
+- `install.sh` — symlinks the twelve launchers into `~/.local/bin`.
   Idempotent; safe to re-run.
 
 `patches/kindex-wrapper-provider-default.patch` repoints kindex's config
@@ -233,8 +233,8 @@ git clone <this repo> ~/.config/opencode
 Make sure `~/.local/bin` is on `PATH` in your shell profile, then verify
 with `kin --version` and `gitnexus --version` outside any devshell.
 
-To uninstall, remove the eleven symlinks:
-`rm ~/.local/bin/{kin,kin-mcp,kin-embed,gitnexus,sim,advocate,meditate,pact,signet-eval,opencoded,oc}`.
+To uninstall, remove the twelve symlinks:
+`rm ~/.local/bin/{kin,kin-mcp,kin-embed,gitnexus,sim,advocate,meditate,pact,signet-eval,opencode,opencoded,oc}`.
 
 To refresh a pin:
 
@@ -252,6 +252,10 @@ To refresh a pin:
   lockfile changed, refresh `npmDepsHash` (`flake.nix:31`) the same way —
   the `buildNpmPackage` error names the exact command to run
   (`prefetch-npm-deps <unpacked-source>`).
+- OpenCode is a prebuilt npm binary: update `version` and `hash` together in
+  its derivation, taking the hash from
+  `nix store prefetch-file <tarball url>`. Read the comment beside `version`
+  first; it records why the pin is held.
 
 Then rebuild (`nix build '.#<pkg>'`) and re-run `./install.sh`. All fetches
 — flake inputs and the in-derivation GitNexus recipe alike — go over public

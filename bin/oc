@@ -19,4 +19,4 @@ if [ -z "${OPENCODE_PASSWORD}" ]; then
 fi
 export OPENCODE_PASSWORD
 
-exec opencode --server http://127.0.0.1:4096 "$@"
+exec "$REPO/bin/opencode" --server http://127.0.0.1:4096 "$@"
