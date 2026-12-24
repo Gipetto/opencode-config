@@ -133,7 +133,10 @@ const omlxModels = async () => (await readConfig()).providers.omlx.models
 // to oQ4h#fast; without it, nemo sessions unload NemoChonk on every compaction.
 const NEMO_REFS = {
   "(model)": NEMO_REF,
-  compaction: `${NEMO_REF}#fast`,
+  // Same effort as the orchestrator: the template writes the effort before the
+  // conversation, so a different one misses the prompt cache.
+  compaction: `${NEMO_REF}#lead`,
+  title: `${NEMO_REF}#fast`,
   orchestrator: `${NEMO_REF}#lead`,
   plan: `${NEMO_REF}#think`,
   critic: `${NEMO_REF}#think`,

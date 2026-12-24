@@ -105,7 +105,8 @@ test("criterion 2: single-e sets an explicit oQ4e model plus the former single p
   assert.equal(singleE["(model)"], OQ4E, "single-e does not set an explicit oQ4e model")
   assert.equal(singleE.compaction, `${OQ4E}#fast`,
     "single-e does not override the global oQ4h compaction pin")
-  const { "(model)": _model, compaction: _compaction, ...agents } = singleE
+  assert.equal(singleE.title, `${OQ4E}#fast`, "the global oQ4h title pin would force a model swap")
+  const { "(model)": _model, compaction: _compaction, title: _title, ...agents } = singleE
   assert.deepEqual(agents, SINGLE_E_AGENTS)
 })
 
@@ -165,7 +166,8 @@ test("criterion 7: split states an explicit oQ4e model and compaction, its 10 ag
     "split does not pin its base model to oQ4e; it inherits the oQ4h fallback")
   assert.equal(split.compaction, `${OQ4E}#fast`,
     "split does not override the global oQ4h compaction pin")
-  const { "(model)": _model, compaction: _compaction, ...agents } = split
+  assert.equal(split.title, `${OQ4E}#fast`, "the global oQ4h title pin would force a model swap")
+  const { "(model)": _model, compaction: _compaction, title: _title, ...agents } = split
   assert.deepEqual(agents, SPLIT_AGENTS)
 })
 

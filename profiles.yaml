@@ -9,6 +9,7 @@ profiles:
     model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp
     agents:
       compaction: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+      title: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
       orchestrator: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#lead
       plan: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
       critic: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
@@ -38,6 +39,7 @@ profiles:
     model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp
     agents:
       compaction: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
+      title: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#fast
       orchestrator: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#lead
       plan: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
       critic: omlx/Qwen3.8-Flash-Next-oQ4e-mtp#think
@@ -52,7 +54,10 @@ profiles:
   nemo:
     model: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp
     agents:
-      compaction: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#fast
+      # Must match the orchestrator's reasoning effort: this chat template writes
+      # the effort ahead of the conversation, so #fast would miss the prompt cache.
+      compaction: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#lead
+      title: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#fast
       orchestrator: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#lead
       plan: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#think
       critic: omlx/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp#think

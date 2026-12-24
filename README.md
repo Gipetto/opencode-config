@@ -25,6 +25,9 @@ and `split` uses oQ4e for most agents with the 27B oQ8e for scout/verify.
 `opencode.json`'s top-level `model` is the fallback used when a profile sets
 no `model:` key. `default_agent` is `orchestrator` and `subagent_depth` is 1,
 so subagents do not spawn further subagents.
+`compaction.background` is off: OpenCode would otherwise write the summary while
+the agent is still working, and a second concurrent request turns off oMLX's
+speculative decoding.
 
 `profiles.yaml` maps agents to models per profile. `PROFILE=split make render`
 writes the gitignored `opencode.profile.local.json` and reloads the server;
@@ -122,8 +125,8 @@ source is no longer needed.
 ## Permissions
 
 Top-level `gh` reads (view, list, diff, checks, runs, searches) are allowed;
-gh mutations (`gh pr create/edit/close`) and everything else matching `gh*`
-require approval. `git push` and its aliases are denied globally; only the
+gh mutations outside `gh pr` and `gh issue`, and everything else matching `gh*`,
+require approval. `gh pr merge` is denied: agents never merge. `git push` and its aliases are denied globally; only the
 orchestrator may push, through `git pbs`, and never to main. Secrets live in `secrets/` and are
 referenced with `{file:}` interpolation; the directory is gitignored and its
 contents are never printed. Repetition protection is native and strict:
