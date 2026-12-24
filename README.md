@@ -50,7 +50,7 @@ moves all of them to NemoChonk Nano 95B.
 | critic | subagent | Adversarial reviewer for plans and clean critical results; can apply a persona skill. Temperature from the server default for varied samples. | 20 | edit deny; bash `sim`, read-only git, rg |
 | refute | subagent | Tries to disprove each review or critic finding in a fresh context; only survivors go back to implement. | 20 | edit deny; bash read-only git, rg |
 | eval-coder | subagent | Recreates a deliberately deleted factory module in an isolated evaluation workspace so the hidden tests pass. | 50 | edit/write/patch deny by default; allowed in ./** and /Users/shawn/Projects/model-eval/workspaces/**; shell limited to pytest/rg/grep/ls/cat/head/tail/wc/sort/uniq/pwd and read-only git; no subagents |
-| wt-cleanup | subagent | Weekly worktree cleanup: removes merged/closed worktrees safely via Worktrunk, reports the rest. | 60 | edit deny; shell allowlist (wt, ls, jq, gh pr/repo view, read-only git) with push/branch-delete/reset/checkout/switch/pull/fetch/merge/rebase/rm denied |
+| wt-cleanup | subagent | Weekly worktree cleanup: removes merged/closed worktrees safely via Worktrunk, reports the rest. | 60 | edit and subagent deny; shell deny-by-default with an allowlist (`wt list`, `wt remove <branch>` without flags, `git worktree prune`, read-only ls/jq/gh/git) |
 
 ## Workflow
 
