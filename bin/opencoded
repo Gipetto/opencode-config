@@ -14,7 +14,6 @@ REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 
 # retire any auto-spawned managed service so this server is the only one
 "$REPO/bin/opencode" service stop 2>/dev/null || true
-trap '"$REPO/bin/opencode" service stop 2>/dev/null || true' EXIT
 
 OPENCODE_SERVER_PASSWORD="$(cat "$REPO/secrets/opencode-server-password")"
 if [ -z "${OPENCODE_SERVER_PASSWORD}" ]; then
@@ -25,4 +24,35 @@ export OPENCODE_SERVER_PASSWORD
 
 export OPENCODE_CONFIG="$REPO/opencode.profile.local.json"
 
-exec "$REPO/bin/opencode" serve --hostname 0.0.0.0 --port 4096
+CADDY="$(nix build --no-link --print-out-paths "$REPO#caddy")/bin/caddy"
+
+OPENCODE_PID=""
+CADDY_PID=""
+cleanup() {
+  trap - EXIT INT TERM HUP
+  # shellcheck disable=SC2086
+  kill $CADDY_PID $OPENCODE_PID 2>/dev/null || true
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# Loopback only: the proxy is the way in from other devices.
+"$REPO/bin/opencode" serve --hostname 127.0.0.1 --port 4096 &
+OPENCODE_PID=$!
+
+OPENCODE_PROXY_HOSTNAME="$(hostname -s)" \
+OPENCODE_PROXY_BASIC="$(printf 'opencode:%s' "$OPENCODE_SERVER_PASSWORD" | base64 | tr -d '\n')" \
+  "$CADDY" run --config "$REPO/Caddyfile" --adapter caddyfile &
+CADDY_PID=$!
+
+echo "opencoded: opencode on 127.0.0.1:4096, passwordless proxy on port 14096"
+
+# Stop both when either exits. macOS bash 3.2 has no `wait -n`.
+while kill -0 "$OPENCODE_PID" 2>/dev/null && kill -0 "$CADDY_PID" 2>/dev/null; do
+  sleep 1 &
+  wait $! || true
+done
+echo "opencoded: opencode or caddy exited; stopping both" >&2
+exit 1

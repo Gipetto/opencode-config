@@ -1,0 +1,29 @@
+# Passwordless front door for OpenCode, started by bin/opencoded. It listens on
+# every interface: whoever can reach this port can run commands on this machine.
+{
+	admin off
+	auto_https off
+	persist_config off
+	# Open event streams would otherwise hold up shutdown forever.
+	grace_period 2s
+}
+
+http://:14096 {
+	# DNS rebinding: a hostile site can point its own name at this address.
+	# Allow IP addresses, localhost, and this machine's name in any domain.
+	# Set OPENCODE_PROXY_HOSTS (space-separated) to allow other names.
+	@unknown_host {
+		not header_regexp Host `(?i)^([0-9.]+|\[[0-9a-f:]+\]|localhost|{$OPENCODE_PROXY_HOSTNAME}(\.[a-z0-9.-]+)?)(:[0-9]+)?$`
+		not host {$OPENCODE_PROXY_HOSTS:localhost}
+	}
+	respond @unknown_host "unknown host" 403
+
+	# Cross-site requests: the proxy supplies the login, so any page open in
+	# the browser could otherwise drive OpenCode.
+	@foreign_origin expression `{header.Origin} != "" && {header.Origin} != "http://" + {hostport}`
+	respond @foreign_origin "cross-origin request refused" 403
+
+	reverse_proxy 127.0.0.1:4096 {
+		header_up Authorization "Basic {env.OPENCODE_PROXY_BASIC}"
+	}
+}

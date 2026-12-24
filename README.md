@@ -184,10 +184,10 @@ committed deliberately, not automatically.
 
 This repo is a Nix flake that vendors the agent tooling. Layout:
 
-- `flake.nix` — pins and builds ten packages: `kindex` (bin `kin`),
+- `flake.nix` — pins and builds eleven packages: `kindex` (bin `kin`),
   `kindex-mcp` (same derivation, bin `kin-mcp`), `kin-embed`, `gitnexus`,
-  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, and
-  `opencode` (Apple Silicon only). Two further launchers, `opencoded` and
+  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, `caddy`,
+  and `opencode` (Apple Silicon only). Two further launchers, `opencoded` and
   `oc`, wrap `bin/opencode` and are not flake packages.
 - `patches/` — patches applied to vendored builds (e.g. the kindex
   provider-default wrapper patch).
@@ -260,6 +260,23 @@ To refresh a pin:
 Then rebuild (`nix build '.#<pkg>'`) and re-run `./install.sh`. All fetches
 — flake inputs and the in-derivation GitNexus recipe alike — go over public
 HTTPS; none requires SSH access.
+
+## Server and proxy
+
+`opencoded` runs two processes and stops both if either exits:
+
+| Port | Process | Reachable from | Login |
+| --- | --- | --- | --- |
+| 4096 | `opencode serve` | this machine | `secrets/opencode-server-password` |
+| 14096 | Caddy (`Caddyfile`) | any network this machine is on | none |
+
+Browse to `http://<host>:14096`. Caddy adds the password to each request, so
+**anyone who can reach port 14096 can run commands on this machine**. Use it
+only on networks you trust.
+
+Caddy refuses requests sent by other websites, and host names other than an IP
+address, `localhost`, or this machine's own name (in any domain). To allow
+another name, set `OPENCODE_PROXY_HOSTS` when starting `opencoded`.
 
 ## Makefile
 

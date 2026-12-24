@@ -432,6 +432,8 @@
           inherit sim advocate meditate pact;
           inherit signet-eval;
           kin-embed = kin-embed;
+          # Passwordless proxy in front of the OpenCode server (see Caddyfile).
+          caddy = pkgs.caddy;
         } // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
           inherit opencode;
         };
