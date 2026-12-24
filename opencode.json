@@ -536,7 +536,7 @@
   "default_agent": "orchestrator",
   "agents": {
     "compaction": {
-      "model": "omlx/Qwen3.8-Flash-Next-oQ4h-mtp#fast"
+      "model": "omlx/Qwen3.8-Flash-Next-oQ4h-mtp#lead"
     },
     "title": {
       "model": "omlx/Qwen3.8-Flash-Next-oQ4h-mtp#fast"

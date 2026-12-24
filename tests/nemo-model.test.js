@@ -130,7 +130,7 @@ const omlxModels = async () => (await readConfig()).providers.omlx.models
 // AC3: the nemo profile's full expected ref map (top-level model plus the 11
 // agent entries, all on the NemoChonk model). The explicit compaction override
 // is required because opencode.json pins the built-in compaction agent globally
-// to oQ4h#fast; without it, nemo sessions unload NemoChonk on every compaction.
+// to oQ4h#lead; without it, nemo sessions unload NemoChonk on every compaction.
 const NEMO_REFS = {
   "(model)": NEMO_REF,
   // Same effort as the orchestrator: the template writes the effort before the
@@ -184,7 +184,7 @@ test("AC2: NemoChonk variants are exactly fast/think/gate/lead with low/high eff
 
 test("AC3: profiles.yaml gains a nemo profile with the exact NemoChonk refs and an explicit compaction override", () => {
   // Red while profiles.yaml has no nemo profile, or if the explicit compaction
-  // override is dropped (the profile would inherit the global oQ4h#fast pin and
+  // override is dropped (the profile would inherit the global oQ4h#lead pin and
   // thrash models on every compaction), or if any agent ref moves off NemoChonk
   // or off its AC3 variant.
   const nemo = parseProfiles(repo).nemo
@@ -201,8 +201,8 @@ test("AC5 keep: top-level fallback model and global compaction pin stay on oQ4h"
     "opencode.json's fallback default model is no longer oQ4h")
   assert.ok(config.agents && config.agents.compaction,
     "opencode.json declares no agents.compaction entry to pin")
-  assert.equal(config.agents.compaction.model, `omlx/${PRIMARY}#fast`,
-    "opencode.json's global compaction pin is no longer oQ4h#fast")
+  assert.equal(config.agents.compaction.model, `omlx/${PRIMARY}#lead`,
+    "opencode.json's global compaction pin is no longer oQ4h#lead")
 })
 
 test("AC1-AC2: the 6bit model is removed and every other registry entry is preserved", async () => {

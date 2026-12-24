@@ -103,7 +103,7 @@ test("criterion 2: single-e sets an explicit oQ4e model plus the former single p
   const singleE = parseProfiles(repo)["single-e"]
   assert.ok(singleE, "profiles.yaml has no single-e profile")
   assert.equal(singleE["(model)"], OQ4E, "single-e does not set an explicit oQ4e model")
-  assert.equal(singleE.compaction, `${OQ4E}#fast`,
+  assert.equal(singleE.compaction, `${OQ4E}#lead`,
     "single-e does not override the global oQ4h compaction pin")
   assert.equal(singleE.title, `${OQ4E}#fast`, "the global oQ4h title pin would force a model swap")
   const { "(model)": _model, compaction: _compaction, title: _title, ...agents } = singleE
@@ -144,15 +144,16 @@ test("criterion 5: opencode.json's top-level fallback model is oQ4h", async () =
     "opencode.json's fallback default model is not the primary (oQ4h) model")
 })
 
-test("criterion 6: opencode.json pins the built-in compaction agent to oQ4h#fast", async () => {
+test("criterion 6: opencode.json pins the built-in compaction agent to oQ4h#lead", async () => {
   // The compaction agent is built in and carries a GLOBAL model pin. Left on
   // oQ4e while the primary is oQ4h, every compaction event unloads oQ4h to load
   // oQ4e and the next agent turn unloads it again — oMLX is single-resident, so
-  // that is load-thrash. The pin must move to the primary model.
+  // that is load-thrash. The pin must move to the primary model, at the
+  // orchestrator's effort: another effort misses the prompt cache.
   const config = JSON.parse(await readFile(join(repo, "opencode.json"), "utf8"))
   assert.ok(config.agents && config.agents.compaction,
     "opencode.json declares no agents.compaction entry to pin")
-  assert.equal(config.agents.compaction.model, `omlx/${NEW}#fast`,
+  assert.equal(config.agents.compaction.model, `omlx/${NEW}#lead`,
     "opencode.json's global compaction pin is not the primary (oQ4h) model")
 })
 
@@ -164,7 +165,7 @@ test("criterion 7: split states an explicit oQ4e model and compaction, its 10 ag
   assert.ok(split, "profiles.yaml has no split profile")
   assert.equal(split["(model)"], OQ4E,
     "split does not pin its base model to oQ4e; it inherits the oQ4h fallback")
-  assert.equal(split.compaction, `${OQ4E}#fast`,
+  assert.equal(split.compaction, `${OQ4E}#lead`,
     "split does not override the global oQ4h compaction pin")
   assert.equal(split.title, `${OQ4E}#fast`, "the global oQ4h title pin would force a model swap")
   const { "(model)": _model, compaction: _compaction, title: _title, ...agents } = split
