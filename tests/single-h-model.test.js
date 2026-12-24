@@ -31,6 +31,10 @@ const NEW = "Qwen3.8-Flash-Next-oQ4h-mtp"
 // the 10 agent variant suffixes), not read from profiles.yaml.
 const SINGLE_H_REFS = {
   "(model)": `omlx/${NEW}`,
+  // Explicit, not inherited: a change to opencode.json's global pins must not
+  // silently move this profile to another model or effort.
+  compaction: `omlx/${NEW}#lead`,
+  title: `omlx/${NEW}#fast`,
   orchestrator: `omlx/${NEW}#lead`,
   plan: `omlx/${NEW}#think`,
   critic: `omlx/${NEW}#think`,
@@ -103,9 +107,10 @@ test("criterion 2: single-e sets an explicit oQ4e model plus the former single p
   const singleE = parseProfiles(repo)["single-e"]
   assert.ok(singleE, "profiles.yaml has no single-e profile")
   assert.equal(singleE["(model)"], OQ4E, "single-e does not set an explicit oQ4e model")
-  assert.equal(singleE.compaction, `${OQ4E}#fast`,
+  assert.equal(singleE.compaction, `${OQ4E}#lead`,
     "single-e does not override the global oQ4h compaction pin")
-  const { "(model)": _model, compaction: _compaction, ...agents } = singleE
+  assert.equal(singleE.title, `${OQ4E}#fast`, "the global oQ4h title pin would force a model swap")
+  const { "(model)": _model, compaction: _compaction, title: _title, ...agents } = singleE
   assert.deepEqual(agents, SINGLE_E_AGENTS)
 })
 
@@ -143,15 +148,16 @@ test("criterion 5: opencode.json's top-level fallback model is oQ4h", async () =
     "opencode.json's fallback default model is not the primary (oQ4h) model")
 })
 
-test("criterion 6: opencode.json pins the built-in compaction agent to oQ4h#fast", async () => {
+test("criterion 6: opencode.json pins the built-in compaction agent to oQ4h#lead", async () => {
   // The compaction agent is built in and carries a GLOBAL model pin. Left on
   // oQ4e while the primary is oQ4h, every compaction event unloads oQ4h to load
   // oQ4e and the next agent turn unloads it again — oMLX is single-resident, so
-  // that is load-thrash. The pin must move to the primary model.
+  // that is load-thrash. The pin must move to the primary model, at the
+  // orchestrator's effort: another effort misses the prompt cache.
   const config = JSON.parse(await readFile(join(repo, "opencode.json"), "utf8"))
   assert.ok(config.agents && config.agents.compaction,
     "opencode.json declares no agents.compaction entry to pin")
-  assert.equal(config.agents.compaction.model, `omlx/${NEW}#fast`,
+  assert.equal(config.agents.compaction.model, `omlx/${NEW}#lead`,
     "opencode.json's global compaction pin is not the primary (oQ4h) model")
 })
 
@@ -163,9 +169,10 @@ test("criterion 7: split states an explicit oQ4e model and compaction, its 10 ag
   assert.ok(split, "profiles.yaml has no split profile")
   assert.equal(split["(model)"], OQ4E,
     "split does not pin its base model to oQ4e; it inherits the oQ4h fallback")
-  assert.equal(split.compaction, `${OQ4E}#fast`,
+  assert.equal(split.compaction, `${OQ4E}#lead`,
     "split does not override the global oQ4h compaction pin")
-  const { "(model)": _model, compaction: _compaction, ...agents } = split
+  assert.equal(split.title, `${OQ4E}#fast`, "the global oQ4h title pin would force a model swap")
+  const { "(model)": _model, compaction: _compaction, title: _title, ...agents } = split
   assert.deepEqual(agents, SPLIT_AGENTS)
 })
 
@@ -207,7 +214,12 @@ test("AC4: PROFILE=<name> ./bin/render-profile exits 0 for each remaining profil
   // removed model. Runs in an isolated fixture because bin/render-profile
   // overwrites the ACTIVE rendered profile.
   const activeProfile = join(repo, "opencode.profile.local.json")
-  const activeProfileBefore = await readFile(activeProfile, "utf8")
+  // Gitignored, so it is absent on a fresh checkout such as CI.
+  const readActiveProfile = () => readFile(activeProfile, "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null
+    throw error
+  })
+  const activeProfileBefore = await readActiveProfile()
   await mkdir(tempRoot, { recursive: true })
   const fixture = await mkdtemp(join(tempRoot, "render-profile-"))
   try {
@@ -231,7 +243,7 @@ test("AC4: PROFILE=<name> ./bin/render-profile exits 0 for each remaining profil
         assert.equal(rendered.agents.verify.model, SPLIT_OQ8E_REF)
       }
     }
-    assert.equal(await readFile(activeProfile, "utf8"), activeProfileBefore,
+    assert.equal(await readActiveProfile(), activeProfileBefore,
       "rendering the fixture changed the active opencode.profile.local.json")
   } finally {
     await rm(fixture, { recursive: true, force: true })

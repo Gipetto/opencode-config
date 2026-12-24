@@ -7,12 +7,11 @@ permissions:
   - action: edit
     resource: "*"
     effect: deny
+  # The weekly job runs with --auto, which approves everything not denied, and
+  # agents start from allow-all. Keep this deny first.
   - action: shell
-    resource: "wt *"
-    effect: allow
-  - action: shell
-    resource: "cd *"
-    effect: allow
+    resource: "*"
+    effect: deny
   - action: shell
     resource: "ls *"
     effect: allow
@@ -20,22 +19,37 @@ permissions:
     resource: "jq *"
     effect: allow
   - action: shell
-    resource: "gh pr *"
+    resource: "head *"
+    effect: allow
+  - action: shell
+    resource: "tail *"
+    effect: allow
+  - action: shell
+    resource: "wc *"
+    effect: allow
+  - action: shell
+    resource: "grep *"
+    effect: allow
+  - action: shell
+    resource: "sort *"
+    effect: allow
+  - action: shell
+    resource: "uniq *"
+    effect: allow
+  - action: shell
+    resource: "pwd*"
+    effect: allow
+  - action: shell
+    resource: "cd *"
+    effect: allow
+  - action: shell
+    resource: "gh pr list *"
+    effect: allow
+  - action: shell
+    resource: "gh pr view *"
     effect: allow
   - action: shell
     resource: "gh repo view *"
-    effect: allow
-  - action: shell
-    resource: "git worktree prune *"
-    effect: allow
-  - action: shell
-    resource: "git -C * worktree prune *"
-    effect: allow
-  - action: shell
-    resource: "git rev-parse *"
-    effect: allow
-  - action: shell
-    resource: "git -C * rev-parse *"
     effect: allow
   - action: shell
     resource: "git status *"
@@ -44,58 +58,69 @@ permissions:
     resource: "git -C * status *"
     effect: allow
   - action: shell
-    resource: "git push *"
+    resource: "git rev-parse *"
+    effect: allow
+  - action: shell
+    resource: "git -C * rev-parse *"
+    effect: allow
+  - action: shell
+    resource: "git symbolic-ref refs/remotes/origin/HEAD"
+    effect: allow
+  - action: shell
+    resource: "git symbolic-ref --short refs/remotes/origin/HEAD"
+    effect: allow
+  - action: shell
+    resource: "git -C * symbolic-ref refs/remotes/origin/HEAD"
+    effect: allow
+  - action: shell
+    resource: "git -C * symbolic-ref --short refs/remotes/origin/HEAD"
+    effect: allow
+  - action: shell
+    resource: "git worktree list *"
+    effect: allow
+  - action: shell
+    resource: "git -C * worktree list *"
+    effect: allow
+  - action: shell
+    resource: "git worktree prune *"
+    effect: allow
+  - action: shell
+    resource: "git -C * worktree prune *"
+    effect: allow
+  - action: shell
+    resource: "wt list *"
+    effect: allow
+  - action: shell
+    resource: "wt -C * list *"
+    effect: allow
+  - action: shell
+    resource: "wt remove *"
+    effect: allow
+  - action: shell
+    resource: "wt -C * remove *"
+    effect: allow
+  # wt remove needs an explicit branch and no flags: bare, it removes the current
+  # worktree; -f and -D discard uncommitted or unmerged work.
+  - action: shell
+    resource: "wt remove"
     effect: deny
   - action: shell
-    resource: "git -C * push *"
+    resource: "wt -C * remove"
     effect: deny
   - action: shell
-    resource: "git branch -D*"
+    resource: "wt remove -*"
     effect: deny
   - action: shell
-    resource: "git branch -d*"
+    resource: "wt remove * -*"
     effect: deny
   - action: shell
-    resource: "git reset *"
+    resource: "wt -C * remove -*"
     effect: deny
   - action: shell
-    resource: "git checkout *"
+    resource: "wt -C * remove * -*"
     effect: deny
-  - action: shell
-    resource: "git -C * checkout *"
-    effect: deny
-  - action: shell
-    resource: "git switch *"
-    effect: deny
-  - action: shell
-    resource: "git -C * switch *"
-    effect: deny
-  - action: shell
-    resource: "git pull *"
-    effect: deny
-  - action: shell
-    resource: "git -C * pull *"
-    effect: deny
-  - action: shell
-    resource: "git fetch *"
-    effect: deny
-  - action: shell
-    resource: "git -C * fetch *"
-    effect: deny
-  - action: shell
-    resource: "git merge *"
-    effect: deny
-  - action: shell
-    resource: "git -C * merge *"
-    effect: deny
-  - action: shell
-    resource: "git rebase *"
-    effect: deny
-  - action: shell
-    resource: "git -C * rebase *"
-    effect: deny
-  - action: shell
-    resource: "rm *"
+  - action: subagent
+    resource: "*"
     effect: deny
   - action: kindex*
     resource: "*"
@@ -123,9 +148,14 @@ Hard safety rules (never violate):
   `wt remove <branch>` with no force flags.
 - If a worktree's PR state cannot be determined, do NOT remove it; report it.
 
+Shell is limited to read-only lookups, `git worktree prune`, and
+`wt remove <branch>`. Avoid loops, scripts and redirects; if a command is
+denied, do not look for a way around it: skip that item and report it.
+
 Procedure:
 1. Discover main repositories: each directory in /Users/shawn/Projects whose
    `.git` is a directory (a main checkout), not a file (a linked worktree).
+   `ls -ld /Users/shawn/Projects/*/.git` shows which: `d` is a directory.
    Skip sibling worktrees named `<repo>.<slug>` as scan roots.
 2. For each main repo, determine its default branch (`git -C <repo> symbolic-ref
    refs/remotes/origin/HEAD` or fall back to the branch of the primary

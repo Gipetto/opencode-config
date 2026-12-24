@@ -25,6 +25,9 @@ and `split` uses oQ4e for most agents with the 27B oQ8e for scout/verify.
 `opencode.json`'s top-level `model` is the fallback used when a profile sets
 no `model:` key. `default_agent` is `orchestrator` and `subagent_depth` is 1,
 so subagents do not spawn further subagents.
+`compaction.background` is off: OpenCode would otherwise write the summary while
+the agent is still working, and a second concurrent request turns off oMLX's
+speculative decoding.
 
 `profiles.yaml` maps agents to models per profile. `PROFILE=split make render`
 writes the gitignored `opencode.profile.local.json` and reloads the server;
@@ -50,7 +53,7 @@ moves all of them to NemoChonk Nano 95B.
 | critic | subagent | Adversarial reviewer for plans and clean critical results; can apply a persona skill. Temperature from the server default for varied samples. | 20 | edit deny; bash `sim`, read-only git, rg |
 | refute | subagent | Tries to disprove each review or critic finding in a fresh context; only survivors go back to implement. | 20 | edit deny; bash read-only git, rg |
 | eval-coder | subagent | Recreates a deliberately deleted factory module in an isolated evaluation workspace so the hidden tests pass. | 50 | edit/write/patch deny by default; allowed in ./** and /Users/shawn/Projects/model-eval/workspaces/**; shell limited to pytest/rg/grep/ls/cat/head/tail/wc/sort/uniq/pwd and read-only git; no subagents |
-| wt-cleanup | subagent | Weekly worktree cleanup: removes merged/closed worktrees safely via Worktrunk, reports the rest. | 60 | edit deny; shell allowlist (wt, ls, jq, gh pr/repo view, read-only git) with push/branch-delete/reset/checkout/switch/pull/fetch/merge/rebase/rm denied |
+| wt-cleanup | subagent | Weekly worktree cleanup: removes merged/closed worktrees safely via Worktrunk, reports the rest. | 60 | edit and subagent deny; shell deny-by-default with an allowlist (`wt list`, `wt remove <branch>` without flags, `git worktree prune`, read-only ls/jq/gh/git) |
 
 ## Workflow
 
@@ -122,8 +125,8 @@ source is no longer needed.
 ## Permissions
 
 Top-level `gh` reads (view, list, diff, checks, runs, searches) are allowed;
-gh mutations (`gh pr create/edit/close`) and everything else matching `gh*`
-require approval. `git push` and its aliases are denied globally; only the
+gh mutations outside `gh pr` and `gh issue`, and everything else matching `gh*`,
+require approval. `gh pr merge` is denied: agents never merge. `git push` and its aliases are denied globally; only the
 orchestrator may push, through `git pbs`, and never to main. Secrets live in `secrets/` and are
 referenced with `{file:}` interpolation; the directory is gitignored and its
 contents are never printed. Repetition protection is native and strict:
