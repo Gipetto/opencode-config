@@ -314,8 +314,8 @@ test("uses the active conversation topic for Kindex context and falls back only 
 
   try {
     const cleanup = await (await import(compactionUrl("topic-context-fallback"))).default.setup(ctx)
-    await hooks.get("compaction")({ sessionID: "topic-session", system: [] })
-    await hooks.get("compaction")({ sessionID: "fallback-session", system: [] })
+    await hooks.get("compaction")({ sessionID: "topic-session", system: [], messages: [] })
+    await hooks.get("compaction")({ sessionID: "fallback-session", system: [], messages: [] })
 
     const topicArgs = contextCalls[0]
     const fallbackArgs = contextCalls[1]
@@ -366,7 +366,7 @@ test("runs Kindex from the current project directory rather than a subdirectory 
 
   try {
     const cleanup = await (await import(compactionUrl("project-directory-cwd"))).default.setup(ctx)
-    await hooks.get("compaction")({ sessionID: "location-session", system: [] })
+    await hooks.get("compaction")({ sessionID: "location-session", system: [], messages: [] })
 
     assert.equal(spawned.length, 1)
     assert.deepEqual(spawned[0].args.slice(1, 3), ["context", "--topic"])
@@ -592,6 +592,7 @@ test("compaction does not wait for an in-flight idle capture before it returns",
     hookCall = hooks.get("compaction")({
       sessionID: "queued-session",
       system: [],
+      messages: [],
     })
     hookCall.catch(() => {})
     const outcome = await Promise.race([
@@ -619,6 +620,9 @@ test("compaction does not wait for an in-flight idle capture before it returns",
   }
 })
 
+const messageTexts = (event) =>
+  event.messages.flatMap((message) => message.content.map((part) => String(part.text)))
+
 test("reloads policy text and injects it for context and compaction hooks", async () => {
   const hooks = new Map()
   const fakeCtx = {
@@ -636,7 +640,7 @@ test("reloads policy text and injects it for context and compaction hooks", asyn
 
   await writeFile(process.env.KINDEX_POLICY_PATH, "policy two")
   await utimes(process.env.KINDEX_POLICY_PATH, new Date(Date.now() + 2_000), new Date(Date.now() + 2_000))
-  const compaction = { system: [], sessionID: "policy-session" }
+  const compaction = { system: [], messages: [], sessionID: "policy-session" }
   await hooks.get("compaction")(compaction)
   assert.ok(compaction.system.some((part) => part.text === "policy two"))
 })
@@ -669,13 +673,13 @@ test("re-probes kin availability at compaction after a failed startup probe", as
     })
     assert.equal(probeCount, 1)
 
-    const compaction = { sessionID: "probe-session", system: [] }
+    const compaction = { sessionID: "probe-session", system: [], messages: [] }
     await hooks.get("compaction")(compaction)
     assert.equal(probeCount, 2)
     assert.ok(commands.some((args) => args[0] === "kin" && args[1] === "context"))
-    assert.ok(compaction.system.some((part) => part.text.includes("decisions: ship the plugin")))
+    assert.ok(messageTexts(compaction).some((text) => text.includes("decisions: ship the plugin")))
 
-    await hooks.get("compaction")({ sessionID: "probe-session", system: [] })
+    await hooks.get("compaction")({ sessionID: "probe-session", system: [], messages: [] })
     assert.equal(probeCount, 2)
   } finally {
     delete globalThis.Bun
@@ -2499,8 +2503,8 @@ test("never runs two kin children at once across plugin instances", async () => 
     // hold peak to 1 by itself and kinChain goes unexercised.
     assert.notEqual(lockStateA, lockStateB,
       "test premise: each plugin instance has its own state root, so no .kin-lock directory is shared")
-    const first = hooksA.get("compaction")({ sessionID: "lock-session-a", system: [] })
-    const second = hooksB.get("compaction")({ sessionID: "lock-session-b", system: [] })
+    const first = hooksA.get("compaction")({ sessionID: "lock-session-a", system: [], messages: [] })
+    const second = hooksB.get("compaction")({ sessionID: "lock-session-b", system: [], messages: [] })
     await waitFor(() => active > 0)
     await new Promise((resolve) => setTimeout(resolve, 150))
     assert.equal(peak, 1, `criterion: two plugin instances must not overlap kin children (peak=${peak})`)
@@ -2600,9 +2604,9 @@ test("file lock serialises kin across separate module instances", async () => {
     for (const [mod, dir, sink, messages] of pairs) {
       cleanups.push(await mod.default.setup(instance(dir, sink, messages)))
     }
-    const firstRun = sinks[0].get("compaction")({ sessionID: "flock-session-a", system: [] })
+    const firstRun = sinks[0].get("compaction")({ sessionID: "flock-session-a", system: [], messages: [] })
     await waitFor(() => active > 0)
-    const secondRun = sinks[1].get("compaction")({ sessionID: "flock-session-b", system: [] })
+    const secondRun = sinks[1].get("compaction")({ sessionID: "flock-session-b", system: [], messages: [] })
     await new Promise((resolve) => setTimeout(resolve, 400))
     assert.equal(peak, 1, `criterion: separate module instances must not overlap kin children (peak=${peak})`)
     const drain = async () => {
@@ -2690,9 +2694,9 @@ test("captures never overlap even when an interactive call proceeds under lock c
     for (const [mod, dir, sink] of [[captureMod, dirs[0], sinks[0]], [contextMod, dirs[1], sinks[1]]]) {
       cleanups.push(await mod.default.setup(instance(dir, sink)))
     }
-    const capture = sinks[0].get("compaction")({ sessionID: "interactive-a", system: [] })
+    const capture = sinks[0].get("compaction")({ sessionID: "interactive-a", system: [], messages: [] })
     await waitFor(() => kinds.includes("compact-hook"))
-    const context = sinks[1].get("compaction")({ sessionID: "interactive-b", system: [] })
+    const context = sinks[1].get("compaction")({ sessionID: "interactive-b", system: [], messages: [] })
     // Lock held by A's gated compact-hook child: B's capture attempt must skip, so the
     // only way a `context` spawn appears is the interactive path proceeding unlocked.
     await waitFor(async () => kinds.includes("context"), 400, 25)
@@ -2737,18 +2741,20 @@ test("memory plugin skips orientation while a capture holds the kin lock", async
     })
     const lockDir = compactionPlugin.kinLockDirFor(stateRoot)
     await mkdir(lockDir, { recursive: true })
-    const event = { sessionID: "orient-session", system: [] }
+    const event = { sessionID: "orient-session", system: [], messages: [] }
     await hooks.get("compaction")(event)
     assert.equal(spawned.some((line) => line.includes("kin context")), false,
       `criterion: orientation must not start a second kin stream (spawned=${spawned.join(" | ")})`)
-    assert.equal(event.system.some((entry) => String(entry.text).includes("Kindex orientation")), false)
+    assert.equal(messageTexts(event).some((text) => text.includes("Kindex orientation")), false)
 
     await rm(lockDir, { recursive: true, force: true })
-    const released = { sessionID: "orient-session", system: [] }
+    const released = { sessionID: "orient-session", system: [], messages: [] }
     await hooks.get("compaction")(released)
     assert.ok(spawned.some((line) => line.includes("kin context")),
       "criterion: orientation still runs when no capture holds the lock")
-    assert.ok(released.system.some((entry) => String(entry.text).includes("Kindex orientation")))
+    assert.ok(messageTexts(released).some((text) => text.includes("Kindex orientation")))
+    assert.equal(released.system.some((entry) => String(entry.text).includes("Kindex orientation")), false,
+      "orientation in the system prompt would discard the prompt cache at compaction")
   } finally {
     delete globalThis.Bun
   }
@@ -3132,7 +3138,7 @@ test("the compaction hook is not debounced by the idle cooldown", async () => {
       event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
     }
     const cleanup = await mod.default.setup(ctx)
-    await hooks.get("compaction")({ sessionID: "idle-compact-session", system: [] })
+    await hooks.get("compaction")({ sessionID: "idle-compact-session", system: [], messages: [] })
     const captured = await waitFor(async () => compactHookCalls(spawned) > 0, 40, 5)
     assert.equal(captured, true,
       "criterion: the compaction hook must capture immediately regardless of idleCooldownMs")
@@ -3182,7 +3188,7 @@ test("a compaction capture skips instead of waiting when the machine-wide kin lo
     // which would hang the run instead of reporting a red test. Race it against the
     // bound so the failure is fast, and swallow a late rejection so it cannot surface
     // as an unhandled rejection after the test ends.
-    hookCall = hooks.get("compaction")({ sessionID: "compact-lock-session", system: [] })
+    hookCall = hooks.get("compaction")({ sessionID: "compact-lock-session", system: [], messages: [] })
     hookCall.catch(() => {})
     const outcome = await Promise.race([
       hookCall.then(() => "hook"),
@@ -3253,13 +3259,14 @@ test("the compaction hook still injects durable memory with captureOnCompact fal
       event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
     }
     cleanup = await mod.default.setup(ctx)
-    const event = { sessionID: "compact-context-session", system: [] }
+    const event = { sessionID: "compact-context-session", system: [], messages: [] }
     await hooks.get("compaction")(event)
     assert.ok(spawned.some(({ args }) => args.includes("context")),
       `criterion: the compaction hook must still call kin context (spawned=${spawned.map(({ args }) => args.join(" ")).join(" | ")})`)
-    assert.ok(event.system.some((part) => part.type === "text" &&
-      String(part.text).startsWith("Durable project memory from Kindex:\n\n")),
-      "criterion: the compaction hook must still push the durable-memory block into event.system")
+    assert.ok(messageTexts(event).some((text) => text.startsWith("Durable project memory from Kindex:\n\n")),
+      "criterion: the compaction hook must still append the durable-memory block to event.messages")
+    assert.deepEqual(event.system, [],
+      "criterion: the durable-memory block must stay out of the system prompt")
     assert.equal(compactHookCalls(spawned), 0,
       "criterion: captureOnCompact false must not spawn a compact-hook child")
     await cleanup()
@@ -4421,7 +4428,7 @@ const primeFixture = async ({
     event: { subscribe: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) },
   }
   const cleanup = await mod.default.setup(ctx)
-  return { mod, spawned, hooks, cleanup }
+  return { mod, ctx, spawned, hooks, cleanup }
 }
 
 // Captures the plugin's log output. The warning convention in this plugin is
@@ -4558,6 +4565,50 @@ test("logs one warning when the session prime exits non-zero", async () => {
 // Criterion 2 (keep-property). Regression this catches: a warning added on the success
 // path too, or a prime that stops pushing its stdout, or one that re-primes on every
 // context event. GREEN before and after — it pins the unchanged successful behaviour.
+// Regression this catches: any system text that differs between a normal turn and its
+// compaction, which makes the model server reprocess the whole conversation.
+test("compaction sends the same system prompt as the session's normal turns", async () => {
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-prefix-state-"))
+  const directory = join(root, "prefix-proj")
+  const sessionID = "prefix-session"
+  let cleanup
+  try {
+    const fixture = await primeFixture({
+      moduleUrl: "../plugins/kindex-compaction/index.js?instance=prefix",
+      stateRoot, directory, workspaceID: "ws-prefix",
+      spawn: (args) => ({
+        stdout: readableStream(args.includes("prime") ? "# Kindex primed context" : "compaction-only memory"),
+        stderr: readableStream(""),
+        exited: Promise.resolve(0),
+        kill() {},
+      }),
+    })
+    cleanup = fixture.cleanup
+    fixture.ctx.session.context = async () => [userMessage("u1", "keep the cache")]
+    const memoryHooks = new Map()
+    await memoryPlugin.setup({
+      ...fixture.ctx,
+      options: { stateRoot },
+      session: { async hook(name, callback) { memoryHooks.set(name, callback) } },
+    })
+    const send = async (name) => {
+      const event = { sessionID, system: [{ type: "text", text: "base" }], messages: [] }
+      await fixture.hooks.get(name)(event)
+      await memoryHooks.get(name)(event)
+      return event
+    }
+    const turn = await send("context")
+    const compaction = await send("compaction")
+    assert.ok(turn.system.some((part) => part.text === "# Kindex primed context"))
+    assert.deepEqual(compaction.system, turn.system)
+    assert.ok(messageTexts(compaction).some((text) => text.includes("compaction-only memory")))
+  } finally {
+    await cleanup?.()
+    resetKinLockForTests()
+    delete globalThis.Bun
+  }
+})
+
 test("a successful prime pushes its block once and logs no warning", async () => {
   const stateRoot = await mkdtemp(join(tempRoot, "kindex-prime-success-state-"))
   const directory = join(root, "prime-success-proj")
@@ -6506,7 +6557,7 @@ test("persist-on-compaction criterion 1: false mode journals the pre-compaction 
       idleCooldownMs: 0, captureOnIdle: false,
       extraOptions: { captureOnCompact: false },
     })
-    await fixture.hooks.get("compaction")({ sessionID, system: [] })
+    await fixture.hooks.get("compaction")({ sessionID, system: [], messages: [] })
     const store = createJournalStore(stateRoot, directory)
     const persisted = await waitFor(async () =>
       (await store.read(sessionID)).messages.some((item) => item.source?.includes(tail)), 100, 5)
@@ -6556,7 +6607,7 @@ test("persist-on-compaction criterion 2: false mode does not await an in-flight 
     })
     fixture.feed.push(idleEvent(sessionID, directory, "ws-persist-c2"))
     await kinStarted
-    hookCall = fixture.hooks.get("compaction")({ sessionID, system: [] })
+    hookCall = fixture.hooks.get("compaction")({ sessionID, system: [], messages: [] })
     hookCall.catch(() => {})
     const outcome = await Promise.race([
       hookCall.then(() => "hook"),
@@ -6614,7 +6665,7 @@ test("persist-on-compaction criterion 3: repeated compaction preserves existing 
     const tail = "new pre-compaction tail criterion 3"
     fixture.ctx.session.context = async () => [userMessage("u-new", tail)]
     const hook = fixture.hooks.get("compaction")
-    await hook({ sessionID, system: [] })
+    await hook({ sessionID, system: [], messages: [] })
     const firstPersisted = await waitFor(async () =>
       (await store.read(sessionID)).messages.some((item) => item.source?.includes(tail)), 100, 5)
     assert.equal(firstPersisted, true, "criterion 3 premise: the first compaction must persist a new tail")
@@ -6622,7 +6673,7 @@ test("persist-on-compaction criterion 3: repeated compaction preserves existing 
     const firstNew = first.messages.find((item) => item.source?.includes(tail))
     const firstChunkCount = firstNew.chunks.length
 
-    await hook({ sessionID, system: [] })
+    await hook({ sessionID, system: [], messages: [] })
     await sleep(50)
     const after = await store.read(sessionID)
     const newItems = after.messages.filter((item) => item.source?.includes(tail))
@@ -6668,7 +6719,7 @@ test("persist-on-compaction criterion 4: persistence failure is logged without c
       idleCooldownMs: 0, captureOnIdle: false,
       extraOptions: { captureOnCompact: false },
     })
-    const event = { sessionID, system: [] }
+    const event = { sessionID, system: [], messages: [] }
     await fixture.hooks.get("compaction")(event)
     const logged = await waitFor(() => lines.some((line) =>
       line.includes(sessionID) && !line.includes("sweep skipped")), 100, 5)
@@ -6732,7 +6783,7 @@ test("persist-on-compaction criterion 5 (deferred): later deletion/startup drain
     await kinStarted
     const tail = "pre-compaction tail criterion 5"
     fixture.ctx.session.context = async () => [userMessage("u-tail", tail)]
-    hookCall = fixture.hooks.get("compaction")({ sessionID, system: [] })
+    hookCall = fixture.hooks.get("compaction")({ sessionID, system: [], messages: [] })
     hookCall.catch(() => {})
     // Let the hook reach its persistence/context path while the capture remains gated.
     await sleep(150)
@@ -6771,7 +6822,7 @@ test("persist-on-compaction criterion 6: true mode still captures inline", async
       idleCooldownMs: 0, captureOnIdle: false,
       extraOptions: { captureOnCompact: true },
     })
-    await fixture.hooks.get("compaction")({ sessionID, system: [] })
+    await fixture.hooks.get("compaction")({ sessionID, system: [], messages: [] })
     const captured = await waitFor(() => compactHookCalls(fixture.spawned) > 0, 100, 5)
     assert.equal(captured, true, "criterion 6: captureOnCompact=true must still invoke compact-hook")
     await waitForDrain(createJournalStore(stateRoot, directory), sessionID, "criterion 6 capture")

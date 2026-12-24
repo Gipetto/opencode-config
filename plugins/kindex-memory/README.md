@@ -30,8 +30,10 @@ parent environment; there is no `env` option.
    on change; if it is missing or empty, nothing is injected.
 3. **`compaction` hook.** Injects the policy again, then runs `kin context`
    (subcommand only, no flags; 5s timeout, project directory as cwd),
-   truncates the output to 4000 characters, and pushes it under the heading
-   "## Kindex orientation (regenerated at compaction)".
+   truncates the output to 4000 characters, and appends it as a final user
+   message under the heading "## Kindex orientation (regenerated at
+   compaction)". It stays out of the system prompt so that the compaction
+   request keeps the session's prompt cache.
 4. **Failures are silent.** Non-zero exits, timeouts and spawn errors all
    collapse to empty output; on timeout the child is killed, then SIGKILL'd
    after 1 second. Nothing this plugin does can break a session — or report a

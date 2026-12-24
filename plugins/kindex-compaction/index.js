@@ -938,6 +938,11 @@ export default Plugin.define({
     })
 
     await ctx.session.hook("compaction", async (event) => {
+      // The system prompt must match the context hook's byte for byte, or the model
+      // server reprocesses the whole conversation. Reuse the prime, never start one:
+      // anything specific to compaction goes at the end of the messages instead.
+      const prime = await primed.get(event.sessionID)
+      if (prime?.status === "success" && prime.stdout) event.system.push({ type: "text", text: prime.stdout })
       const { messages } = opt.captureOnCompact
         ? await capture(event.sessionID, true, opt.interactiveLockWaitMs)
         : await compactionSnapshot(event.sessionID).catch((error) => {
@@ -945,7 +950,12 @@ export default Plugin.define({
             return { messages: [] }
           })
       const block = await contextBlock(conversationTopic(messages, fallbackTopic), !opt.captureOnCompact)
-      if (block) event.system.push({ type: "text", text: `Durable project memory from Kindex:\n\n${block}` })
+      if (block) {
+        event.messages.push({
+          role: "user",
+          content: [{ type: "text", text: `Durable project memory from Kindex:\n\n${block}` }],
+        })
+      }
     })
 
     const controller = new AbortController()

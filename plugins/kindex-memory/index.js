@@ -124,9 +124,13 @@ export default Plugin.define({
         )
 
         if (orientation) {
-          event.system.push({
-            type: "text",
-            text: "## Kindex orientation (regenerated at compaction)\n\n" + orientation,
+          // Not the system prompt: changing that discards the server's prompt cache.
+          event.messages.push({
+            role: "user",
+            content: [{
+              type: "text",
+              text: "## Kindex orientation (regenerated at compaction)\n\n" + orientation,
+            }],
           })
         }
       } catch {
