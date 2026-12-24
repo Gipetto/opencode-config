@@ -20,4 +20,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # bin/render-profile needs the Python yq (jq syntax); the runner ships the
+      # unrelated Go yq under the same name.
+      - run: pipx install yq==3.4.3
       - run: make test

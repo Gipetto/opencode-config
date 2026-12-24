@@ -209,7 +209,12 @@ test("AC4: PROFILE=<name> ./bin/render-profile exits 0 for each remaining profil
   // removed model. Runs in an isolated fixture because bin/render-profile
   // overwrites the ACTIVE rendered profile.
   const activeProfile = join(repo, "opencode.profile.local.json")
-  const activeProfileBefore = await readFile(activeProfile, "utf8")
+  // Gitignored, so it is absent on a fresh checkout such as CI.
+  const readActiveProfile = () => readFile(activeProfile, "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null
+    throw error
+  })
+  const activeProfileBefore = await readActiveProfile()
   await mkdir(tempRoot, { recursive: true })
   const fixture = await mkdtemp(join(tempRoot, "render-profile-"))
   try {
@@ -233,7 +238,7 @@ test("AC4: PROFILE=<name> ./bin/render-profile exits 0 for each remaining profil
         assert.equal(rendered.agents.verify.model, SPLIT_OQ8E_REF)
       }
     }
-    assert.equal(await readFile(activeProfile, "utf8"), activeProfileBefore,
+    assert.equal(await readActiveProfile(), activeProfileBefore,
       "rendering the fixture changed the active opencode.profile.local.json")
   } finally {
     await rm(fixture, { recursive: true, force: true })
