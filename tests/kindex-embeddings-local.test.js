@@ -19,7 +19,6 @@ assert.ok(existsSync(join(REPO, "flake.nix")),
   `derived REPO ${REPO} has no flake.nix; test file is not inside <repo>/tests/`)
 const FLAKE = join(REPO, "flake.nix")
 const README = join(REPO, "README.md")
-const INSTALL_SH = join(REPO, "install.sh")
 const NIGHTLY_PLIST = join(REPO, "launchd/com.kindex.nightly.plist")
 const NIGHTLY_BIN = join(REPO, "bin/kindex-nightly")
 // The readonly suite never hardcodes a home path: the live config directory is
@@ -963,43 +962,6 @@ print(len(v))
   assert.equal(out, String(LOCAL_DIMENSIONS),
     `model encoded ${out} dims, expected ${LOCAL_DIMENSIONS}`)
   await rm(dir, { recursive: true, force: true }).catch(() => {})
-})
-
-test("readonly: install.sh CMDS, the README launcher count, and the uninstall rm list agree", async () => {
-  // Regression this catches (criterion 18): kin-embed is added to install.sh
-  // but the README count / uninstall rm line is left behind (or the reverse),
-  // so an uninstall silently leaves a stale launcher on PATH.
-  // RED TODAY: install.sh CMDS has no kin-embed and the README still says
-  // "eight" with an eight-name rm list.
-  const install = await read(INSTALL_SH)
-  const cmdsLine = install.match(/^CMDS=\(([^)]*)\)/m)
-  assert.ok(cmdsLine, "install.sh has no `CMDS=(...)` line to parse")
-  const cmds = new Set(cmdsLine[1].trim().split(/\s+/).filter(Boolean))
-  const readme = await read(README)
-  // The README launcher count: the sentence that counts the launchers
-  // install.sh symlinks ("symlinks the <N> launchers").
-  const countMatch = readme.match(/symlinks the (\w+) launchers/)
-  assert.ok(countMatch,
-    "README has no `symlinks the <N> launchers` sentence to parse the count from")
-  const WORDS = { eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13 }
-  const word = countMatch[1].toLowerCase()
-  assert.ok(word in WORDS, `README launcher count is the unparseable word ${JSON.stringify(word)}`)
-  const count = WORDS[word]
-  // The uninstall rm line: `rm ~/.local/bin/{a,b,c}`.
-  const rmMatch = readme.match(/rm ~\/\.local\/bin\/\{([^}]*)\}/)
-  assert.ok(rmMatch, "README has no `rm ~/.local/bin/{...}` uninstall line to parse")
-  const rmList = new Set(rmMatch[1].split(",").map((s) => s.trim()).filter(Boolean))
-  assert.ok(cmds.has("kin-embed"),
-    "install.sh CMDS does not include kin-embed (install.sh:18)")
-  assert.ok(rmList.has("kin-embed"),
-    "the README uninstall rm list does not include kin-embed")
-  assert.equal(count, cmds.size,
-    `README says ${count} launchers but install.sh CMDS lists ${cmds.size} `
-    + `(${[...cmds].join(", ")})`)
-  assert.deepEqual([...rmList].sort(), [...cmds].sort(),
-    "the README uninstall rm list and install.sh CMDS are not the same set: "
-    + `rm-only=${[...rmList].filter((x) => !cmds.has(x))}, `
-    + `cmds-only=${[...cmds].filter((x) => !rmList.has(x))}`)
 })
 
 test("readonly: no tracked file still names the retired vendored model or 384", async () => {

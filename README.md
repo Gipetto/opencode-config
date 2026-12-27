@@ -187,19 +187,21 @@ committed deliberately, not automatically.
 
 This repo is a Nix flake that vendors the agent tooling. Layout:
 
-- `flake.nix` — pins and builds twelve packages: `kindex` (bin `kin`),
+- `flake.nix` — pins and builds the packages: `kindex` (bin `kin`),
   `kindex-mcp` (same derivation, bin `kin-mcp`), `kin-embed`, `gitnexus`,
   `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, `caddy`,
-  `opencode` and `splash` (both Apple Silicon only). Two further launchers,
-  `opencoded` and `oc`, wrap `bin/opencode` and are not flake packages.
+  `opencode` and `splash` (both Apple Silicon only). The
+  `opencoded` and `oc` launchers wrap `bin/opencode` and are not flake packages.
 - `patches/` — patches applied to vendored builds (e.g. the kindex
   provider-default wrapper patch).
 - `bin/` — one launcher script per command. Each launcher resolves its own
   real path (so it works via a `~/.local/bin` symlink), builds from this
   repo's flake (`nix build --no-link --print-out-paths "$REPO#<pkg>"`), and
   execs the binary.
-- `install.sh` — symlinks the thirteen launchers into `~/.local/bin`.
+- `install.sh` — symlinks the launchers into `~/.local/bin`.
   Idempotent; safe to re-run.
+- `uninstall.sh` — removes the links in `~/.local/bin` that point into this
+  repo's `bin/`, and nothing else.
 
 `patches/kindex-wrapper-provider-default.patch` repoints kindex's config
 defaults at a local endpoint: in `src/kindex/config.py` it adds
@@ -244,8 +246,7 @@ git clone <this repo> ~/.config/opencode
 Make sure `~/.local/bin` is on `PATH` in your shell profile, then verify
 with `kin --version` and `gitnexus --version` outside any devshell.
 
-To uninstall, remove the thirteen symlinks:
-`rm ~/.local/bin/{kin,kin-mcp,kin-embed,gitnexus,sim,advocate,meditate,pact,signet-eval,splash,opencode,opencoded,oc}`.
+To remove the launcher links, run `./uninstall.sh`.
 
 To refresh a pin:
 
