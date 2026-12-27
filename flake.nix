@@ -1,5 +1,5 @@
 {
-  description = "Vendored agent tooling for ~/.config/opencode (opencode, kindex, gitnexus, sim, advocate, meditate, pact, signet-eval)";
+  description = "Vendored agent tooling for ~/.config/opencode (opencode, kindex, gitnexus, sim, advocate, meditate, pact, signet-eval, splash)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/0dd31db7e6dbf9ce05697c4545f6fe01accec994";
@@ -424,6 +424,47 @@
           };
         };
 
+        # Splash — local inference engine (upstream's prebuilt runtime, Apple
+        # Silicon only; needs macOS 26.4 or later). Ships its own Python.
+        splash = pkgs.stdenvNoCC.mkDerivation rec {
+          pname = "splash";
+          version = "1.9.2";
+
+          src = pkgs.fetchurl {
+            url = "https://github.com/incoai/splash/releases/download/${version}/splash-${version}-arm64-macos26.tar.gz";
+            hash = "sha256-H9lvXk1bITk1VE9+Qq7+Mr0kvlfAzBp4ApJjjlMrQZw=";
+          };
+
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          dontBuild = true;
+          # Stripping or rewriting install names would invalidate upstream's code
+          # signatures, and llguidance's header has no room for a longer name.
+          dontFixup = true;
+
+          # Same entry point as upstream's Homebrew formula.
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/libexec/splash"
+            cp -R . "$out/libexec/splash/"
+            makeWrapper "$out/libexec/splash/python/bin/python3" "$out/bin/splash" \
+              --add-flags "-s -u $out/libexec/splash/install/launcher.py"
+            runHook postInstall
+          '';
+
+          doInstallCheck = true;
+          installCheckPhase = ''
+            HOME="$TMPDIR" "$out/bin/splash" --version | grep -F "${version}"
+          '';
+
+          meta = {
+            description = "Local inference engine for Apple silicon (splash)";
+            homepage = "https://github.com/incoai/splash";
+            license = pkgs.lib.licenses.asl20;
+            mainProgram = "splash";
+            platforms = [ "aarch64-darwin" ];
+          };
+        };
+
         perSystemPackages = {
           # One derivation provides both kin and kin-mcp.
           kindex = kindex-pkg;
@@ -435,7 +476,7 @@
           # Passwordless proxy in front of the OpenCode server (see Caddyfile).
           caddy = pkgs.caddy;
         } // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
-          inherit opencode;
+          inherit opencode splash;
         };
       in
       {
