@@ -187,18 +187,18 @@ committed deliberately, not automatically.
 
 This repo is a Nix flake that vendors the agent tooling. Layout:
 
-- `flake.nix` — pins and builds eleven packages: `kindex` (bin `kin`),
+- `flake.nix` — pins and builds twelve packages: `kindex` (bin `kin`),
   `kindex-mcp` (same derivation, bin `kin-mcp`), `kin-embed`, `gitnexus`,
   `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, `caddy`,
-  and `opencode` (Apple Silicon only). Two further launchers, `opencoded` and
-  `oc`, wrap `bin/opencode` and are not flake packages.
+  `opencode` and `splash` (both Apple Silicon only). Two further launchers,
+  `opencoded` and `oc`, wrap `bin/opencode` and are not flake packages.
 - `patches/` — patches applied to vendored builds (e.g. the kindex
   provider-default wrapper patch).
 - `bin/` — one launcher script per command. Each launcher resolves its own
   real path (so it works via a `~/.local/bin` symlink), builds from this
   repo's flake (`nix build --no-link --print-out-paths "$REPO#<pkg>"`), and
   execs the binary.
-- `install.sh` — symlinks the twelve launchers into `~/.local/bin`.
+- `install.sh` — symlinks the thirteen launchers into `~/.local/bin`.
   Idempotent; safe to re-run.
 
 `patches/kindex-wrapper-provider-default.patch` repoints kindex's config
@@ -220,6 +220,14 @@ edits in the `LLMConfig`/`EmbeddingConfig` defaults region of
 0.46.0 hardcodes `api.openai.com` in `llm.py`, so an env-var base URL has no
 effect there — a `LOCAL_LLM_BASE_URL` patch is tracked as deferred.
 
+`splash` is an inference engine that oMLX starts and stops itself; it needs
+macOS 26.4 or later. oMLX finds `~/.local/bin/splash` and passes its own port
+and API key, so clients keep talking to oMLX. Turn it on per model in oMLX
+(Model Settings → Advanced → Use external engine). Run `splash --version` once
+after installing or changing the pin, so the download does not exceed oMLX's
+30-second version check, then restart oMLX, which caches the version. For
+manual runs `bin/splash` defaults to port 8001, because oMLX uses 8000.
+
 `~/.local/bin` must be on `PATH`: `opencode.json` launches `kin-mcp` and
 `gitnexus` as bare commands, so they must resolve through those symlinks.
 `nix` must also be on `PATH` (every launcher calls `nix build`); on this
@@ -236,8 +244,8 @@ git clone <this repo> ~/.config/opencode
 Make sure `~/.local/bin` is on `PATH` in your shell profile, then verify
 with `kin --version` and `gitnexus --version` outside any devshell.
 
-To uninstall, remove the twelve symlinks:
-`rm ~/.local/bin/{kin,kin-mcp,kin-embed,gitnexus,sim,advocate,meditate,pact,signet-eval,opencode,opencoded,oc}`.
+To uninstall, remove the thirteen symlinks:
+`rm ~/.local/bin/{kin,kin-mcp,kin-embed,gitnexus,sim,advocate,meditate,pact,signet-eval,splash,opencode,opencoded,oc}`.
 
 To refresh a pin:
 
@@ -259,6 +267,8 @@ To refresh a pin:
   its derivation, taking the hash from
   `nix store prefetch-file <tarball url>`. Read the comment beside `version`
   first; it records why the pin is held.
+- Splash is a prebuilt release archive: update `version` and `hash` together
+  the same way, using the `splash-<version>-arm64-macos26.tar.gz` asset.
 
 Then rebuild (`nix build '.#<pkg>'`) and re-run `./install.sh`. All fetches
 — flake inputs and the in-derivation GitNexus recipe alike — go over public

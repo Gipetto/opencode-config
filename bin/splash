@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# managed by opencode-config, install with ./install.sh from the repo root
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  LINK="$(readlink "$SELF")"
+  case "$LINK" in
+    /*) SELF="$LINK" ;;
+    *) SELF="$(dirname "$SELF")/$LINK" ;;
+  esac
+done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+
+# oMLX's menu bar app starts this with a minimal PATH that lacks nix
+export PATH="$PATH:/nix/var/nix/profiles/default/bin"
+
+# default for manual runs, since oMLX owns 8000; oMLX passes its own --port
+export SPLASH_PORT=8001
+
+OUT="$(nix build --no-link --print-out-paths "$REPO#splash")"
+exec "$OUT/bin/splash" "$@"

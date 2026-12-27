@@ -981,7 +981,7 @@ test("readonly: install.sh CMDS, the README launcher count, and the uninstall rm
   const countMatch = readme.match(/symlinks the (\w+) launchers/)
   assert.ok(countMatch,
     "README has no `symlinks the <N> launchers` sentence to parse the count from")
-  const WORDS = { eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 }
+  const WORDS = { eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13 }
   const word = countMatch[1].toLowerCase()
   assert.ok(word in WORDS, `README launcher count is the unparseable word ${JSON.stringify(word)}`)
   const count = WORDS[word]
