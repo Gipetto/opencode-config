@@ -197,7 +197,7 @@ This repo is a Nix flake that vendors the agent tooling. Layout:
 
 - `flake.nix` — pins and builds the packages: `kindex` (bin `kin`),
   `kindex-mcp` (same derivation, bin `kin-mcp`), `kin-embed`, `gitnexus`,
-  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, `caddy`,
+  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, `caddy`, `cf`,
   `opencode` and `splash` (both Apple Silicon only). The
   `opencoded` and `oc` launchers wrap `bin/opencode` and are not flake packages.
 - `patches/` — patches applied to vendored builds (e.g. the kindex
