@@ -486,6 +486,7 @@
             install -Dm644 package.json "$out/libexec/cf/package.json"
             cp -R dist "$out/libexec/cf/dist"
             makeWrapper ${pkgs.nodejs_22}/bin/node "$out/bin/cf" \
+              --prefix PATH : ${pkgs.nodejs_22}/bin \
               --add-flags "$out/libexec/cf/bin/cf"
             runHook postInstall
           '';

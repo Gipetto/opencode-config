@@ -99,10 +99,11 @@ test("criterion 1: flake.nix defines a cf derivation for npm cf 1.4.0 with the p
     `the cf derivation does not set sourceRoot "${CF_SOURCE_ROOT}"`)
 })
 
-test("criterion 2: the cf derivation installs bin/cf under $out/libexec/cf and wraps $out/bin/cf with pkgs.nodejs_22", async () => {
-  // Falsifier: bin/cf not installed to $out/libexec/cf/, no $out/bin/cf, or the
+test("criterion 2: the cf derivation installs bin/cf under $out/libexec/cf and wraps $out/bin/cf with pkgs.nodejs_22 on PATH", async () => {
+  // Falsifier: bin/cf not installed to $out/libexec/cf/, no $out/bin/cf, the
   // wrapper does not name this flake's pkgs.nodejs_22 — in which case the CLI
-  // only runs against a system node.
+  // only runs against a system node — or the wrapper puts no PATH entry for
+  // that same package, so npm/npx spawned by cf resolve off the caller's PATH.
   const flake = await readFile(join(repo, "flake.nix"), "utf8")
   const block = cfDerivationBlock(flake)
   assert.match(block, /\$out\/libexec\/cf\/bin\/cf/,
@@ -113,6 +114,13 @@ test("criterion 2: the cf derivation installs bin/cf under $out/libexec/cf and w
     "$out/bin/cf is not wrapped with this flake's pkgs.nodejs_22")
   assert.match(block, /--add-flags\s+"\$out\/libexec\/cf\/bin\/cf"/,
     "the $out/bin/cf wrapper does not pass $out/libexec/cf/bin/cf as its program argument")
+  // Pinned node's bin directory on PATH: --prefix and --suffix both put
+  // npm/npx from this flake's nodejs_22 ahead of / behind the caller's PATH.
+  // Red while the wrapper passes no PATH at all, and red if the entry points
+  // at another package or a bare `node`.
+  assert.match(block,
+    /--(?:prefix|suffix)\s+PATH\s*:\s*\$\{pkgs\.nodejs_22\}\/bin/,
+    "the $out/bin/cf wrapper does not add this flake's ${pkgs.nodejs_22}/bin to PATH")
 })
 
 test("criterion 3: the cf meta sets mainProgram cf, a Cloudflare description, and cross-platform platforms", async () => {
