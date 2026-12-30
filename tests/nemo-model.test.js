@@ -90,10 +90,14 @@ const PRE_REMOVAL_MODELS = {
 
 // The stale entry the current change removes (AC1). Every other snapshot entry
 // is preserved byte-identically (AC2): key set = snapshot keys minus this key.
+// The single-gguf change adds Qwen3.8-Flash-Next-UD-Q4_K_XL on top, asserted in
+// tests/single-gguf-model.test.js; the key set here is snapshot minus the
+// removed key plus that new id.
 const REMOVED_MODEL_IDS = ["Qwen3.8-27B-MLX-6bit"]
 const PRESERVED_MODEL_IDS = Object.keys(PRE_REMOVAL_MODELS).filter(
   (id) => !REMOVED_MODEL_IDS.includes(id),
 )
+const ADDED_MODEL_IDS = ["Qwen3.8-Flash-Next-UD-Q4_K_XL"]
 
 // AC1 + AC2, as one literal entry. Variants are asserted as an id -> body map
 // (the config's list order carries no meaning; the ids are checked exactly).
@@ -205,16 +209,17 @@ test("AC5 keep: top-level fallback model and global compaction pin stay on oQ4h"
     "opencode.json's global compaction pin is no longer oQ4h#lead")
 })
 
-test("AC1-AC2: the 6bit model is removed and every other registry entry is preserved", async () => {
+test("AC1-AC2: the 6bit model is removed, every other registry entry is preserved, and the registry gains only the GGUF id", async () => {
   // Red while the 6bit key remains, while the key set is not exactly the
-  // pre-removal snapshot minus that key, or if any preserved entry differs from
-  // its fixed pre-removal literal snapshot.
+  // pre-removal snapshot minus that key plus the new GGUF id, or if any
+  // preserved entry differs from its fixed pre-removal literal snapshot.
   const models = await omlxModels()
   for (const id of REMOVED_MODEL_IDS) {
     assert.ok(!(id in models),
       `providers.omlx.models still contains stale entry "${id}"`)
   }
-  assert.deepEqual(Object.keys(models).sort(), [...PRESERVED_MODEL_IDS].sort())
+  assert.deepEqual(Object.keys(models).sort(),
+    [...PRESERVED_MODEL_IDS, ...ADDED_MODEL_IDS].sort())
   for (const id of PRESERVED_MODEL_IDS) {
     assert.deepEqual(models[id], PRE_REMOVAL_MODELS[id],
       `providers.omlx.models["${id}"] changed, but only the 6bit entry may be removed`)

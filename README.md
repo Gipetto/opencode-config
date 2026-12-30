@@ -20,7 +20,8 @@ Flash-Next models (oQ4e and oQ4h, 256k context), the Qwen 3.6 35B A3B MoE
 (oQ4e, 150k context with 32k/64k variants), the Jundot Qwen 3.8 27B oQ8e MTP
 (150k context), and NemoChonk Nano 95B A7B Preview. The primary model is
 `omlx/Qwen3.8-Flash-Next-oQ4h-mtp`; `single-h` and `single-e` are single-model
-profiles for oQ4h and oQ4e, `nemo` is a single-model profile for NemoChonk,
+profiles for oQ4h and oQ4e, `single-gguf` is the GGUF/Splash single-model
+profile for the same model, `nemo` is a single-model profile for NemoChonk,
 and `split` uses oQ4e for most agents with the 27B oQ8e for scout/verify.
 `opencode.json`'s top-level `model` is the fallback used when a profile sets
 no `model:` key. `default_agent` is `orchestrator` and `subagent_depth` is 1,

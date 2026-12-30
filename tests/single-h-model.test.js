@@ -94,11 +94,13 @@ const SPLIT_AGENTS = {
   verify: SPLIT_OQ8E_REF,
 }
 
-test("criterion 1: profiles.yaml defines exactly nemo, single-e, single-h, split", () => {
+test("criterion 1: profiles.yaml defines exactly nemo, single-e, single-gguf, single-h, split", () => {
   // Red while the qwen4 profile still exists: the current change removes it
-  // (AC3), so the exact profile set is the four remaining profiles.
+  // (AC3), so the exact profile set is the four remaining profiles plus the
+  // single-gguf profile this change adds.
   const profiles = parseProfiles(repo)
-  assert.deepEqual(Object.keys(profiles).sort(), ["nemo", "single-e", "single-h", "split"])
+  assert.deepEqual(Object.keys(profiles).sort(),
+    ["nemo", "single-e", "single-gguf", "single-h", "split"])
   assert.equal(profiles.single, undefined, "a profile named `single` still exists")
   assert.equal(profiles.qwen4, undefined, "the qwen4 profile still exists")
 })
@@ -208,11 +210,12 @@ test("keep: only single/single-e changed; no oQ4h leaks outside single-h", () =>
 })
 
 test("AC4: PROFILE=<name> ./bin/render-profile exits 0 for each remaining profile", async () => {
-  // Keep-property: these profiles reference only models that stay in the
-  // registry, so rendering exits 0 both before and after the stale-model
-  // removal. Red after the removal if any remaining profile dangles a ref to a
-  // removed model. Runs in an isolated fixture because bin/render-profile
-  // overwrites the ACTIVE rendered profile.
+  // Keep-property: the four pre-existing profiles reference only models that
+  // stay in the registry, so rendering them exits 0 both before and after the
+  // stale-model removal; single-gguf additionally requires the new GGUF entry.
+  // Red if any profile dangles a ref to a removed or unregistered model. Runs
+  // in an isolated fixture because bin/render-profile overwrites the ACTIVE
+  // rendered profile.
   const activeProfile = join(repo, "opencode.profile.local.json")
   // Gitignored, so it is absent on a fresh checkout such as CI.
   const readActiveProfile = () => readFile(activeProfile, "utf8").catch((error) => {
@@ -232,7 +235,7 @@ test("AC4: PROFILE=<name> ./bin/render-profile exits 0 for each remaining profil
     ])
     await chmod(join(fixture, "bin/render-profile"), 0o755)
     // A resolved execFile promise is the exit-0 assertion; a nonzero exit rejects.
-    for (const profile of ["single-e", "single-h", "split", "nemo"]) {
+    for (const profile of ["single-e", "single-h", "split", "nemo", "single-gguf"]) {
       await run("./bin/render-profile", [], {
         cwd: fixture,
         env: { ...process.env, PROFILE: profile },

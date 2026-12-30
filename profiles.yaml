@@ -41,6 +41,23 @@ profiles:
       scout: omlx/Qwen3.8-Flash-Next-oQ4h-mtp#fast
       verify: omlx/Qwen3.8-Flash-Next-oQ4h-mtp#fast
 
+  # GGUF/Splash build of the same model as single-h.
+  single-gguf:
+    model: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL
+    agents:
+      compaction: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#lead
+      title: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#fast
+      orchestrator: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#lead
+      plan: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#think
+      critic: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#think
+      review: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#think
+      refute: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#gate
+      proportionality: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#gate
+      implement: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#fast
+      test: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#fast
+      scout: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#fast
+      verify: omlx/Qwen3.8-Flash-Next-UD-Q4_K_XL#fast
+
   split:
     model: omlx/Qwen3.8-Flash-Next-oQ4e-mtp
     agents:
