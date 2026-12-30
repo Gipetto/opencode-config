@@ -80,6 +80,15 @@ permissions:
     resource: "jq *"
     effect: allow
   - action: shell
+    resource: "nix build *"
+    effect: allow
+  - action: shell
+    resource: "nix eval *"
+    effect: allow
+  - action: shell
+    resource: "nix flake show *"
+    effect: allow
+  - action: shell
     resource: "xmllint --xpath *"
     effect: allow
   - action: shell
