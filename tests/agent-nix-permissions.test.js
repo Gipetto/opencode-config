@@ -12,17 +12,28 @@ import { promisify } from "node:util"
 // files are parsed as TEXT with a small local frontmatter-rule helper; no test
 // here runs `nix`, `make`, or the network.
 //
-// Red-behavior while the four agents carry no nix allowance (criteria 5).
+// Red-behavior for the two inspection-only agents (review, proportionality)
+// while they still carry the `nix build *` allowance (amended criteria 5, 6).
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..")
 const run = promisify(execFile)
 
-// --- Criterion 5: the exact allowlist every in-scope agent must carry --------
-// Split to match the criterion's two halves: the nix-namespaced set is exact,
-// while jq/rg are membership requirements (a shell-allow nix filter can never
-// see them).
-const NIX_ALLOW = ["nix build *", "nix eval *", "nix flake show *"]
+// --- Criterion 5: the exact allowlist each in-scope agent must carry ---------
+// Split to match the criterion's two halves: the nix-namespaced set is exact
+// per agent, while jq/rg are membership requirements (a shell-allow nix filter
+// can never see them). `nix build *` is derivation builds — arbitrary execution,
+// network on input fetch, store writes — so only verify and implement may carry
+// it; review and proportionality are inspection-only.
+const NIX_ALLOW_BUILD = ["nix build *", "nix eval *", "nix flake show *"]
+const NIX_ALLOW_READONLY = ["nix eval *", "nix flake show *"]
+const NIX_ALLOW = {
+  verify: NIX_ALLOW_BUILD,
+  implement: NIX_ALLOW_BUILD,
+  review: NIX_ALLOW_READONLY,
+  proportionality: NIX_ALLOW_READONLY,
+}
 const NON_NIX_ALLOW = ["jq *", "rg *"]
 const IN_SCOPE = ["verify", "implement", "review", "proportionality"]
+const BUILD_FORBIDDEN_AGENTS = ["review", "proportionality"]
 
 // --- Criterion 6: resources no agent may allow -------------------------------
 const FORBIDDEN = ["nix flake update", "nix run *", "nix profile *",
@@ -103,21 +114,23 @@ function findRule(rules, action, resource, effect) {
   return rules.find((r) => r.action === action && r.resource === resource && r.effect === effect)
 }
 
-// --- Criterion 5: exact nix/jq/rg shell allowlist ----------------------------
+// --- Criterion 5: exact per-agent nix/jq/rg shell allowlist -------------------
 for (const name of IN_SCOPE) {
-  test(`criterion 5: agents/${name}.md allowlists exactly the read-only nix/jq/rg resources`, async () => {
-    // Falsifier: a missing `nix build *` (etc.) allow rule, one of the five
-    // demoted to `effect: deny`, an extra `nix *` or `nix flake update *`
-    // resource added to the nix set, or a rule recorded under an action other
+  test(`criterion 5: agents/${name}.md allowlists exactly its read-only nix/jq/rg resources`, async () => {
+    // Falsifier: a missing expected allow rule (e.g. `nix eval *`), one of the
+    // expected resources demoted to `effect: deny`, an extra `nix *` or
+    // `nix flake update *` resource added to the nix set, `nix build *` added
+    // to review/proportionality, or a rule recorded under an action other
     // than `shell`.
+    const expected = NIX_ALLOW[name]
     const rules = await agentRules(name)
     const allowedNix = rules
       .filter((r) => r.action === "shell" && r.effect === "allow" && /^nix\b/.test(r.resource))
       .map((r) => r.resource)
       .sort()
-    assert.deepEqual(allowedNix, [...NIX_ALLOW].sort(),
-      `criterion 5: agents/${name}.md shell-allow nix resources must be exactly ${NIX_ALLOW.join(", ")}`)
-    for (const resource of [...NIX_ALLOW, ...NON_NIX_ALLOW]) {
+    assert.deepEqual(allowedNix, [...expected].sort(),
+      `criterion 5: agents/${name}.md shell-allow nix resources must be exactly ${expected.join(", ")}`)
+    for (const resource of [...expected, ...NON_NIX_ALLOW]) {
       assert.ok(findRule(rules, "shell", resource, "allow"),
         `criterion 5: agents/${name}.md has no action: shell / resource: "${resource}" / effect: allow rule`)
     }
@@ -146,6 +159,24 @@ test("criterion 6: no agents/*.md allows a mutating nix or home-manager command"
     }
   }
   assert.deepEqual(offenders, [], `criterion 6: forbidden allow rules found:\n${offenders.join("\n")}`)
+})
+
+test("criterion 6: agents/review.md and agents/proportionality.md do not allow nix build", async () => {
+  // Falsifier: an `action: shell` / `nix build *` / `effect: allow` rule in
+  // either inspection-only agent, or a broad `nix *`/`nix` allow there, which
+  // would hand derivation builds (arbitrary execution, network, store writes)
+  // to agents that only inspect flake attributes.
+  const offenders = []
+  for (const name of BUILD_FORBIDDEN_AGENTS) {
+    const rules = await agentRules(name)
+    for (const rule of rules) {
+      if (rule.effect !== "allow" || rule.action !== "shell") continue
+      if (rule.resource === "nix build *" || rule.resource === "nix *" || rule.resource === "nix")
+        offenders.push(`agents/${name}.md allows "${rule.resource}"`)
+    }
+  }
+  assert.deepEqual(offenders, [],
+    `criterion 6: nix build must not be shell-allowed in review/proportionality:\n${offenders.join("\n")}`)
 })
 
 // --- Criterion 7: keep-properties --------------------------------------------

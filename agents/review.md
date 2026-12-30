@@ -32,9 +32,6 @@ permissions:
     resource: "jq *"
     effect: allow
   - action: shell
-    resource: "nix build *"
-    effect: allow
-  - action: shell
     resource: "nix eval *"
     effect: allow
   - action: shell
