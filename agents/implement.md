@@ -65,6 +65,9 @@ permissions:
     resource: "make check *"
     effect: allow
   - action: shell
+    resource: "node --test *"
+    effect: allow
+  - action: shell
     resource: "git status *"
     effect: allow
   - action: shell

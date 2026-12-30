@@ -214,6 +214,25 @@ test("criterion 7: agents/implement.md keeps its edit allow and test-file edit d
   }
 })
 
+// --- Criterion 9: implement may run targeted node tests -----------------------
+test("criterion 9: implement allows node --test and verify/test keep theirs", async () => {
+  // Falsifier: no `action: shell` / `node --test *` / `effect: allow` rule in
+  // agents/implement.md (the current state), that rule present with
+  // `effect: deny`, or recorded under an action other than `shell`; and, for
+  // the keep-half, the same rule removed or flipped in verify.md or test.md.
+  const NODE_TEST = "node --test *"
+  const implement = await agentRules("implement")
+  assert.ok(findRule(implement, "shell", NODE_TEST, "allow"),
+    `criterion 9: agents/implement.md has no action: shell / resource: "${NODE_TEST}" / effect: allow rule`)
+  assert.ok(!findRule(implement, "shell", NODE_TEST, "deny"),
+    `criterion 9: agents/implement.md must not deny action: shell resource: "${NODE_TEST}"`)
+  for (const name of ["verify", "test"]) {
+    const rules = await agentRules(name)
+    assert.ok(findRule(rules, "shell", NODE_TEST, "allow"),
+      `criterion 9: agents/${name}.md no longer allows action: shell / resource: "${NODE_TEST}"`)
+  }
+})
+
 test("criterion 7: agents/test.md, scout.md, critic.md, refute.md are byte-for-byte unchanged", async () => {
   // Falsifier: any byte change to the four out-of-scope agent files. Evidence is
   // `git diff --quiet HEAD -- <paths>` against the committed blobs, so an
