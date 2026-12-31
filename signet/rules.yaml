@@ -207,25 +207,28 @@
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
     - "contains(parameters, '/tmp/')"
+    - "any_of(parameters, ['> /tmp/', '>/tmp/', '>>/tmp/', '>> /tmp/', 'cp ', 'mv ', 'tee ', 'touch ', 'mkdir ', 'install '])"
     - "not(any_of(parameters, ['$TMPDIR', '/var/folders']))"
   action: DENY
   reason: >-
     Scratch files belong under $TMPDIR/opencode, the per-user temp area, not
     the shared /tmp, which is world-readable, predictable, and cleaned
-    differently across machines.
+    differently across machines. The rule requires a write-shaped command, so
+    reading or inspecting a path under /tmp is not denied.
   alternative: "Write scratch files under $TMPDIR/opencode instead of /tmp."
 
 # --- Secrets ----------------------------------------------------------------------------
 - name: block_secrets_disclosure
   tool_pattern: "Bash|bash|exec_command|shell|Read|read|Grep|grep"
   conditions:
-    - "contains(parameters, 'secrets/')"
+    - "or(matches(file_path, '(^|/)secrets/') || matches(filePath, '(^|/)secrets/') || matches(parameters, '(^|\\s|/)secrets/'))"
     - "or(any_of(parameters, ['cat ', 'head ', 'tail ', 'less ', 'more ', 'rg ', 'grep ', 'jq ']) || param_contains(file_path, 'secrets/') || param_contains(filePath, 'secrets/'))"
   action: DENY
   reason: >-
     Anything under secrets/ is a credential by location; printing or reading it
     into a transcript discloses it to every log, trace, and model context that
-    transcript reaches.
+    transcript reaches. The match requires a left boundary, so a directory named
+    my-secrets/ is not treated as the protected secrets/ directory.
   alternative: Ask the user to fetch the specific value they need.
 
 # --- Agent self-modification --------------------------------------------------------------
