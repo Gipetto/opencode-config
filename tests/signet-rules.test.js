@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { execFile } from "node:child_process"
+import { execFile, execFileSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -13,9 +13,12 @@ import { promisify } from "node:util"
 // writes or copies under ~/.signet, and no test runs `signet-eval`, `nix`,
 // `make`, install.sh, or the network.
 //
-// `signet/rules.yaml` is parsed as TEXT by the small reader below — the repo's
-// tests deliberately avoid a YAML dependency (see tests/agent-nix-permissions.js
-// and tests/helpers/parse-profiles.js, which uses yq, not a JS YAML package).
+// `signet/rules.yaml` is parsed with `yq -j`, the repo's established YAML route
+// (see tests/helpers/parse-profiles.js, used by nemo-model/single-h-model/
+// single-gguf-model tests). This machine's yq is the jq-wrapper flavor
+// (kislyuk-style): `-j` selects JSON output, so the parse is `yq -j . <file>`
+// plus JSON.parse. The helper itself is profiles-shaped (it flattens
+// `.profiles` into an agent map), so only its invocation is reusable here.
 // Every expected value is a literal contract string transcribed from the
 // criteria, never read back out of the draft.
 //
@@ -87,8 +90,8 @@ const KEEP = ["profiles.yaml", "flake.nix", "Makefile", "README.md"]
 const PREEXISTING = "primeTimeoutMs"
 const PREEXISTING_CONTEXT = "abandonAfterChunks"
 
-// --- Minimal YAML reader for the documented ruleset shape ---------------------
-// The file is a bare list of block mappings:
+// --- YAML route: `yq -j`, same as tests/helpers/parse-profiles.js ------------
+// The ruleset is a bare list of block mappings:
 //   - name: ...
 //     tool_pattern: ...
 //     conditions:
@@ -96,171 +99,11 @@ const PREEXISTING_CONTEXT = "abandonAfterChunks"
 //     action: DENY
 //     ensure:
 //       check: ...
-// Values are scalars or lists of scalars; one nested mapping (`ensure`) is kept
-// as a real object. Quoted scalars are unquoted; a `conditions` item keeps its
-// inner text verbatim so predicate arguments survive.
-//
-// Indentation is the only structure this reader tracks, and it is tracked with
-// an explicit stack rather than a single "current list key" variable: a rule
-// nests at exactly two depths (rule fields at the item's own indent, `ensure`
-// fields deeper), so a sibling key after a block must pop the block. The reader
-// is pinned by the "parser self-test" cases below, which feed it an inline
-// well-formed ruleset; those must stay green regardless of whether
-// signet/rules.yaml exists, so a valid draft can never fail on parsing.
-function unquote(value) {
-  const m = value.match(/^(['"])([\s\S]*)\1$/)
-  if (!m) return value
-  // A double-quoted YAML scalar resolves backslash escapes; a single-quoted one
-  // is literal. `ensure.check` routinely carries an embedded quote
-  // ("test -d \"$TMPDIR/opencode\""), and a draft that writes it that way is
-  // valid, so the escapes must not survive into the asserted value.
-  return m[1] === '"' ? m[2].replace(/\\"/g, '"').replace(/\\\\/g, "\\") : m[2]
-}
-
-// Splits "key: value" on the first colon that is not inside quotes. A condition
-// predicate legitimately carries colons inside its quoted argument
-// (`param_contains(parameters, 'key: value')`), so a naive first-colon split
-// would read the key as `param_contains(parameters, 'key` and lose the item.
-function splitPair(line) {
-  let quote = null
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]
-    if (quote) {
-      if (ch === quote) quote = null
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      continue
-    }
-    if (ch === ":") {
-      const after = line[i + 1]
-      if (after !== undefined && after !== " " && after !== "\t") continue
-      return [line.slice(0, i).trim(), line.slice(i + 1).trim()]
-    }
-  }
-  return null
-}
-
-const BLOCK_INDICATORS = ["|", "|-", "|+", ">", ">-", ">+"]
-
-function parseRules(text, path = RULES) {
-  const lines = text.split(/\r?\n/)
-  const body = []
-  for (const line of lines) {
-    // Header comments are checked separately as text; strip comments and blanks.
-    if (/^\s*#/.test(line) || !/\S/.test(line)) continue
-    body.push(line.replace(/\s+$/, ""))
-  }
-  assert.ok(body.length > 0, `${path} has no YAML content`)
-  // Criterion 1: a bare list, not a mapping with a version/default_action wrapper.
-  const topKey = body.findIndex((l) => /^[A-Za-z_][A-Za-z0-9_]*:/.test(l))
-  assert.equal(topKey, -1,
-    `criterion 1: ${path} must be a bare YAML list, but it has a top-level mapping key at line ${topKey + 1}: ${body[topKey]}`)
-  for (const key of ["version", "default_action"]) {
-    assert.ok(!new RegExp(`^\\s*${key}\\s*:`, "m").test(text),
-      `criterion 1: ${path} must not carry a \`${key}:\` wrapper key`)
-  }
-  assert.match(body[0], /^-/,
-    `criterion 1: ${path} must open with a list item ("- name: ..." or a bare "-"), found: ${body[0]}`)
-
-  const rules = []
-  let rule = null
-  // Stack of currently open block collections, innermost last. `indent` is the
-  // column a member of that collection starts at; `kind` is "list" or "map".
-  const stack = []
-  let folded = null
-
-  const popTo = (indent) => {
-    // A collection stays open only while its members start at or past its own
-    // member indent. A key at a shallower column is a sibling of the key that
-    // opened the block, so the block closes: `reason:` at the rule-field column
-    // must land on the rule, not inside the `ensure:` mapping above it.
-    while (stack.length > 0 && indent < stack[stack.length - 1].indent) stack.pop()
-  }
-
-  for (const line of body) {
-    const indent = line.length - line.replace(/^\s+/, "").length
-    const content = line.trim()
-
-    // Continuation of a folded/literal scalar: every line deeper than the scalar
-    // key's own indent belongs to it. Joined with spaces and collapsed, which is
-    // what a folded block means for the prose fields (`reason`, `alternative`).
-    if (folded && indent > folded.indent) {
-      folded.parts.push(content)
-      continue
-    }
-    if (folded) {
-      folded.owner[folded.key] = folded.parts.join(" ").trim()
-      folded = null
-    }
-
-    // A new list item at column 0 opens a rule; a deeper "-" is a member of the
-    // innermost open list (a `conditions` entry).
-    if (indent === 0 && /^-(\s|$)/.test(content)) {
-      const rest = content.replace(/^-\s*/, "")
-      rule = { __order: rules.length }
-      rules.push(rule)
-      stack.length = 0
-      if (!rest) continue
-      const pair = splitPair(rest)
-      assert.ok(pair, `${path}: rule item is not a key/value pair: ${line}`)
-      const [key, value] = pair
-      if (value === "") {
-        rule[key] = []
-        stack.push({ kind: "list", indent: indent + 1, obj: rule[key], key })
-      } else if (BLOCK_INDICATORS.includes(value)) {
-        folded = { indent, owner: rule, key, parts: [] }
-      } else {
-        rule[key] = unquote(value)
-      }
-      continue
-    }
-
-    assert.ok(rule, `${path}: line before the first rule item: ${line}`)
-    popTo(indent)
-    const top = stack[stack.length - 1]
-
-    if (/^-(\s|$)/.test(content)) {
-      const member = content.replace(/^-\s*/, "")
-      assert.ok(top && top.kind === "list",
-        `${path}: list item with no owning key: ${line}`)
-      assert.ok(Array.isArray(top.obj),
-        `${path}: list item under \`${top.key}\` which is not a list: ${line}`)
-      top.obj.push(unquote(member))
-      continue
-    }
-
-    const pair = splitPair(content)
-    assert.ok(pair, `${path}: unparseable line: ${line}`)
-    const [key, value] = pair
-    if (value === "") {
-      // Opens a block collection. `ensure` is a mapping; every other empty-valued
-      // key in this shape is a list.
-      if (key === "ensure") {
-        rule.ensure = {}
-        stack.push({ kind: "map", indent: indent + 1, obj: rule.ensure, key })
-      } else {
-        rule[key] = []
-        stack.push({ kind: "list", indent: indent + 1, obj: rule[key], key })
-      }
-      continue
-    }
-    if (BLOCK_INDICATORS.includes(value)) {
-      const owner = top && top.kind === "map" ? top.obj : rule
-      folded = { indent, owner, key, parts: [] }
-      continue
-    }
-    // A scalar at the nested-map's depth belongs to that map (`ensure.check`),
-    // not to the rule.
-    if (top && top.kind === "map") top.obj[key] = unquote(value)
-    else rule[key] = unquote(value)
-  }
-  if (folded) folded.owner[folded.key] = folded.parts.join(" ").trim()
-  assert.ok(rules.length > 0, `${path} parsed to zero rules`)
-  return rules
-}
-
+// `yq -j .` renders it as JSON, so parsing is one exec plus JSON.parse: quoted
+// scalars are unquoted, folded and literal block scalars collapse the way YAML
+// says, a `conditions` item keeps its predicate text verbatim (colons, pipes and
+// quotes inside quoted arguments included), and `ensure` is a real mapping whose
+// keys cannot leak onto the rule. None of that needed a hand-written reader.
 async function rulesText() {
   assert.ok(existsSync(join(repo, RULES)),
     `criterion 1: ${RULES} does not exist — the draft ruleset has not been written`)
@@ -268,7 +111,19 @@ async function rulesText() {
 }
 
 async function parsedRules() {
-  return parseRules(await rulesText())
+  await rulesText()
+  // These shape guards stay guarded here rather than by a one-off sample: the
+  // criterion tests read positionally (`rule.name`, `Array.isArray(
+  // rule.conditions)`), so a yq that returned a wrapper mapping or stringified
+  // the condition list would turn every criterion red for the wrong reason.
+  const rules = JSON.parse(execFileSync("yq", ["-j", ".", join(repo, RULES)], { encoding: "utf8" }))
+  assert.ok(Array.isArray(rules) && rules.length > 0,
+    `criterion 1: ${RULES} must parse to a non-empty list, got ${typeof rules}`)
+  assert.ok(typeof rules[0] === "object" && !Array.isArray(rules[0]),
+    `criterion 1: ${RULES} must parse to a list of mappings`)
+  assert.ok(Array.isArray(rules[0].conditions),
+    `criterion 1: ${RULES} parsed, but its first rule's \`conditions\` is not a list`)
+  return rules
 }
 
 // Flattens a rule's condition predicates into one searchable string, including
@@ -301,194 +156,36 @@ const namesField = (condition, field) =>
   NAMED_FIELD_PREDICATES.some((pred) =>
     new RegExp(`\\b${pred}\\s*\\(\\s*${field}\\s*,`).test(condition))
 
-// --- Parser self-tests --------------------------------------------------------
-// These pin the reader itself against an inline, well-formed ruleset that
-// exercises every shape a real draft uses. They must stay green whether or not
-// signet/rules.yaml exists: without them, a syntactically valid draft could
-// fail the criterion tests on a reader bug rather than on its own content, and
-// a red that cannot be traced to the draft is a false red.
-//
-// Falsifier for all of them: a regression in parseRules/splitPair — e.g. a
-// sibling key after a block not popping the block (conditions swallowed), a
-// folded `reason:` continuation treated as an unparseable line, or a key/value
-// split on a colon inside a quoted predicate argument.
-const SAMPLE_RULES = `# signet draft ruleset — documentation only.
-# Installing is a manual copy, then signet-eval sign and signet-eval validate.
-- name: block-recursive-delete
-  tool_pattern: "Bash|bash|shell"
-  conditions:
-    - "any_of(parameters, ['rm -r', 'rm -rf', 'rm -fr'])"
-    - "not(param_contains(file_path, '$TMPDIR'))"
-    - "not(param_contains(filePath, '/var/folders'))"
-  action: DENY
-  reason: >-
-    Recursive deletion is irreversible and the agent has no undo,
-    so it is blocked outside the per-user temp area.
-  alternative: Ask the user to run the deletion themselves.
-
-- name: block-push-protected-ref
-  tool_pattern: "Bash|bash"
-  conditions:
-    - "param_contains(parameters, 'git push')"
-    - "param_contains(parameters, 'git pbs')"
-    - "any_of(parameters, ['main', 'master', 'dev', 'staging', 'HEAD', 'refs/heads/', '--force'])"
-  action: DENY
-  reason: Pushing a protected ref rewrites shared history.
-
-- name: ask-agent-permission-edit
-  tool_pattern: "Edit|edit|write"
-  conditions:
-    - "param_eq(file_path, 'opencode.json')"
-    - "param_eq(filePath, 'opencode.json')"
-    - "param_contains(parameters, 'key: value with a colon')"
-    - "any_of(parameters, ['agents/*.md', 'agents/*.md|opencode.json'])"
-  action: ASK
-  reason: |
-    Editing an agent permission file changes what every later session may do.
-    Ask first.
-  alternative: Edit a copy and let the user apply it.
-
-- name: ensure-temp-scratch-dir
-  tool_pattern: "Bash|bash"
-  conditions:
-    - "param_contains(parameters, '$TMPDIR/opencode')"
-  action: ENSURE
-  reason: Scratch files must land in the per-user temp area.
-  ensure:
-    check: "test -d \\"$TMPDIR/opencode\\""
-    timeout: 5
-    message: "Create the per-user scratch directory before writing."
-`
-
-test("parser self-test: a well-formed multi-rule ruleset parses to the expected shape", () => {
-  const rules = parseRules(SAMPLE_RULES, "inline sample")
-  assert.equal(rules.length, 4, "parser: expected 4 rules in the sample")
-  assert.deepEqual(rules.map((r) => r.name), [
-    "block-recursive-delete",
-    "block-push-protected-ref",
-    "ask-agent-permission-edit",
-    "ensure-temp-scratch-dir",
-  ])
-  // Each rule's `conditions` block is a list of exactly the predicates written.
-  assert.deepEqual(rules.map((r) => (Array.isArray(r.conditions) ? r.conditions.length : null)),
-    [3, 3, 4, 1], "parser: per-rule condition counts")
-  // A sibling key after a block (`action:` after `conditions:`) must not swallow
-  // the block's items or lose the key.
-  assert.deepEqual(rules.map((r) => r.action), ["DENY", "DENY", "ASK", "ENSURE"])
-  for (const rule of rules) {
-    assert.ok(rule.tool_pattern && rule.reason,
-      `parser: rule "${rule.name}" lost tool_pattern or reason`)
-  }
-})
-
-test("parser self-test: folded and literal block scalars collapse into one string", () => {
-  const rules = parseRules(SAMPLE_RULES, "inline sample")
-  const folded = rules[0].reason
-  assert.ok(!Array.isArray(folded), "parser: a folded `reason:` must be a string")
-  assert.match(folded, /Recursive deletion is irreversible/, "parser: folded reason lost its first line")
-  assert.match(folded, /per-user temp area\.$/, "parser: folded reason lost its continuation line")
-  assert.ok(!folded.includes("\n"), "parser: a folded block must collapse to one line")
-  assert.equal(rules[0].alternative, "Ask the user to run the deletion themselves.")
-  const literal = rules[2].reason
-  assert.match(literal, /agent permission file/, "parser: literal block reason lost its body")
-  assert.ok(!Array.isArray(literal), "parser: a literal `reason: |` must be a string")
-})
-
-test("parser self-test: conditions keep embedded colons, quotes and pipes verbatim", () => {
-  const rules = parseRules(SAMPLE_RULES, "inline sample")
-  const deletion = rules[0].conditions
-  assert.ok(deletion.some((c) => c.includes("rm -rf") && c.includes("rm -fr")),
-    `parser: any_of list with quoted arguments was mangled: ${JSON.stringify(deletion)}`)
-  assert.ok(deletion.some((c) => c.includes("not(") && c.includes("$TMPDIR")),
-    "parser: a negated predicate with an embedded $TMPDIR argument was mangled")
-  const pathed = rules[2].conditions
-  assert.ok(pathed.some((c) => c.includes("key: value with a colon")),
-    `parser: a colon inside a quoted predicate argument split the item: ${JSON.stringify(pathed)}`)
-  assert.ok(pathed.some((c) => c.includes("agents/*.md|opencode.json")),
-    "parser: a pipe inside a quoted predicate argument was mangled")
-})
-
-test("parser self-test: an ensure block keeps check, timeout and message off the rule", () => {
-  const rules = parseRules(SAMPLE_RULES, "inline sample")
-  const ensure = rules[3].ensure
-  assert.ok(ensure && typeof ensure === "object" && !Array.isArray(ensure),
-    "parser: `ensure:` must parse to a mapping")
-  assert.equal(ensure.check, 'test -d "$TMPDIR/opencode"')
-  assert.equal(ensure.timeout, "5")
-  assert.equal(ensure.message, "Create the per-user scratch directory before writing.")
-  // The nested keys must not leak onto the rule, which would let a stray
-  // top-level `check:` pass as an ensure field.
-  for (const key of ["check", "timeout", "message"])
-    assert.ok(!(key in rules[3]), `parser: ensure field \`${key}\` leaked onto the rule`)
-  // A sibling key after the ensure block (`reason:`) still lands on the rule.
-  assert.match(rules[3].reason, /per-user temp area/,
-    "parser: a rule field after an ensure block was absorbed into the block")
-})
-
-test("parser self-test: a bare top-level list item opens a rule", () => {
-  // Both spellings of a list item are legal YAML and a draft may use either.
-  const rules = parseRules("-\n  name: bare-item\n  action: DENY\n- name: inline-item\n  action: ASK",
-    "inline sample")
-  assert.equal(rules.length, 2)
-  assert.deepEqual(rules.map((r) => r.name), ["bare-item", "inline-item"])
-  assert.deepEqual(rules.map((r) => r.action), ["DENY", "ASK"])
-})
-
-test("parser self-test: rejects a version/default_action wrapper", () => {
-  // The reader's criterion-1 guards must stay live alongside the new shapes.
-  assert.throws(() => parseRules("version: 1\n- name: a\n  action: DENY", "inline sample"),
-    /bare YAML list/)
-  assert.throws(() => parseRules("- name: a\n  action: DENY\ndefault_action: DENY", "inline sample"),
-    /bare YAML list/)
-})
-
+// --- Pure-helper self-tests ---------------------------------------------------
 // The criteria 3/4 counting rule and the criterion 2 path-spelling rule are
-// pure predicates over parsed rules, so pin them here on inline rulesets.
-// Without this they would only ever run against a draft that does not exist yet,
-// and a counting rule that over-counts would look indistinguishable from the
-// missing file.
+// pure predicates over condition strings, so pin them here on literal arrays:
+// no file, no parse. Without these, a counting rule that over-counts would be
+// indistinguishable from a broken draft.
 //
 // Falsifier: `positiveConditions` failing to strip a `not(...)` (a temp
-// exemption counted as a second deletion rule), or `namesField` matching a field
-// name that appears only inside a quoted predicate value.
-const COUNTING_RULES = `
-- name: block-recursive-delete
-  tool_pattern: "Bash|bash"
-  conditions:
-    - "any_of(parameters, ['rm -r', 'rm -rf', 'rm -fr'])"
-    - "not(param_contains(file_path, '$TMPDIR'))"
-    - "not(param_contains(filePath, '$TMPDIR'))"
-  action: DENY
-  reason: Recursive deletion is irreversible.
-
-- name: block-scratch-in-tmp
-  tool_pattern: "Bash|bash"
-  conditions:
-    - "param_contains(parameters, '/tmp/')"
-    - "not(param_contains(parameters, 'rm -rf'))"
-  action: DENY
-  reason: Scratch files must not go to /tmp.
-
-- name: block-push-protected-ref
-  tool_pattern: "Bash|bash"
-  conditions:
-    - "param_contains(parameters, 'git push')"
-    - "param_contains(parameters, 'git pbs')"
-  action: DENY
-  reason: Pushing a protected ref rewrites shared history.
-
-- name: block-secrets-read
-  tool_pattern: "Bash|bash|Read|read"
-  conditions:
-    - "param_contains(parameters, 'secrets/')"
-    - "not(param_contains(parameters, 'git push'))"
-  action: DENY
-  reason: Secrets must never be printed.
-`
-
+// exemption counted as a second deletion rule), or `namesField` matching a
+// field name that appears only inside a quoted predicate value.
 test("counting rule: a command named only inside not(...) is not a second rule", () => {
-  const rules = parseRules(COUNTING_RULES, "inline counting sample")
-  assert.equal(rules.length, 4)
+  // Literal condition arrays — no file, no parse.
+  const rules = [
+    { name: "block-recursive-delete", conditions: [
+      "any_of(parameters, ['rm -r', 'rm -rf', 'rm -fr'])",
+      "not(param_contains(file_path, '$TMPDIR'))",
+      "not(param_contains(filePath, '$TMPDIR'))",
+    ] },
+    { name: "block-scratch-in-tmp", conditions: [
+      "param_contains(parameters, '/tmp/')",
+      "not(param_contains(parameters, 'rm -rf'))",
+    ] },
+    { name: "block-push-protected-ref", conditions: [
+      "param_contains(parameters, 'git push')",
+      "param_contains(parameters, 'git pbs')",
+    ] },
+    { name: "block-secrets-read", conditions: [
+      "param_contains(parameters, 'secrets/')",
+      "not(param_contains(parameters, 'git push'))",
+    ] },
+  ]
   const deletions = rules.filter((r) => /\brm\b/.test(positiveConditions(r)))
   assert.deepEqual(deletions.map((r) => r.name), ["block-recursive-delete"],
     "a rule that names rm only in its not(...) carve-out must not count as a deletion rule")
@@ -502,38 +199,23 @@ test("counting rule: a command named only inside not(...) is not a second rule",
 })
 
 test("criterion 2 path spelling: named-field predicates need both spellings", () => {
-  const isPathTesting = (rule) => {
-    const conditions = Array.isArray(rule.conditions) ? rule.conditions : [rule.conditions ?? ""]
-    return PATH_FIELDS.some((field) => conditions.some((c) => namesField(c, field)))
-  }
-  const missing = (rule) => {
-    const conditions = Array.isArray(rule.conditions) ? rule.conditions : [rule.conditions ?? ""]
-    return PATH_FIELDS.filter((field) => !conditions.some((c) => namesField(c, field)))
-  }
-  const rules = parseRules(SAMPLE_RULES, "inline sample")
-  const byName = Object.fromEntries(rules.map((r) => [r.name, r]))
-  // The deletion and agent-permission rules name the path field in both
-  // spellings, so they are path-testing and clean.
-  for (const name of ["block-recursive-delete", "ask-agent-permission-edit"]) {
-    assert.ok(isPathTesting(byName[name]), `${name}: should be path-testing`)
-    assert.deepEqual(missing(byName[name]), [], `${name}: should name both spellings`)
-  }
-  // A rule reaching the path only through the serialized blob is exempt.
-  assert.ok(!isPathTesting(byName["ensure-temp-scratch-dir"]),
-    "a rule using only the serialized-blob predicates must stay exempt")
-  // A one-spelling rule is the offender this criterion exists to catch.
-  const oneSided = parseRules(
-    "- name: one-sided\n  conditions:\n    - \"param_eq(file_path, 'opencode.json')\"\n" +
-    "  action: ASK\n  reason: r\n", "inline sample")
-  assert.ok(isPathTesting(oneSided[0]))
-  assert.deepEqual(missing(oneSided[0]), ["filePath"])
-  // A field name that appears only inside a quoted value does not make a rule
-  // path-testing — the predicate must name the field as its argument.
-  const quoted = parseRules(
-    "- name: quoted-only\n  conditions:\n    - \"param_contains(parameters, 'file_path')\"\n" +
-    "  action: DENY\n  reason: r\n", "inline sample")
-  assert.ok(!isPathTesting(quoted[0]),
+  // Literal condition strings — no file, no parse. `namesField` must match a
+  // field named as the predicate's argument, and never a field name that
+  // appears only inside a quoted predicate value.
+  assert.ok(namesField("param_eq(file_path, 'opencode.json')", "file_path"))
+  assert.ok(namesField("param_eq( filePath , 'opencode.json')", "filePath"))
+  assert.ok(namesField("matches(file_path, '^agents/')", "file_path"))
+  assert.ok(namesField("param_contains(filePath, 'opencode.json')", "filePath"))
+  assert.ok(!namesField("param_contains(parameters, 'file_path')", "file_path"),
     "a field name inside a quoted value must not count as a named-field predicate")
+  assert.ok(!namesField("any_of(parameters, ['filePath'])", "filePath"))
+  assert.ok(!namesField("param_eq(file_path, 'x')", "filePath"),
+    "one spelling must not satisfy the other")
+  // The both-spellings requirement this predicate serves: a rule naming only
+  // file_path is missing filePath — the offender criterion 2 exists to catch.
+  const oneSided = ["param_eq(file_path, 'opencode.json')"]
+  const missing = PATH_FIELDS.filter((field) => !oneSided.some((c) => namesField(c, field)))
+  assert.deepEqual(missing, ["filePath"])
 })
 
 // --- Criterion 1: bare list, >= 15 rules, required fields, valid actions ------
@@ -546,7 +228,7 @@ test("criterion 1: signet/rules.yaml is a bare list of >= 15 complete rules", as
   assert.ok(rules.length >= 15,
     `criterion 1: expected at least 15 rules, parsed ${rules.length}`)
   for (const rule of rules) {
-    const label = rule.name || `rule #${rule.__order + 1}`
+    const label = rule.name || `rule #${rules.indexOf(rule) + 1}`
     for (const key of REQUIRED_KEYS) {
       const value = key === "conditions"
         ? (Array.isArray(rule[key]) ? rule[key].filter((c) => c && c.trim()).length : 0)
@@ -563,12 +245,13 @@ test("criterion 2: shell rules match Bash and bash; file-write rules match Edit 
   // Falsifier: a shell-level rule whose pattern lists only the capitalized
   // exec_command vocabulary (so OpenCode's lowercase `bash` is unpoliced), or a
   // file-write-level rule listing only one casing of Edit.
+  const rules = await parsedRules()
   const offenders = []
   let shell = 0
   let file = 0
-  for (const rule of await parsedRules()) {
+  for (const rule of rules) {
     const pattern = rule.tool_pattern ?? ""
-    const label = rule.name ?? `rule #${rule.__order + 1}`
+    const label = rule.name ?? `rule #${rules.indexOf(rule) + 1}`
     if (SHELL_HINT.test(pattern)) {
       shell += 1
       for (const token of SHELL_TOKENS) {
@@ -598,14 +281,15 @@ test("criterion 2: a rule that tests a file path tests both file_path and filePa
   // carries both spellings, so they already cover both hosts.
   const offenders = []
   let pathTesting = 0
-  for (const rule of await parsedRules()) {
+  const rules = await parsedRules()
+  for (const rule of rules) {
     const conditions = Array.isArray(rule.conditions) ? rule.conditions : [rule.conditions ?? ""]
     const tested = PATH_FIELDS.filter((field) => conditions.some((c) => namesField(c, field)))
     if (tested.length === 0) continue
     pathTesting += 1
     const missing = PATH_FIELDS.filter((field) => !tested.includes(field))
     if (missing.length > 0) {
-      offenders.push(`${rule.name ?? `rule #${rule.__order + 1}`}: names ${tested.join(", ")} but not ${missing.join(", ")}`)
+      offenders.push(`${rule.name ?? `rule #${rules.indexOf(rule) + 1}`}: names ${tested.join(", ")} but not ${missing.join(", ")}`)
     }
   }
   assert.ok(pathTesting > 0,
@@ -669,12 +353,13 @@ test("criterion 3: no rule denies rm outright with a bare contains_word and no t
   // (optionally with a not(...) that never names the temp area) — that denies all
   // deletion, including the sanctioned scratch cleanup.
   const offenders = []
-  for (const rule of await parsedRules()) {
+  const rules = await parsedRules()
+  for (const rule of rules) {
     const conditions = conditionText(rule)
     if (!/contains_word\(\s*parameters\s*,\s*['"]rm['"]\s*\)/.test(conditions)) continue
     const negated = conditions.match(/not\s*\(([\s\S]*)\)/)
     const exemptsTemp = Boolean(negated) && TEMP_TOKENS.some((t) => negated[1].includes(t))
-    if (!exemptsTemp) offenders.push(rule.name ?? `rule #${rule.__order + 1}`)
+    if (!exemptsTemp) offenders.push(rule.name ?? `rule #${rules.indexOf(rule) + 1}`)
   }
   assert.deepEqual(offenders, [],
     `criterion 3: rules deny rm with no temp exemption:\n${offenders.join("\n")}`)
@@ -728,6 +413,29 @@ for (const invariant of INVARIANTS) {
 }
 
 // --- Criterion 6: documentation only + lifecycle header ----------------------
+const COMMENT_PREFIXES = {
+  ".yaml": "#", ".yml": "#", ".sh": "#", ".bash": "#", ".toml": "#",
+  ".js": "//", ".ts": "//", ".mjs": "//",
+}
+
+// Strips comment lines for the file's type, then reports whether the remaining
+// code performs applying the draft to the live policy: names ~/.signet (or
+// $HOME/.signet) together with a write/copy/sign verb. A comment cannot write a
+// file, so a documentation header naming the install steps is clean; only an
+// executable statement is an offender. Exported-in-file so the discrimination
+// cases below run in memory.
+function appliesToLivePolicy(fileName, text) {
+  const base = fileName.split("/").pop()
+  const prefix = base === "Makefile" ? "#" : COMMENT_PREFIXES[base.slice(base.lastIndexOf("."))]
+  const code = text.split(/\r?\n/)
+    .filter((line) => !(prefix && line.trimStart().startsWith(prefix)))
+    .join("\n")
+    .replace(/\s+/g, " ")
+    .toLowerCase()
+  if (!/\.signet|\$home\/\.signet/.test(code)) return false
+  return /\b(cp|rsync|install|tee|write|copy|sign|re-sign|resign|mv)\b|>>|mkdir/.test(code)
+}
+
 test("criterion 6: install.sh, uninstall.sh, bin/ and agents/*.md are unmodified", async () => {
   // Falsifier: any byte change to install.sh, uninstall.sh, anything under bin/,
   // or any agents/*.md, measured against the committed blobs so an unrelated
@@ -743,18 +451,23 @@ test("criterion 6: install.sh, uninstall.sh, bin/ and agents/*.md are unmodified
 })
 
 test("criterion 6: no file added by this change writes to, copies into, or re-signs ~/.signet", async () => {
-  // Falsifier: an added file (untracked or staged) that names ~/.signet or
-  // $HOME/.signet together with a write, copy or signing verb — that would apply
-  // the draft to the live HMAC-sealed policy, which this task must never do.
+  // Falsifier: an added or modified file whose *code* (comment lines stripped)
+  // names ~/.signet or $HOME/.signet together with a write, copy or signing
+  // verb — that would apply the draft to the live HMAC-sealed policy, which
+  // this task must never do. A comment header that merely documents the manual
+  // install is clean; the sibling header test requires it.
   // This test file itself quotes the path as a forbidden-token contract, so it
-  // is excluded by name; every other added file is in scope.
+  // is excluded by name; every other added or modified file is in scope.
   const SELF = "tests/signet-rules.test.js"
-  const { stdout } = await run("git", ["status", "--porcelain"], { cwd: repo })
-  const added = stdout.split("\n")
+  // -uall expands untracked directories to their files; without it `?? signet/`
+  // is a directory, readFile throws, and the scan is vacuous.
+  const { stdout } = await run("git", ["status", "--porcelain", "-uall"], { cwd: repo })
+  const changed = stdout.split("\n")
     .map((l) => l.replace(/^\s*\S+\s+/, "").trim())
     .filter((p) => p.length > 0 && p !== "ACCEPTANCE.md" && p !== SELF)
   const offenders = []
-  for (const path of added) {
+  let inspected = 0
+  for (const path of changed) {
     const absolute = join(repo, path)
     if (!existsSync(absolute)) continue
     let text
@@ -763,13 +476,34 @@ test("criterion 6: no file added by this change writes to, copies into, or re-si
     } catch {
       continue
     }
-    const flat = text.replace(/\s+/g, " ").toLowerCase()
-    if (!flat.includes(".signet")) continue
-    if (/\b(cp|rsync|install|tee|write|copy|sign|re-sign|resign|mv)\b|>>|> ~|mkdir/.test(flat))
-      offenders.push(path)
+    inspected += 1
+    if (appliesToLivePolicy(path, text)) offenders.push(path)
   }
+  assert.ok(inspected > 0,
+    "criterion 6: no added or modified file was inspected — the scan proves nothing")
   assert.deepEqual(offenders, [],
     `criterion 6: added files touch ~/.signet:\n${offenders.join("\n")}`)
+})
+
+test("criterion 6 discrimination: a documenting header is clean, an installing script is caught", () => {
+  // Literal in-memory cases — no file, no git. Falsifier: stripping comments
+  // per file type, or matching on raw text instead of stripped code.
+  const doc = [
+    "# Draft ruleset. Installing is a manual copy:",
+    "#   cp signet/rules.yaml ~/.signet/rules.yaml && signet-eval sign",
+    "rules:",
+    "  - name: block-recursive-delete",
+    "    action: DENY",
+  ].join("\n")
+  assert.ok(!appliesToLivePolicy("signet/rules.yaml", doc),
+    "a YAML comment header naming ~/.signet, cp and signet-eval sign must not be an offender")
+  const script = [
+    "#!/bin/sh",
+    "cp signet/rules.yaml ~/.signet/rules.yaml",
+    "signet-eval sign",
+  ].join("\n")
+  assert.ok(appliesToLivePolicy("signet/install-draft.sh", script),
+    "a script that copies the draft into ~/.signet and signs it must be caught")
 })
 
 test("criterion 6: the draft header documents manual copy, sign, validate, and test", async () => {

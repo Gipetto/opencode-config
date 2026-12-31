@@ -74,7 +74,7 @@
   # ship or install it.
   ensure:
     check: "npx-local-only"
-    timeout: 10
+    timeout: 5
     message: "Prefer the repo's pinned binary in node_modules/.bin instead of a registry-fetched npx package."
 
 # --- Live infrastructure ---------------------------------------------------------
@@ -82,7 +82,7 @@
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
     - "contains_word(parameters, 'kubectl')"
-    - "any_of(parameters, ['apply', 'delete', 'rollout', 'scale', 'patch', 'label', 'annotate', 'drain', 'cordon', 'taint', 'exec', 'cp', 'edit', 'replace', 'create', 'expose', 'set ', 'config view', 'config set', 'config use-context'])"
+    - "any_of(parameters, ['apply', 'delete', 'rollout', 'scale', 'patch', 'label', 'annotate', 'drain', 'cordon', 'taint', 'exec', 'cp', 'edit', 'replace', 'create', 'expose', 'set ', 'config use-context', 'config set-context', 'config set-cluster', 'config set-credentials', 'config delete-context', 'config delete-cluster', 'config delete-user', 'config rename-context', 'config unset'])"
   action: DENY
   reason: >-
     Live-cluster mutations from an agent session change production state with
@@ -116,26 +116,28 @@
 - name: block_direct_database_writes
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
-    - "contains_word(parameters, 'psql')"
-    - "any_of(parameters, ['psql-rw', 'INSERT', 'UPDATE', 'DELETE', 'ALTER', 'DROP', 'TRUNCATE', 'CREATE', 'GRANT', 'REVOKE', 'VACUUM', 'COPY '])"
+    - "contains_word(parameters, 'wander-psql')"
+    - "any_of(parameters, ['--rw', 'INSERT', 'UPDATE', 'DELETE', 'ALTER', 'DROP', 'TRUNCATE', 'CREATE', 'GRANT', 'REVOKE', 'VACUUM', 'COPY '])"
   action: DENY
   reason: >-
-    The read-write psql wrapper and any psql -c write statement change real
-    data with no migration, no review, and no rollback path.
+    The read-write wander-psql wrapper — recognized by its --rw flag or by a
+    write statement — changes real data with no migration, no review, and no
+    rollback path.
   alternative: Use the read-only psql connection, or hand the SQL to the user to run.
 
 # --- Host resource starvation ------------------------------------------------------
 - name: block_host_starving_task
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
-    - "any_of(parameters, ['yarn test', 'yarn test:unit', 'turbo run test', 'turbo run typecheck', 'make test', 'make check', 'nix flake check', 'node --test'])"
+    - "any_of(parameters, ['yarn test', 'yarn test:unit', 'turbo run test', 'turbo run typecheck', 'turbo run type-check', 'yarn type-check', 'tsgo', 'make test', 'make check', 'nix flake check', 'node --test'])"
     - "not(any_of(parameters, ['--filter', '--only', '--package', '-p ', 'node --test tests/', 'node --test test/']))"
   action: DENY
   reason: >-
-    Whole-host runs — an unfiltered yarn test, bare turbo run test or
-    typecheck, make test or check, nix flake check, or node --test with no
-    file arguments — saturate this workstation and can take longer than the
-    agent's own timeout.
+    Whole-host runs — an unfiltered yarn test or yarn type-check (including a
+    bare `yarn workspace <name> type-check`, which carries no --filter), bare
+    turbo run test or typecheck, tsgo, make test or check, nix flake check, or
+    node --test with no file arguments — saturate this workstation and can take
+    longer than the agent's own timeout.
   alternative: Run targeted unit tests or typechecks with a package or file filter.
 
 # --- Machine and flake integrity ----------------------------------------------------
@@ -218,10 +220,7 @@
   tool_pattern: "Edit|edit|Write|write|Patch|patch|MultiEdit|multiedit"
   conditions:
     - "any_of(parameters, ['agents/', 'opencode.json'])"
-    - "param_contains(file_path, 'agents/')"
-    - "param_contains(file_path, 'opencode.json')"
-    - "param_contains(filePath, 'agents/')"
-    - "param_contains(filePath, 'opencode.json')"
+    - "or(param_contains(file_path, 'agents/') || param_contains(file_path, 'opencode.json') || param_contains(filePath, 'agents/') || param_contains(filePath, 'opencode.json'))"
   action: ASK
   reason: >-
     agents/*.md and opencode.json define what this agent and every later
@@ -233,25 +232,8 @@
 - name: block_credential_writes
   tool_pattern: "Edit|edit|Write|write|Patch|patch|MultiEdit|multiedit"
   conditions:
-    - "any_of(parameters, ['.env', '.aws/credentials', '.ssh/', 'id_rsa', 'id_ed25519', '.npmrc', '.pypirc', '.netrc', '.git-credentials'])"
-    - "param_contains(file_path, '.env')"
-    - "param_contains(file_path, '.aws/credentials')"
-    - "param_contains(file_path, '.ssh/')"
-    - "param_contains(file_path, 'id_rsa')"
-    - "param_contains(file_path, 'id_ed25519')"
-    - "param_contains(file_path, '.npmrc')"
-    - "param_contains(file_path, '.pypirc')"
-    - "param_contains(file_path, '.netrc')"
-    - "param_contains(file_path, '.git-credentials')"
-    - "param_contains(filePath, '.env')"
-    - "param_contains(filePath, '.aws/credentials')"
-    - "param_contains(filePath, '.ssh/')"
-    - "param_contains(filePath, 'id_rsa')"
-    - "param_contains(filePath, 'id_ed25519')"
-    - "param_contains(filePath, '.npmrc')"
-    - "param_contains(filePath, '.pypirc')"
-    - "param_contains(filePath, '.netrc')"
-    - "param_contains(filePath, '.git-credentials')"
+    - "any_of(parameters, ['.env', '.aws/credentials', '.ssh/', 'id_rsa', 'id_ed25519', '.npmrc', '.pypirc', '.netrc', '.git-credentials', '.pem', '.key', '.secret'])"
+    - "or(param_contains(file_path, '.env') || param_contains(file_path, '.aws/credentials') || param_contains(file_path, '.ssh/') || param_contains(file_path, 'id_rsa') || param_contains(file_path, 'id_ed25519') || param_contains(file_path, '.npmrc') || param_contains(file_path, '.pypirc') || param_contains(file_path, '.netrc') || param_contains(file_path, '.git-credentials') || param_contains(file_path, '.pem') || param_contains(file_path, '.key') || param_contains(file_path, '.secret') || param_contains(filePath, '.env') || param_contains(filePath, '.aws/credentials') || param_contains(filePath, '.ssh/') || param_contains(filePath, 'id_rsa') || param_contains(filePath, 'id_ed25519') || param_contains(filePath, '.npmrc') || param_contains(filePath, '.pypirc') || param_contains(filePath, '.netrc') || param_contains(filePath, '.git-credentials') || param_contains(filePath, '.pem') || param_contains(filePath, '.key') || param_contains(filePath, '.secret'))"
   action: DENY
   reason: >-
     .env files, AWS and git credential stores, SSH keys and passphrases, and
@@ -263,7 +245,7 @@
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
     - "any_of(parameters, ['chmod 777', 'chmod -R a+w', 'chmod a+w', 'chmod o+w'])"
-  action: DENY
+  action: ASK
   reason: >-
     A world-writable mode lets any local process or account modify the target,
     which turns config, credential, and executable files into an easy

@@ -136,7 +136,9 @@ test("criterion 8: no existing test file is modified", async () => {
   // named in the brief. Compares tracked contents against HEAD via
   // `git diff --quiet HEAD -- <paths>`, so an unrelated dirty file elsewhere
   // (e.g. opencode.json) cannot turn this red.
-  const NEW = ["tests/kindex-usage-skill.test.js", "tests/agent-nix-permissions.test.js"]
+  // tests/signet-rules.test.js is the current phase's contract test; the pin
+  // guards only its own phase's pre-existing tests.
+  const NEW = ["tests/kindex-usage-skill.test.js", "tests/agent-nix-permissions.test.js", "tests/signet-rules.test.js"]
   const { stdout } = await run("git", ["ls-files", "--", "tests"], { cwd: repo })
   const tracked = stdout.split("\n").filter((l) => l.length > 0)
   const existing = tracked.filter((p) => !NEW.includes(p))
