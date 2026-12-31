@@ -1,0 +1,63 @@
+#!/bin/sh
+# bin/signet-selftest — dry-runs every case in the manifest against a draft
+# ruleset and reports mismatches. Read-only: it can read a policy and dry-run a
+# tool call, it cannot apply one. Run it before installing a draft by hand.
+#
+# Usage: bin/signet-selftest [rules.yaml] [manifest.yaml]
+#
+# Requires `yq` (the jq-wrapper flavor: `yq -j -c '<filter>' file` emits compact
+# JSON) and the policy engine's `test` dry-run subcommand on PATH.
+
+set -u
+
+RULES="${1:-signet/rules.yaml}"
+MANIFEST="${2:-signet/rules-test-cases.yaml}"
+
+if [ ! -f "$RULES" ]; then
+  echo "no ruleset at $RULES" >&2
+  exit 2
+fi
+if [ ! -f "$MANIFEST" ]; then
+  echo "no manifest at $MANIFEST" >&2
+  exit 2
+fi
+
+count="$(yq -j -c 'length' "$MANIFEST")"
+if [ -z "$count" ]; then
+  echo "could not parse $MANIFEST with yq" >&2
+  exit 2
+fi
+
+total=0
+matched=0
+i=0
+while [ "$i" -lt "$count" ]; do
+  name="$(yq -j -r ".[$i].name" "$MANIFEST")"
+  expect="$(yq -j -r ".[$i].expect" "$MANIFEST")"
+  want="$(printf '%s' "$expect" | tr '[:lower:]' '[:upper:]')"
+
+  payload="$(yq -j -c "{tool_name: .[$i].tool, tool_input: .[$i].params}" "$MANIFEST")"
+
+  out="$(signet-eval --rules-path "$RULES" test "$payload" 2>&1)"
+  decision="$(printf '%s\n' "$out" | sed -n 's/^Decision:[[:space:]]*//p' | head -n 1 \
+    | tr -d '\r' | tr '[:lower:]' '[:upper:]')"
+  rule="$(printf '%s\n' "$out" | sed -n 's/^Matched rule:[[:space:]]*//p' | head -n 1 \
+    | tr -d '\r')"
+
+  total=$((total + 1))
+  if [ "$decision" = "$want" ]; then
+    matched=$((matched + 1))
+    echo "ok   $name ($want)"
+  else
+    echo "FAIL $name expected $want got ${decision:-<none>} matched rule ${rule:-<none>}"
+  fi
+
+  i=$((i + 1))
+done
+
+echo "$matched/$total cases matched"
+
+if [ "$matched" -ne "$total" ]; then
+  exit 1
+fi
+exit 0

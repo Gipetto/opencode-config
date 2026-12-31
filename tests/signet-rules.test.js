@@ -81,14 +81,39 @@ const INVARIANTS = [
   },
 ]
 // Criterion 6: files the draft change must leave untouched, and the lifecycle
-// statements its header comment must carry.
-const UNTOUCHED = ["install.sh", "uninstall.sh", "bin", "agents"]
+// statements its header comment must carry. Criterion 6 no longer claims `bin/`
+// is untouched: the change is allowed exactly one executable, the criterion 9
+// self-test runner, so `bin` drops out of the untouched set and the runner's
+// read-only-ness is what criterion 9's absence checks enforce instead.
+const UNTOUCHED = ["install.sh", "uninstall.sh", "agents"]
 const LIFECYCLE = ["signet-eval sign", "signet-eval validate", "signet-eval test"]
 // Criterion 7's keep set, and the pre-existing dirty hunk that is allowed to
 // remain in opencode.json.
 const KEEP = ["profiles.yaml", "flake.nix", "Makefile", "README.md"]
 const PREEXISTING = "primeTimeoutMs"
 const PREEXISTING_CONTEXT = "abandonAfterChunks"
+
+// --- Criterion 9 contract constants ------------------------------------------
+// The dry-run manifest and its runner. Every value below is transcribed from the
+// criterion, never derived from the files (which do not exist yet).
+const CASES = "signet/rules-test-cases.yaml"
+const RUNNER = "bin/signet-selftest"
+// A case is a tool call plus the decision the ruleset must return for it.
+const CASE_KEYS = ["name", "rule", "tool", "params", "expect"]
+const DECISIONS = ["DENY", "ASK", "ENSURE", "ALLOW"]
+const MIN_CASES = 30
+const MIN_ALLOW = 10
+// The two host vocabularies (criterion 2's split, applied to tool names): a
+// manifest that only names `Bash` never proves the lowercase OpenCode path, and
+// one that only names `bash` never proves the capitalized Codex/Claude path.
+const LOWERCASE_TOOLS = ["bash", "edit", "write", "patch", "multiedit", "read", "apply_patch"]
+const CAPITALIZED_TOOLS = ["Bash", "Edit", "Write", "Patch", "MultiEdit", "Read", "exec_command", "shell_command"]
+// The runner is a reader, so it must not carry an installer's vocabulary. Each
+// entry is a literal token the criterion names as disqualifying; `sign` is
+// matched as a word (see FORBIDDEN_RUNNER_TOKENS) so the engine's own name,
+// `signet-eval`, is not mistaken for the signing verb.
+const FORBIDDEN_RUNNER_TOKENS = ["cp ", "mv ", "tee ", "rsync", "install ", "sign", ">>"]
+const FORBIDDEN_RUNNER_LITERAL = ".signet"
 
 // --- YAML route: `yq -j`, same as tests/helpers/parse-profiles.js ------------
 // The ruleset is a bare list of block mappings:
@@ -155,6 +180,40 @@ const NAMED_FIELD_PREDICATES = ["matches", "param_eq", "param_contains"]
 const namesField = (condition, field) =>
   NAMED_FIELD_PREDICATES.some((pred) =>
     new RegExp(`\\b${pred}\\s*\\(\\s*${field}\\s*,`).test(condition))
+
+// --- Criterion 9 helpers ------------------------------------------------------
+// The same `yq -j .` route as parsedRules(), over the manifest path.
+function parseYamlList(path, criterion, label) {
+  assert.ok(existsSync(path),
+    `${criterion}: ${path} does not exist — ${label}`)
+  const parsed = JSON.parse(execFileSync("yq", ["-j", ".", path], { encoding: "utf8" }))
+  assert.ok(Array.isArray(parsed) && parsed.length > 0,
+    `${criterion}: ${path} must parse to a non-empty list, got ${typeof parsed}`)
+  return parsed
+}
+
+// A bare POSIX word boundary: `\b` is not POSIX, and the runner is `/bin/sh`.
+// `sign` must match as a word so `signet-eval` (the engine's name) is not
+// mistaken for the signing verb, while `signer`, `signing` and `cp` still are.
+const wordRe = (word) => new RegExp(`(^|[^A-Za-z0-9_-])${word}([^A-Za-z0-9_-]|$)`)
+
+// The runner's read-only guarantee, checked on the whole file: a shell script
+// has no comment-only guarantee (a `#` line is not inert in the sense the
+// criterion means — the criterion says the file must not *contain* these), and
+// stripping comments would let an installer hide its verbs one per line.
+// Returns the list of offending tokens, empty when the body can only read.
+function runnerWriteVerdicts(text) {
+  const offenders = []
+  if (text.includes(FORBIDDEN_RUNNER_LITERAL)) offenders.push(FORBIDDEN_RUNNER_LITERAL)
+  for (const token of FORBIDDEN_RUNNER_TOKENS) {
+    if (token === "sign") {
+      if (wordRe("sign").test(text)) offenders.push("sign")
+    } else if (text.includes(token)) {
+      offenders.push(token)
+    }
+  }
+  return offenders
+}
 
 // --- Pure-helper self-tests ---------------------------------------------------
 // The criteria 3/4 counting rule and the criterion 2 path-spelling rule are
@@ -412,7 +471,7 @@ for (const invariant of INVARIANTS) {
   })
 }
 
-// --- Criterion 6: documentation only + lifecycle header ----------------------
+// --- Criterion 6: no installer, lifecycle header ------------------------------
 const COMMENT_PREFIXES = {
   ".yaml": "#", ".yml": "#", ".sh": "#", ".bash": "#", ".toml": "#",
   ".js": "//", ".ts": "//", ".mjs": "//",
@@ -436,13 +495,15 @@ function appliesToLivePolicy(fileName, text) {
   return /\b(cp|rsync|install|tee|copy|sign|re-sign|resign|mv|ln|sponge)\b|\bsed -i\b|>\s*["']?[\w~/$.-]*\.signet|\.signet[\s\S]*\bwrite\w*|\bwrite\w*[\s\S]*\.signet|>>|mkdir/.test(code)
 }
 
-test("criterion 6: install.sh, uninstall.sh, bin/ and agents/*.md are unmodified", async () => {
-  // Falsifier: any byte change to install.sh, uninstall.sh, anything under bin/,
-  // or any agents/*.md, measured against the committed blobs so an unrelated
-  // dirty file (opencode.json) cannot turn this red.
+test("criterion 6: install.sh, uninstall.sh and agents/*.md are unmodified", async () => {
+  // Falsifier: any byte change to install.sh, uninstall.sh, or any agents/*.md,
+  // measured against the committed blobs so an unrelated dirty file
+  // (opencode.json) cannot turn this red. `bin/` is deliberately not in this
+  // set: criterion 6 allows exactly one new executable there, the criterion 9
+  // self-test runner, and its read-only-ness is pinned by criterion 9 instead.
   const { stdout } = await run("git", ["ls-files", "--", ...UNTOUCHED], { cwd: repo })
   const tracked = stdout.split("\n").filter((l) => l.length > 0)
-  assert.ok(tracked.length > 10, "criterion 6: expected many tracked files under install.sh/uninstall.sh/bin/agents")
+  assert.ok(tracked.length > 10, "criterion 6: expected many tracked files under install.sh/uninstall.sh/agents")
   const { code } = await run("git", ["diff", "--quiet", "HEAD", "--", ...UNTOUCHED], { cwd: repo })
     .then(() => ({ code: 0 }))
     .catch((err) => ({ code: err.code }))
@@ -479,8 +540,8 @@ test("criterion 6: no file added by this change writes to, copies into, or re-si
     inspected += 1
     if (appliesToLivePolicy(path, text)) offenders.push(path)
   }
-  assert.ok(inspected > 0,
-    "criterion 6: no added or modified file was inspected — the scan proves nothing")
+  assert.ok(changed.length === 0 || inspected > 0,
+    "criterion 6: added or modified files exist but none was inspected — the scan proves nothing")
   assert.deepEqual(offenders, [],
     `criterion 6: added files touch ~/.signet:\n${offenders.join("\n")}`)
 })
@@ -585,4 +646,184 @@ test("criterion 8: no existing test file is modified", async () => {
     .catch((err) => ({ code: err.code }))
   assert.equal(code, 0,
     "criterion 8: an existing test file differs from HEAD (git diff --quiet HEAD -- tests is nonzero)")
+})
+
+// --- Criterion 9: the dry-run manifest and its read-only runner ---------------
+// Why these exist: signet treats an ERRORING condition, or a regex that simply
+// never matches, as false — so a DENY rule can be silently inert and no static
+// test of the ruleset catches it. The only oracle is the policy engine's dry-run
+// subcommand, which no agent can run (its self-protection denies any call
+// naming it). A checked-in manifest plus a runner turns the human's "run
+// validate, then invent test cases from memory, then sign" step into one
+// command. Nothing here runs that subcommand: these tests pin the manifest's
+// shape, its coverage of every rule, and the runner's read-only-ness.
+//
+// Red-missing while signet/rules-test-cases.yaml and bin/signet-selftest are
+// absent — that is the expected state until both files are written.
+async function parsedCases() {
+  const cases = parseYamlList(join(repo, CASES), "criterion 9",
+    "the dry-run case manifest has not been written")
+  assert.ok(typeof cases[0] === "object" && !Array.isArray(cases[0]),
+    `criterion 9: ${CASES} must parse to a list of mappings`)
+  assert.ok(typeof cases[0].params === "object" && cases[0].params !== null && !Array.isArray(cases[0].params),
+    `criterion 9: ${CASES} parsed, but its first case's \`params\` is not a mapping`)
+  assert.ok(typeof cases[0].expect === "string",
+    `criterion 9: ${CASES} parsed, but its first case's \`expect\` is not a string`)
+  return cases
+}
+
+const caseLabel = (cases, c) => c.name || `case #${cases.indexOf(c) + 1}`
+
+test(`criterion 9: ${CASES} is a bare list of >= ${MIN_CASES} well-formed cases`, async () => {
+  // Falsifier: file absent (red-missing); a `cases:`/`version:` wrapper instead
+  // of a bare list; fewer than 30 cases; a case missing name/rule/tool/expect;
+  // `params` written as a string or list rather than a mapping; `expect`
+  // lowercase or a fourth value such as PASS.
+  const cases = await parsedCases()
+  assert.ok(cases.length >= MIN_CASES,
+    `criterion 9: expected at least ${MIN_CASES} cases, parsed ${cases.length}`)
+  for (const c of cases) {
+    const label = caseLabel(cases, c)
+    for (const key of CASE_KEYS) {
+      assert.ok(c[key] !== undefined && c[key] !== null,
+        `criterion 9: case "${label}" has no \`${key}\``)
+    }
+    for (const key of ["name", "rule", "tool", "expect"]) {
+      assert.equal(typeof c[key], "string",
+        `criterion 9: case "${label}" has \`${key}\` of type ${typeof c[key]}, expected a string`)
+      assert.ok(c[key].trim().length > 0,
+        `criterion 9: case "${label}" has an empty \`${key}\``)
+    }
+    assert.ok(typeof c.params === "object" && !Array.isArray(c.params),
+      `criterion 9: case "${label}" has \`params\` that is not a mapping`)
+    assert.ok(DECISIONS.includes(c.expect.trim()),
+      `criterion 9: case "${label}" expects "${c.expect}", must be one of ${DECISIONS.join(", ")}`)
+  }
+})
+
+test("criterion 9: every rule in signet/rules.yaml has a non-ALLOW case", async () => {
+  // Falsifier: a rule in the draft that no case names with a non-ALLOW expect —
+  // exactly the inert-rule blind spot the manifest exists to close, since an
+  // ALLOW-only case for a rule proves nothing about its positive predicate.
+  // Non-ALLOW covers all four decisions the engine can return: DENY, ASK,
+  // ENSURE (e.g. ensure_npx_local_only), and any future non-ALLOW decision.
+  const [rules, cases] = [await parsedRules(), await parsedCases()]
+  const ruleNames = rules.map((r) => (r.name ?? "").trim()).filter(Boolean)
+  assert.ok(ruleNames.length > 0, "criterion 9: no rule names found in signet/rules.yaml")
+  const enforced = new Set(
+    cases.filter((c) => (c.expect ?? "").trim() !== "ALLOW")
+      .map((c) => (c.rule ?? "").trim()))
+  const uncovered = ruleNames.filter((name) => !enforced.has(name))
+  assert.deepEqual(uncovered, [],
+    `criterion 9: rules with no non-ALLOW case:\n${uncovered.join("\n")}`)
+})
+
+test(`criterion 9: at least ${MIN_ALLOW} cases expect ALLOW`, async () => {
+  // Falsifier: a manifest of only positive cases. Without ALLOW cases the runner
+  // cannot tell a rule that fires on its target from one that fires on
+  // everything, so an over-broad DENY would pass the whole suite.
+  const cases = await parsedCases()
+  const allows = cases.filter((c) => (c.expect ?? "").trim() === "ALLOW")
+  assert.ok(allows.length >= MIN_ALLOW,
+    `criterion 9: expected at least ${MIN_ALLOW} ALLOW cases, found ${allows.length}`)
+})
+
+test("criterion 9: cases use both host tool-name vocabularies", async () => {
+  // Falsifier: every case names a capitalized tool, so the manifest never proves
+  // the lowercase OpenCode path (or the reverse). Same two-vocabulary failure
+  // criterion 2 catches in tool_pattern, caught here on the case payloads.
+  const cases = await parsedCases()
+  const tools = cases.map((c) => (c.tool ?? "").trim())
+  const lower = tools.filter((t) => LOWERCASE_TOOLS.includes(t))
+  const upper = tools.filter((t) => CAPITALIZED_TOOLS.includes(t))
+  assert.ok(lower.length > 0,
+    `criterion 9: no case uses a lowercase OpenCode tool name (${LOWERCASE_TOOLS.join(", ")})`)
+  assert.ok(upper.length > 0,
+    `criterion 9: no case uses a capitalized Codex/Claude tool name (${CAPITALIZED_TOOLS.join(", ")})`)
+})
+
+test(`criterion 9: ${RUNNER} exists and is a /bin/sh script`, async () => {
+  // Falsifier: file absent (red-missing); a bash or python shebang instead of
+  // `#!/bin/sh`; the shebang not being the first line (a leading blank line or
+  // BOM means the kernel does not honour it).
+  const path = join(repo, RUNNER)
+  assert.ok(existsSync(path),
+    `criterion 9: ${RUNNER} does not exist — the self-test runner has not been written`)
+  const first = (await readFile(path, "utf8")).split(/\r?\n/)[0].replace(/^/, "")
+  assert.equal(first, "#!/bin/sh",
+    `criterion 9: ${RUNNER}'s first line must be "#!/bin/sh", found "${first}"`)
+})
+
+test(`criterion 9: ${RUNNER} reads the manifest with yq and dry-runs via --rules-path test`, async () => {
+  // Falsifier: the runner hard-codes expected decisions instead of reading the
+  // manifest with `yq`; it omits `--rules-path` so it would dry-run against the
+  // live policy instead of the draft; it never names the `test` subcommand (so
+  // it is not a dry run); it has no non-zero exit path, which would make every
+  // mismatch report success.
+  const path = join(repo, RUNNER)
+  assert.ok(existsSync(path),
+    `criterion 9: ${RUNNER} does not exist — the self-test runner has not been written`)
+  const text = await readFile(path, "utf8")
+  assert.match(text, /\byq\b/,
+    `criterion 9: ${RUNNER} must read the manifest through \`yq\``)
+  assert.ok(text.includes("--rules-path"),
+    `criterion 9: ${RUNNER} must point the engine at the draft with \`--rules-path\``)
+  assert.match(text, /\btest\b/,
+    `criterion 9: ${RUNNER} must invoke the engine's \`test\` dry-run subcommand`)
+  assert.match(text, /\bexit\s+[1-9]\d*\b|\|\|(exit\s+[1-9]\d*)|set -e/,
+    `criterion 9: ${RUNNER} has no non-zero exit path — a mismatch would report success`)
+})
+
+test(`criterion 9: ${RUNNER} contains no live-policy write, copy, move or signing verb`, async () => {
+  // Falsifier: the runner grows an install step — a `cp`/`mv`/`tee`/`rsync`/
+  // `install` of the draft, a `signet-eval sign`, an append with `>>`, or any
+  // mention of the live policy directory. Checked on the whole file, comments
+  // included: a shell comment is not a guarantee, and the criterion says the
+  // file must not contain these at all. `signet-eval` is the engine's name, not
+  // a signing verb, so `sign` is matched only as a standalone word.
+  const path = join(repo, RUNNER)
+  assert.ok(existsSync(path),
+    `criterion 9: ${RUNNER} does not exist — the self-test runner has not been written`)
+  const offenders = runnerWriteVerdicts(await readFile(path, "utf8"))
+  assert.deepEqual(offenders, [],
+    `criterion 9: ${RUNNER} can apply a policy, it must only read one. Offenders:\n${offenders.join("\n")}`)
+})
+
+test("criterion 9 discrimination: the runner checks reject an installer and accept a dry run", () => {
+  // Literal in-memory bodies — no file, no parse. Falsifier: a matcher that
+  // cannot tell the engine's name from the signing verb (a `sign` substring test
+  // rejects every valid runner), or one that lets an install line through.
+  const installing = [
+    "#!/bin/sh",
+    "cp signet/rules.yaml ~/.signet/rules.yaml",
+    "signet-eval sign",
+  ].join("\n")
+  assert.deepEqual(runnerWriteVerdicts(installing), [".signet", "cp ", "sign"],
+    "a runner body that copies the draft into the live policy dir must be rejected")
+  // The same body with the install line removed is clean even though it still
+  // names the engine, so the check is not a blanket ban on the engine's name.
+  const dryRun = [
+    "#!/bin/sh",
+    "set -eu",
+    'cases="$(yq -j . signet/rules-test-cases.yaml)"',
+    'out="$(signet-eval --rules-path signet/rules.yaml test "$payload")"',
+    'if [ "$out" != "$expect" ]; then echo "mismatch: $name"; exit 1; fi',
+  ].join("\n")
+  assert.deepEqual(runnerWriteVerdicts(dryRun), [],
+    "a runner body that only dry-runs the engine must be accepted")
+  // Each remaining forbidden verb is caught on its own, and a near-miss word
+  // inside an identifier is not.
+  for (const verb of ["mv ", "tee ", "rsync", "install ", ">>"]) {
+    assert.ok(runnerWriteVerdicts(`echo x ${verb}y`).includes(verb),
+      `the runner check must reject \`${verb}\``)
+  }
+  assert.deepEqual(runnerWriteVerdicts("signet_eval_out=/tmp/x"), [],
+    "a variable name containing the engine's name must not read as a signing verb")
+  // The live-policy helper still catches an installer and still passes a
+  // documenting header, so criterion 6's scan and criterion 9's runner check
+  // agree on what "applies a policy" means.
+  assert.ok(appliesToLivePolicy("bin/signet-selftest", installing),
+    "appliesToLivePolicy must catch a runner body that copies into ~/.signet")
+  assert.ok(!appliesToLivePolicy("bin/signet-selftest", dryRun),
+    "appliesToLivePolicy must pass a runner body that only dry-runs")
 })
