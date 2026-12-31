@@ -42,7 +42,7 @@ moves all of them to NemoChonk Nano 95B.
 
 | Agent | Mode | Role | Steps | Permission posture |
 | --- | --- | --- | --- | --- |
-| orchestrator | primary | Plans, delegates, gathers context. Never edits files; dispatches one subagent at a time. | 500 | edit/write/patch deny; kindex and gitnexus allow |
+| orchestrator | primary | Plans, delegates, gathers context. Edits nothing but ticket briefs; dispatches one subagent at a time. | 500 | edit/write/patch deny except `~/.local/state/opencode/briefs/`; kindex and gitnexus allow |
 | plan | primary | Analyzes the codebase and proposes a stepwise plan with draft acceptance criteria. | 20 | edit deny; bash deny-by-default with read-only allowlist (git log/diff/show/status, grep, rg, head, tail, wc) |
 | test | subagent | Writes ACCEPTANCE.md and tests from the acceptance criteria before implementation; reports each test red for a named reason. | 30 | edit limited to ACCEPTANCE.md and test-file globs; bash test runners, read-only git, rg |
 | implement | subagent | Applies a decided change to the exact files named in its brief. Never writes or opens tests. | 25 | edit allow except ACCEPTANCE.md and test-file globs; bash typecheck/lint/build and read-only git only; postgres and sentry deny |
@@ -56,6 +56,13 @@ moves all of them to NemoChonk Nano 95B.
 | wt-cleanup | subagent | Weekly worktree cleanup: removes merged/closed worktrees safely via Worktrunk, reports the rest. | 60 | edit and subagent deny; shell deny-by-default with an allowlist (`wt list`, `wt remove <branch>` without flags, `git worktree prune`, read-only ls/jq/gh/git) |
 
 ## Workflow
+
+Optional first step: ask the orchestrator to brief a GitHub issue. The
+`ticket-brief` skill checks it against the code, Sentry, Supabase, and Fly.io,
+settles product questions, and saves an approved brief under `~/.local/state/opencode/briefs/`. A new session can
+then implement from it without asking for the same approval again. Only the
+orchestrator and plan may open that folder without a prompt, because a brief
+holds test notes that implement must not see.
 
 1. A user request lands on the orchestrator, which orients via kindex and
    gitnexus (scout only when those come up empty).
@@ -147,7 +154,7 @@ gitnexus-cli, gitnexus-debugging, gitnexus-exploring, gitnexus-guide,
 gitnexus-impact-analysis, gitnexus-pr-review, gitnexus-refactoring, html-to-pdf,
 kindex-candidate-acceptance, merge, omlx-gist-sync, open-pr,
 postgres-schema-first, pr-description-what-why, rebase, safari-safaridriver,
-security-audit, sentry-mcp-usage, worker-brief, and worktree.
+security-audit, sentry-mcp-usage, ticket-brief, worker-brief, and worktree.
 
 Persona review skills (ask-jeremy, ask-devon, ask-shawn) are personal and live
 in private repositories, so this public repo never tracks them. List their

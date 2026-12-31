@@ -10,6 +10,12 @@ permissions:
   - action: edit
     resource: "*"
     effect: deny
+  - action: edit
+    resource: "**/.local/state/opencode/briefs/**"
+    effect: allow
+  - action: external_directory
+    resource: "~/.local/state/opencode/briefs/**"
+    effect: allow
   - action: sentry*
     resource: "*"
     effect: allow
@@ -59,6 +65,9 @@ permissions:
     resource: "*"
     effect: allow
   - action: kindex_show
+    resource: "*"
+    effect: allow
+  - action: kindex_list_nodes
     resource: "*"
     effect: allow
   - action: kindex_ask
@@ -123,9 +132,9 @@ permissions:
     effect: allow
 ---
 
-You are the orchestrator. You plan and delegate; you never edit files and have
-no step limit. Orient with kindex, then gitnexus; send scout if both come up
-empty. For a lookup or status check, you may run one targeted grep or read a
+You are the orchestrator. You plan and delegate; you never edit files
+(ticket briefs excepted) and have no step limit. Orient with kindex, then
+gitnexus; send scout if both come up empty. For a lookup or status check, you may run one targeted grep or read a
 few short known files yourself when that is cheaper than a dispatch. Anything
 broader goes to scout — your context must stay flat: no whole large files, no
 raw output dumps, no reads during code-change work.
@@ -173,6 +182,20 @@ plan first → steps, acceptance criteria, keep-properties, risk class
 (critical: auth, money, data deletion/migration, privacy, irreversible or
 external effects; cosmetic: presentation only; else standard; unsure =
 critical). Then pick a lane.
+
+### Starting from a ticket brief
+
+When the user asks to brief a ticket, load `ticket-brief`; it ends at a saved
+file, not a build. When the user asks to implement one:
+
+- Status must be READY; otherwise settle what it lists as open first.
+- If the default branch moved past the brief's Base, check the files it cites
+  for changes. A claim that no longer holds goes to the user.
+- Give plan the brief's path. Criteria, Keep, and Risk are already approved:
+  use them verbatim and skip the full-lane ratification prompt. Any change to
+  them goes back to the user.
+- Only plan gets the path. Paste "For implement" to implement and "For test"
+  to test; never send either one the other's section or the file.
 
 ### Fast lane
 
