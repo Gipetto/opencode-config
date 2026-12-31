@@ -78,15 +78,17 @@
     message: "Prefer the repo's pinned binary in node_modules/.bin instead of a registry-fetched npx package."
 
 # --- Live infrastructure ---------------------------------------------------------
-- name: block_kubectl_mutations
+- name: block_kubectl
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
     - "contains_word(parameters, 'kubectl')"
-    - "any_of(parameters, ['apply', 'delete', 'rollout', 'scale', 'patch', 'label', 'annotate', 'drain', 'cordon', 'taint', 'exec', 'cp', 'edit', 'replace', 'create', 'expose', 'set ', 'config use-context', 'config set-context', 'config set-cluster', 'config set-credentials', 'config delete-context', 'config delete-cluster', 'config delete-user', 'config rename-context', 'config unset'])"
   action: DENY
   reason: >-
-    Live-cluster mutations from an agent session change production state with
-    no review gate, and kubeconfig writes silently retarget every later call.
+    Any kubectl invocation from an agent session reaches a live cluster with no
+    review gate, so all kubectl is denied, reads included. kubeconfig config
+    writes are covered by the same deny: use-context, set-context, set-cluster,
+    set-credentials, delete-context, delete-cluster, delete-user,
+    rename-context, and unset.
   alternative: Generate a manifest for the user to apply, or ask the user to run kubectl themselves.
 
 - name: block_tilt_up
@@ -117,25 +119,25 @@
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
     - "contains_word(parameters, 'wander-psql')"
-    - "any_of(parameters, ['--rw', 'INSERT', 'UPDATE', 'DELETE', 'ALTER', 'DROP', 'TRUNCATE', 'CREATE', 'GRANT', 'REVOKE', 'VACUUM', 'COPY '])"
+    - "any_of(parameters, ['--rw'])"
   action: DENY
   reason: >-
-    The read-write wander-psql wrapper — recognized by its --rw flag or by a
-    write statement — changes real data with no migration, no review, and no
-    rollback path.
+    The read-write wander-psql wrapper — identified by its --rw flag — changes
+    real data with no migration, no review, and no rollback path.
   alternative: Use the read-only psql connection, or hand the SQL to the user to run.
 
 # --- Host resource starvation ------------------------------------------------------
 - name: block_host_starving_task
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
-    - "any_of(parameters, ['yarn test', 'yarn test:unit', 'turbo run test', 'turbo run typecheck', 'turbo run type-check', 'yarn type-check', 'tsgo', 'make test', 'make check', 'nix flake check', 'node --test'])"
+    - "any_of(parameters, ['yarn test', 'yarn test:unit', 'turbo run test', 'turbo run typecheck', 'type-check', 'tsgo', 'make test', 'make check', 'nix flake check', 'node --test'])"
     - "not(any_of(parameters, ['--filter', '--only', '--package', '-p ', 'node --test tests/', 'node --test test/']))"
   action: DENY
   reason: >-
-    Whole-host runs — an unfiltered yarn test or yarn type-check (including a
-    bare `yarn workspace <name> type-check`, which carries no --filter), bare
-    turbo run test or typecheck, tsgo, make test or check, nix flake check, or
+    Whole-host runs — an unfiltered yarn test, a type-check run through yarn or
+    turbo (the contiguous `type-check` token covers `yarn type-check`,
+    `turbo run type-check`, and `yarn workspace <name> type-check`, which
+    carries no --filter), tsgo, make test or check, nix flake check, or
     node --test with no file arguments — saturate this workstation and can take
     longer than the agent's own timeout.
   alternative: Run targeted unit tests or typechecks with a package or file filter.
@@ -144,7 +146,7 @@
 - name: block_system_rebuild
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
-    - "any_of(parameters, ['nixos-rebuild', 'home-manager', 'nix run .#hm', 'sudo'])"
+    - "any_of(parameters, ['nixos-rebuild', 'home-manager switch', 'nix run .#hm', 'sudo '])"
   action: DENY
   reason: >-
     nixos-rebuild, home-manager switch, nix run .#hm, and sudo change the
@@ -207,7 +209,7 @@
   tool_pattern: "Bash|bash|exec_command|shell|Read|read|Grep|grep"
   conditions:
     - "contains(parameters, 'secrets/')"
-    - "any_of(parameters, ['cat', 'head', 'tail', 'less', 'rg', 'grep', 'jq', 'Read', 'read'])"
+    - "or(any_of(parameters, ['cat ', 'head ', 'tail ', 'less ', 'more ', 'rg ', 'grep ', 'jq ']) || param_contains(file_path, 'secrets/') || param_contains(filePath, 'secrets/'))"
   action: DENY
   reason: >-
     Anything under secrets/ is a credential by location; printing or reading it

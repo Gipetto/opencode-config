@@ -433,7 +433,7 @@ function appliesToLivePolicy(fileName, text) {
     .replace(/\s+/g, " ")
     .toLowerCase()
   if (!/\.signet|\$home\/\.signet/.test(code)) return false
-  return /\b(cp|rsync|install|tee|copy|sign|re-sign|resign|mv)\b|>\s*~|\.signet[\s\S]*\bwrite\w*|\bwrite\w*[\s\S]*\.signet|>>|mkdir/.test(code)
+  return /\b(cp|rsync|install|tee|copy|sign|re-sign|resign|mv|ln|sponge)\b|\bsed -i\b|>\s*["']?[\w~/$.-]*\.signet|\.signet[\s\S]*\bwrite\w*|\bwrite\w*[\s\S]*\.signet|>>|mkdir/.test(code)
 }
 
 test("criterion 6: install.sh, uninstall.sh, bin/ and agents/*.md are unmodified", async () => {
@@ -516,6 +516,18 @@ test("criterion 6 discrimination: a documenting header is clean, an installing s
   ].join("\n")
   assert.ok(appliesToLivePolicy("scripts/install-draft.js", writer),
     "a script that writes the draft into ~/.signet via writeFileSync must be caught")
+  const homeRedirect = [
+    "#!/bin/sh",
+    'cat signet/rules.yaml > "$HOME/.signet/rules.yaml"',
+  ].join("\n")
+  assert.ok(appliesToLivePolicy("signet/install-home.sh", homeRedirect),
+    'a script that redirects the draft into "$HOME/.signet" must be caught')
+  const sedInPlace = [
+    "#!/bin/sh",
+    "sed -i '' 's/x/y/' ~/.signet/rules.yaml",
+  ].join("\n")
+  assert.ok(appliesToLivePolicy("signet/tweak-live.sh", sedInPlace),
+    "a script that edits ~/.signet/rules.yaml in place with sed -i must be caught")
 })
 
 test("criterion 6: the draft header documents manual copy, sign, validate, and test", async () => {
