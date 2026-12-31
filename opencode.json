@@ -293,7 +293,8 @@
         "maxFlushChunks": 32,
         "toolOutputChars": 400,
         "maxChunks": 64,
-        "abandonAfterChunks": 2000
+        "abandonAfterChunks": 2000,
+        "primeTimeoutMs": 15000
       }
     ],
     "./plugins/kindex-memory",
