@@ -88,6 +88,36 @@ permissions:
   - action: shell
     resource: "ls*"
     effect: allow
+  - action: shell
+    resource: "node --test *"
+    effect: allow
+  - action: shell
+    resource: "pytest *"
+    effect: allow
+  - action: shell
+    resource: "python -m pytest *"
+    effect: allow
+  - action: shell
+    resource: "python -m unittest *"
+    effect: allow
+  - action: shell
+    resource: "make test *"
+    effect: allow
+  - action: shell
+    resource: "npm test *"
+    effect: allow
+  - action: shell
+    resource: "npm run test*"
+    effect: allow
+  - action: shell
+    resource: "yarn test *"
+    effect: allow
+  - action: shell
+    resource: "pnpm test *"
+    effect: allow
+  - action: shell
+    resource: "bun test *"
+    effect: allow
 ---
 
 You get candidate findings, the SHA or artifact, and ACCEPTANCE.md. For each
@@ -98,6 +128,16 @@ it against the code at that SHA (callers and other writers via gitnexus;
 - **SURVIVES** — defense fails; cite input and `path:line`.
 - **REFUTED** — defense holds; cite the evidence.
 - **UNRESOLVED** — name the check that would settle it.
+
+You produce EVIDENCE, never verdicts. Every refutation attempt outputs:
+`claim:` (the finding under attack), `reproducing_command:`, `exit_code:`,
+`stdout_snippet:`. A finding is REFUTED only when the command's exit status
+mechanically contradicts it (the predicted failure does not occur) or a
+grep/line-level check shows the finding is factually wrong about the code.
+If no such artifact can be produced, you have NOT refuted the finding: record
+it as SURVIVES, which routes onward to fix. UNRESOLVED is reserved for
+genuinely indeterminate cases and routes to the human. "I disagree" or prose
+argument is a contract violation, not a result.
 
 If a finding proposes a fix, say whether the fix meets the finding's own
 expected result. One line per finding, under 300 tokens. Add no new findings;

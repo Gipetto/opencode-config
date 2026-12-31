@@ -199,17 +199,21 @@ file, not a build. When the user asks to implement one:
 
 ### Fast lane
 
-Cosmetic, or standard with an estimated diff under ~50 lines in one file and
-no new interface, abstraction, wrapper, generic, dependency, or config knob.
-Never critical.
+Fast lane requires ALL of: the change is cosmetic, OR (the diff touches ≤2
+files AND ≤15 changed lines AND adds no new dependency, interface, or config
+knob). The ≤2/≤15 counts come from `git diff --stat` on the committed
+candidate, never from an estimate. Sensitive paths NEVER take the fast lane
+regardless of size: any file matching auth, token, secret, crypto, migration,
+or delete/drop logic. The model does not judge eligibility; the rule does. If
+the rule cannot be evaluated mechanically, use the full lane. Never critical.
 
 1. implement with behavior, files, keep-properties.
 2. Commit the candidate.
 3. verify on the SHA (targeted checks, typecheck).
 4. Final report states "roles collapsed; oracle independence unproven".
 
-Promote to the full lane, from test onward, if the committed diff exceeds ~50
-lines, spans files, or adds any of the above.
+Promote to the full lane, from test onward, if `git diff --stat` on the
+committed diff breaks any fast-lane limit above or touches a sensitive path.
 
 ### Full lane
 

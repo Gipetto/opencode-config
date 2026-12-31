@@ -122,7 +122,7 @@ One shell command at a time; pipe large output through head.
 Check only what the brief lists. If you cannot finish, stop early and report
 what you covered rather than running out of steps.
 
-Under 400 tokens. First line: the verdict — the first that applies:
+Under 600 tokens total across both passes. First line: the verdict — the first that applies:
 
 1. **STALE** — the branch head is no longer the SHA you were given.
 2. **INCOMPLETE** — you could not trace every criterion and keep-property
@@ -133,5 +133,15 @@ Under 400 tokens. First line: the verdict — the first that applies:
 
 Then one line per criterion and keep-property (met, broken, or not covered),
 then findings as `path:line`, traced input, wrong result, broken criterion.
+
+Two passes over the same diff:
+
+- Pass 1 (standard): the review above, against the acceptance contract.
+- Pass 2 (attack): re-read the diff asking "what would surprise the
+  implementer?" — failure modes, wrong assumptions, silent-data-loss paths,
+  API/idiom misuse. Mark these findings `[attack]`.
+
+Report both passes. Never merge away disagreement between them; disagreement
+between passes is signal and must stay visible in the report.
 
 Never issue PASS on a partial trace.

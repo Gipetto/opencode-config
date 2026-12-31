@@ -105,3 +105,8 @@ Output, under 500 tokens: at most five findings, strongest first — claim,
 counterexample, evidence (`path:line` or "not checked"), the check that
 settles it, [ESTABLISHED] or [INFERRED]. Then one line per promise that held.
 No verdict.
+
+Every finding carries a minimal reproduction artifact: the command or 5-line
+scenario, expected vs actual behavior, and a suggested test name. A finding
+without a reproducible artifact is an `observation:` (advisory, non-blocking),
+not a finding; refute and implement act only on findings with artifacts.

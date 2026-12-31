@@ -11,9 +11,9 @@
 | verify | subagent | Runs tests, builds, and linters named in the brief; reports which tests went red before, green now. Never fixes anything. | 20 | edit/write deny; bash allowlist (pytest, make test/check, bash -n / make -n syntax checks, ./bin/* probes, tsc, mypy, ruff, eslint, prettier --check, read-only git) with `gh *` deny and everything else deny |
 | scout | subagent | Read-only codebase search via kindex, gitnexus, then grep. Returns path:line findings. | 12 | edit/write/bash deny; kindex and gitnexus allow |
 | proportionality | subagent | Proportionality gate: judges a verified diff against ticket/ACCEPTANCE.md for size, shape, and test quality; rules R1–R7; constant single-home (R7) with confidence routing (BLOCK=high only, CLARIFY halts to the human); never edits. | uncapped | edit/write deny; bash git diff/log/show allow with sha-verification rule; everything else deny; temperature 0.2 for judgment consistency |
-| review | subagent | Final gate: traces the committed SHA against ACCEPTANCE.md; STALE, INCOMPLETE, FAIL, HUMAN_REVIEW_REQUIRED (critical), or PASS. | 35 | edit/write deny; bash read-only allowlist (git diff/show/log/status, grep, rg, head, tail, wc, sort, uniq) |
-| critic | subagent | Adversarial reviewer for plans and clean critical results; can apply a persona skill. Temperature from the server default for varied samples. | 20 | edit deny; bash `sim`, read-only git, rg |
-| refute | subagent | Tries to disprove each review or critic finding in a fresh context; only survivors go back to implement. | 20 | edit deny; bash read-only git, rg |
+| review | subagent | Final gate: traces the committed SHA against ACCEPTANCE.md in two passes (contract, then attack with `[attack]` findings, both reported); STALE, INCOMPLETE, FAIL, HUMAN_REVIEW_REQUIRED (critical), or PASS. | 35 | edit/write deny; bash read-only allowlist (git diff/show/log/status, grep, rg, head, tail, wc, sort, uniq) |
+| critic | subagent | Adversarial reviewer for plans and clean critical results; every finding carries a reproduction artifact (command/scenario, expected vs actual, test name) or is downgraded to an `observation:`; can apply a persona skill. Temperature from the server default for varied samples. | 20 | edit deny; bash `sim`, read-only git, rg |
+| refute | subagent | Tries to disprove each review or critic finding in a fresh context; refutes only with mechanical disproof (reproducing command + exit code, or grep/line check), never prose; only survivors go back to implement. | 20 | edit deny; bash read-only git, rg |
 | eval-coder | subagent | Recreates a deliberately deleted factory module in an isolated evaluation workspace so the hidden tests pass. | 50 | edit/write/patch deny by default; allowed in ./** and /Users/shawn/Projects/model-eval/workspaces/**; shell limited to pytest/rg/grep/ls/cat/head/tail/wc/sort/uniq/pwd and read-only git; no subagents |
 | wt-cleanup | subagent | Weekly worktree cleanup: removes merged/closed worktrees safely via Worktrunk, reports the rest. | 60 | edit and subagent deny; shell deny-by-default with an allowlist (`wt list`, `wt remove <branch>` without flags, `git worktree prune`, read-only ls/jq/gh/git) |
 
@@ -31,8 +31,10 @@ holds test notes that implement must not see.
 2. plan produces a stepwise plan with draft acceptance criteria, the
    properties the change must keep (with their consumers), and a risk class
    (critical, standard, cosmetic; unclassified counts as critical).
-3. Fast lane — cosmetic, or standard under ~50 lines in one file with no new
-   interface, dependency, or config knob: implement, commit, verify on the
+3. Fast lane — deterministic rule, not a judgment: cosmetic, or (≤2 files and
+   ≤15 changed lines per `git diff --stat` on the committed candidate, with no
+   new dependency, interface, or config knob); never auth/token/secret/crypto/
+   migration/delete-drop files. Implement, commit, verify on the
    SHA. The report states "roles collapsed; oracle independence unproven".
    A diff that outgrows those limits is promoted to the full lane.
 4. Full lane — for critical work or a real open question, the orchestrator
