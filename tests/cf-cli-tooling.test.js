@@ -187,13 +187,14 @@ test("criterion 6: install.sh's CMDS array includes cf", async () => {
   assert.ok(cmds.includes("cf"), `install.sh's CMDS array does not include cf: ${cmds.join(" ")}`)
 })
 
-test("criterion 7: README.md's vendored-tooling package list names cf", async () => {
+test("criterion 7: OPS.md's vendored-tooling package list names cf", async () => {
   // Falsifier: `cf` missing from the flake-package list in the "Vendored
-  // tooling" section, so the README understates what the flake builds.
-  const readme = await readFile(join(repo, "README.md"), "utf8")
-  const start = readme.indexOf("## Vendored tooling")
-  assert.notEqual(start, -1, 'README.md has no "Vendored tooling" section')
-  const section = readme.slice(start, start + 2000)
+  // tooling" section, so OPS.md understates what the flake builds. The
+  // vendored-tooling docs live in OPS.md after the README split.
+  const ops = await readFile(join(repo, "OPS.md"), "utf8")
+  const start = ops.indexOf("## Vendored tooling")
+  assert.notEqual(start, -1, 'OPS.md has no "Vendored tooling" section')
+  const section = ops.slice(start, start + 2000)
   assert.match(section, /`cf`/,
     "the vendored-tooling package list does not name `cf`")
 })

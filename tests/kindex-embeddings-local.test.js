@@ -18,7 +18,9 @@ const REPO = fileURLToPath(new URL("..", import.meta.url))
 assert.ok(existsSync(join(REPO, "flake.nix")),
   `derived REPO ${REPO} has no flake.nix; test file is not inside <repo>/tests/`)
 const FLAKE = join(REPO, "flake.nix")
-const README = join(REPO, "README.md")
+// The `embedding:` block and the Local embeddings section live in OPS.md after
+// the approved README split (README keeps only Models/Repo plus pointers).
+const OPS = join(REPO, "OPS.md")
 const NIGHTLY_PLIST = join(REPO, "launchd/com.kindex.nightly.plist")
 const NIGHTLY_BIN = join(REPO, "bin/kindex-nightly")
 // The readonly suite never hardcodes a home path: the live config directory is
@@ -54,7 +56,7 @@ const read = (path) => readFile(path, "utf8")
 const TMP = process.env.TMPDIR || "/tmp"
 
 // Minimal YAML scalar reader for the flat `embedding:` block used by both the
-// configs and the README's documented block. Avoids a YAML dependency; the
+// configs and OPS.md's documented block. Avoids a YAML dependency; the
 // layout is one-key-per-line.
 function embeddingBlock(text) {
   const lines = text.split(/\r?\n/)
@@ -544,25 +546,25 @@ print("KTORCH " + os.path.realpath(torch.__file__))
   }
 })
 
-test("readonly: README documents the local embedding block (repo-owned contract)", async () => {
-  // Regression this catches (criterion 3's repo half): the README block drifts
+test("readonly: OPS.md documents the local embedding block (repo-owned contract)", async () => {
+  // Regression this catches (criterion 3's repo half): the OPS.md block drifts
   // from the ratified target (e.g. left on the retired vendored model or the
   // wrong dimension), so the operator copies a config that cannot match the
   // stores. The readonly suite must not read the live configs, so the
-  // repo-owned contract is the `embedding:` block parsed out of README.md.
-  // RED TODAY: README.md has no embedding: block at all.
-  const block = embeddingBlock(await read(README))
-  assert.ok(block, "README.md has no `embedding:` block documenting the local config")
+  // repo-owned contract is the `embedding:` block parsed out of OPS.md.
+  // RED TODAY: OPS.md does not exist yet (the README split is pending).
+  const block = embeddingBlock(await read(OPS))
+  assert.ok(block, "OPS.md has no `embedding:` block documenting the local config")
   assert.equal(block.provider, LOCAL_PROVIDER,
-    "README embedding block: provider is not local")
+    "OPS embedding block: provider is not local")
   assert.equal(block.model, LOCAL_MODEL,
-    `README embedding block: model is ${JSON.stringify(block.model)}, `
+    `OPS embedding block: model is ${JSON.stringify(block.model)}, `
     + `expected ${LOCAL_MODEL}`)
   assert.equal(Number(block.dimensions), LOCAL_DIMENSIONS,
-    `README embedding block: dimensions is ${block.dimensions}, `
+    `OPS embedding block: dimensions is ${block.dimensions}, `
     + `expected ${LOCAL_DIMENSIONS}`)
   assert.equal(block.strategy, LOCAL_STRATEGY,
-    "README embedding block: strategy is not single")
+    "OPS embedding block: strategy is not single")
 })
 
 test("readonly: kin-embed fetch prints the block for a config without one, without editing it", async () => {
@@ -877,15 +879,15 @@ test("readonly: no tracked file names an absolute path as the embedding model va
     + "(a machine-specific path a bare machine cannot resolve):\n" + hits.join("\n"))
 })
 
-test("readonly: every command the README orders exists as a launcher or flake output", async () => {
-  // Regression this catches (criterion 17, static leg b): the README's Local
-  // embeddings steps order a command (`kin-embed`) that has no bin/ launcher
+test("readonly: every command OPS.md orders exists as a launcher or flake output", async () => {
+  // Regression this catches (criterion 17, static leg b): the Local embeddings
+  // steps in OPS.md order a command (`kin-embed`) that has no bin/ launcher
   // or flake package, so the bare-machine run stops at step 2 with
-  // command-not-found. RED TODAY: README has no Local embeddings section.
-  const readme = await read(README)
-  const sec = readme.split(/^## /m).find((s) => /^Local embeddings\b/.test(s))
+  // command-not-found. RED TODAY: OPS.md does not exist yet (split pending).
+  const ops = await read(OPS)
+  const sec = ops.split(/^## /m).find((s) => /^Local embeddings\b/.test(s))
   assert.ok(sec,
-    "README.md has no `## Local embeddings` section; the ordered steps the "
+    "OPS.md has no `## Local embeddings` section; the ordered steps the "
     + "bare-machine criterion is written against do not exist")
   // Commands the section orders: every backticked first token that looks like
   // one of our launchers (kin, kin-embed, kin-mcp, ...), not prose.
@@ -917,7 +919,7 @@ test("readonly: every command the README orders exists as a launcher or flake ou
     if (!launcher && !flakeOut) missing.push(`${cmd} (launcher=${launcher} flake=${flakeOut})`)
   }
   assert.deepEqual(missing, [],
-    "README-ordered commands missing a bin/ launcher or flake output: " + missing.join(", "))
+    "OPS-ordered commands missing a bin/ launcher or flake output: " + missing.join(", "))
 })
 
 test("readonly: cold HF_HOME fetch downloads the model and it loads by name offline", async () => {
