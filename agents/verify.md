@@ -47,6 +47,15 @@ permissions:
     resource: "make check *"
     effect: allow
   - action: shell
+    resource: "bash -n *"
+    effect: allow
+  - action: shell
+    resource: "make -n *"
+    effect: allow
+  - action: shell
+    resource: "./bin/*"
+    effect: allow
+  - action: shell
     resource: "tsc *"
     effect: allow
   - action: shell

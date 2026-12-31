@@ -65,6 +65,12 @@ permissions:
     resource: "make check *"
     effect: allow
   - action: shell
+    resource: "bash -n *"
+    effect: allow
+  - action: shell
+    resource: "make -n *"
+    effect: allow
+  - action: shell
     resource: "node --test *"
     effect: allow
   - action: shell
