@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Prints the oMLX id of the main OpenCode model; used by bin/advocate and bin/sim.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+command -v jq >/dev/null || { echo "main-model: jq not found on PATH" >&2; exit 1; }
+
+# The orchestrator comes first: an agent's own model beats the top-level default.
+ref=""
+if [ -f "$REPO/opencode.profile.local.json" ]; then
+  ref="$(jq -r '.agents.orchestrator.model // .model // empty' "$REPO/opencode.profile.local.json")"
+fi
+[ -n "$ref" ] || ref="$(jq -r '.model // empty' "$REPO/opencode.json")"
+[ -n "$ref" ] || { echo "main-model: no model in the rendered profile or opencode.json" >&2; exit 1; }
+
+# omlx/Org/name#variant -> Org/name
+ref="${ref%%#*}"
+printf '%s\n' "${ref#*/}"

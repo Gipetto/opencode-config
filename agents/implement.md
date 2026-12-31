@@ -65,6 +65,9 @@ permissions:
     resource: "make check *"
     effect: allow
   - action: shell
+    resource: "node --test *"
+    effect: allow
+  - action: shell
     resource: "git status *"
     effect: allow
   - action: shell
@@ -78,6 +81,15 @@ permissions:
     effect: allow
   - action: shell
     resource: "jq *"
+    effect: allow
+  - action: shell
+    resource: "nix build *"
+    effect: allow
+  - action: shell
+    resource: "nix eval *"
+    effect: allow
+  - action: shell
+    resource: "nix flake show *"
     effect: allow
   - action: shell
     resource: "xmllint --xpath *"

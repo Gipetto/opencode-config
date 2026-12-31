@@ -7,6 +7,9 @@ permissions:
   - action: edit
     resource: "*"
     effect: deny
+  - action: external_directory
+    resource: "~/.local/state/opencode/briefs/**"
+    effect: allow
   - action: shell
     resource: "*"
     effect: deny
@@ -131,6 +134,11 @@ assumption behind each step against the code; if it does not hold here, plan
 from what does. A step that relies on third-party API behavior cites that
 API's documentation; if the behavior is undocumented, mark the operation
 unsupported and make it an open question.
+
+If you are given a READY ticket brief, copy its Criteria, Keep, and Risk
+verbatim instead of drafting them; the user approved that wording. Add only
+steps, files, and order. If the code contradicts a line, make it an open
+question; do not reword it.
 
 Anything you are unsure about is an open question, not a guess, and it blocks:
 ask it via the question tool before finalizing. Recording, posting, committing,

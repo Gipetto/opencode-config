@@ -20,7 +20,8 @@ Flash-Next models (oQ4e and oQ4h, 256k context), the Qwen 3.6 35B A3B MoE
 (oQ4e, 150k context with 32k/64k variants), the Jundot Qwen 3.8 27B oQ8e MTP
 (150k context), and NemoChonk Nano 95B A7B Preview. The primary model is
 `omlx/Qwen3.8-Flash-Next-oQ4h-mtp`; `single-h` and `single-e` are single-model
-profiles for oQ4h and oQ4e, `nemo` is a single-model profile for NemoChonk,
+profiles for oQ4h and oQ4e, `single-gguf` is the GGUF/Splash single-model
+profile for the same model, `nemo` is a single-model profile for NemoChonk,
 and `split` uses oQ4e for most agents with the 27B oQ8e for scout/verify.
 `opencode.json`'s top-level `model` is the fallback used when a profile sets
 no `model:` key. `default_agent` is `orchestrator` and `subagent_depth` is 1,
@@ -42,7 +43,7 @@ moves all of them to NemoChonk Nano 95B.
 
 | Agent | Mode | Role | Steps | Permission posture |
 | --- | --- | --- | --- | --- |
-| orchestrator | primary | Plans, delegates, gathers context. Never edits files; dispatches one subagent at a time. | 500 | edit/write/patch deny; kindex and gitnexus allow |
+| orchestrator | primary | Plans, delegates, gathers context. Edits nothing but ticket briefs; dispatches one subagent at a time. | 500 | edit/write/patch deny except `~/.local/state/opencode/briefs/`; kindex and gitnexus allow |
 | plan | primary | Analyzes the codebase and proposes a stepwise plan with draft acceptance criteria. | 20 | edit deny; bash deny-by-default with read-only allowlist (git log/diff/show/status, grep, rg, head, tail, wc) |
 | test | subagent | Writes ACCEPTANCE.md and tests from the acceptance criteria before implementation; reports each test red for a named reason. | 30 | edit limited to ACCEPTANCE.md and test-file globs; bash test runners, read-only git, rg |
 | implement | subagent | Applies a decided change to the exact files named in its brief. Never writes or opens tests. | 25 | edit allow except ACCEPTANCE.md and test-file globs; bash typecheck/lint/build and read-only git only; postgres and sentry deny |
@@ -56,6 +57,13 @@ moves all of them to NemoChonk Nano 95B.
 | wt-cleanup | subagent | Weekly worktree cleanup: removes merged/closed worktrees safely via Worktrunk, reports the rest. | 60 | edit and subagent deny; shell deny-by-default with an allowlist (`wt list`, `wt remove <branch>` without flags, `git worktree prune`, read-only ls/jq/gh/git) |
 
 ## Workflow
+
+Optional first step: ask the orchestrator to brief a GitHub issue. The
+`ticket-brief` skill checks it against the code, Sentry, and the live systems
+the project provides, settles product questions, and saves an approved brief under `~/.local/state/opencode/briefs/`. A new session can
+then implement from it without asking for the same approval again. Only the
+orchestrator and plan may open that folder without a prompt, because a brief
+holds test notes that implement must not see.
 
 1. A user request lands on the orchestrator, which orients via kindex and
    gitnexus (scout only when those come up empty).
@@ -147,7 +155,7 @@ gitnexus-cli, gitnexus-debugging, gitnexus-exploring, gitnexus-guide,
 gitnexus-impact-analysis, gitnexus-pr-review, gitnexus-refactoring, html-to-pdf,
 kindex-candidate-acceptance, merge, omlx-gist-sync, open-pr,
 postgres-schema-first, pr-description-what-why, rebase, safari-safaridriver,
-security-audit, sentry-mcp-usage, worker-brief, and worktree.
+security-audit, sentry-mcp-usage, ticket-brief, worker-brief, and worktree.
 
 Persona review skills (ask-jeremy, ask-devon, ask-shawn) are personal and live
 in private repositories, so this public repo never tracks them. List their
@@ -189,7 +197,7 @@ This repo is a Nix flake that vendors the agent tooling. Layout:
 
 - `flake.nix` — pins and builds the packages: `kindex` (bin `kin`),
   `kindex-mcp` (same derivation, bin `kin-mcp`), `kin-embed`, `gitnexus`,
-  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, `caddy`,
+  `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, `caddy`, `cf`,
   `opencode` and `splash` (both Apple Silicon only). The
   `opencoded` and `oc` launchers wrap `bin/opencode` and are not flake packages.
 - `patches/` — patches applied to vendored builds (e.g. the kindex

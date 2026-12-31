@@ -17,12 +17,12 @@ export OPENAI_BASE_URL="http://127.0.0.1:8000/v1"
 export OPENAI_API_KEY="$(cat "$REPO/secrets/omlx-api-key")"
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
 export ANTHROPIC_API_KEY="$(cat "$REPO/secrets/omlx-api-key")"
-# export ADVOCATE_MODEL="Qwen3.6-35B-A3B-MLX-mixed-4bit"  # revisit when a second resident model fits (Qwen 4 dense)
-export ADVOCATE_MODEL="NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
-# export ADVOCATE_ANTHROPIC_MODEL="Qwen3.6-35B-A3B-MLX-mixed-4bit"  # revisit when a second resident model fits (Qwen 4 dense)
-export ADVOCATE_ANTHROPIC_MODEL="NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
-# export ADVOCATE_OPENAI_MODEL="Qwen3.6-35B-A3B-MLX-mixed-4bit"  # revisit when a second resident model fits (Qwen 4 dense)
-export ADVOCATE_OPENAI_MODEL="NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp"
+# Follows the main OpenCode model; set ADVOCATE_MODEL to use another for one run.
+ADVOCATE_MODEL="${ADVOCATE_MODEL:-$("$REPO/bin/main-model")}"
+export ADVOCATE_MODEL
+# advocate reads these before ADVOCATE_MODEL.
+export ADVOCATE_ANTHROPIC_MODEL="${ADVOCATE_ANTHROPIC_MODEL:-$ADVOCATE_MODEL}"
+export ADVOCATE_OPENAI_MODEL="${ADVOCATE_OPENAI_MODEL:-$ADVOCATE_MODEL}"
 
 OUT="$(nix build --no-link --print-out-paths "$REPO#advocate")"
 exec "$OUT/bin/advocate" "$@"

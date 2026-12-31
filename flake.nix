@@ -465,6 +465,46 @@
           };
         };
 
+        # Cloudflare API CLI — plain npm tarball (no node_modules), so a
+        # fetchurl install plus a node wrapper is enough; no buildNpmPackage.
+        cf = pkgs.stdenvNoCC.mkDerivation rec {
+          pname = "cf";
+          version = "1.4.0";
+
+          src = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/cf/-/cf-${version}.tgz";
+            hash = "sha256-p6L2TgBDV1qV2EPoQ6TQnSOiFoUt3C/1EjODcz6pDsU=";
+          };
+
+          sourceRoot = "package";
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          dontBuild = true;
+
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 bin/cf "$out/libexec/cf/bin/cf"
+            install -Dm644 package.json "$out/libexec/cf/package.json"
+            cp -R dist "$out/libexec/cf/dist"
+            makeWrapper ${pkgs.nodejs_22}/bin/node "$out/bin/cf" \
+              --prefix PATH : ${pkgs.nodejs_22}/bin \
+              --add-flags "$out/libexec/cf/bin/cf"
+            runHook postInstall
+          '';
+
+          doInstallCheck = true;
+          installCheckPhase = ''
+            HOME="$TMPDIR" "$out/bin/cf" --version | grep -F "${version}"
+          '';
+
+          meta = {
+            description = "Cloudflare API CLI (cf)";
+            homepage = "https://github.com/cloudflare/cf";
+            license = with pkgs.lib.licenses; [ mit asl20 ];
+            mainProgram = "cf";
+            platforms = pkgs.lib.platforms.unix;
+          };
+        };
+
         perSystemPackages = {
           # One derivation provides both kin and kin-mcp.
           kindex = kindex-pkg;
@@ -473,6 +513,7 @@
           inherit sim advocate meditate pact;
           inherit signet-eval;
           kin-embed = kin-embed;
+          cf = cf;
           # Passwordless proxy in front of the OpenCode server (see Caddyfile).
           caddy = pkgs.caddy;
         } // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {

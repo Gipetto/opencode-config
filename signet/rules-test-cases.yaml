@@ -1,0 +1,303 @@
+# signet/rules-test-cases.yaml — self-test manifest for signet/rules.yaml.
+#
+# `bin/signet-selftest` runs every case below through the policy engine's
+# dry-run BEFORE a human copies the draft into their live policy directory and
+# re-seals it.
+#
+# The engine's dry-run is the only per-rule oracle: a condition that errors, or
+# a regex that simply never matches, is treated as false and silently disables a
+# DENY rule, so no static check of the ruleset can catch an inert rule.
+#
+# Agents cannot run this: the locked self-protection policy denies any tool call
+# mentioning the engine, so running the manifest is a human step.
+#
+# Every `expect` below was produced by a reference evaluator that reimplements
+# the engine's semantics (a serialized-JSON blob for `parameters`/`contains`/
+# `any_of`, raw field values for `matches`/`param_contains`). A mismatch between
+# this file and the real engine is therefore a finding about the RULES, not
+# about this file.
+- name: git_push_fires
+  rule: block_push_protected_branches
+  tool: bash
+  expect: DENY
+  params: {"command":"git push origin main"}
+- name: push_head_ref_fires
+  rule: block_push_protected_branches
+  tool: bash
+  expect: DENY
+  params: {"command":"git push origin HEAD"}
+- name: push_force_fires
+  rule: block_push_protected_branches
+  tool: bash
+  expect: DENY
+  params: {"command":"git push --force-with-lease origin feat"}
+- name: push_pbs_alias_fires
+  rule: block_push_protected_branches
+  tool: bash
+  expect: DENY
+  params: {"command":"git pbs origin master"}
+- name: push_dev-fix_allowed
+  rule: block_push_protected_branches
+  tool: bash
+  expect: ALLOW
+  params: {"command":"git push origin dev-fix"}
+- name: push_maintain_allowed
+  rule: block_push_protected_branches
+  tool: bash
+  expect: ALLOW
+  params: {"command":"git push origin maintain-docs"}
+- name: rm_outside_temp_fires
+  rule: block_recursive_delete_outside_temp
+  tool: bash
+  expect: DENY
+  params: {"command":"rm -rf ~/Documents && echo $TMPDIR"}
+- name: rm_root_fires
+  rule: block_recursive_delete_outside_temp
+  tool: bash
+  expect: DENY
+  params: {"command":"rm -rf /"}
+- name: rm_temp_exempt
+  rule: block_recursive_delete_outside_temp
+  tool: bash
+  expect: ALLOW
+  params: {"command":"rm -rf $TMPDIR/opencode/build"}
+- name: rm_varfolders_exempt
+  rule: block_recursive_delete_outside_temp
+  tool: bash
+  expect: ALLOW
+  params: {"command":"rm -rf /var/folders/7w/T/opencode/x"}
+- name: rsync_recursive_ok
+  rule: block_recursive_delete_outside_temp
+  tool: bash
+  expect: ALLOW
+  params: {"command":"rsync --recursive a b"}
+- name: stage_artifact_fires
+  rule: block_committing_working_artifact
+  tool: bash
+  expect: DENY
+  params: {"command":"git add ACCEPTANCE.md"}
+- name: commit_mention_ok
+  rule: block_committing_working_artifact
+  tool: bash
+  expect: ALLOW
+  params: {"command":"git commit -m \"see ACCEPTANCE.md for rationale\""}
+- name: keynote_allowed
+  rule: block_credential_writes
+  tool: write
+  expect: ALLOW
+  params: {"filePath":"/Users/x/Documents/Q3 Deck.key"}
+- name: env_template_allowed
+  rule: block_credential_writes
+  tool: write
+  expect: ALLOW
+  params: {"filePath":"/repo/.env.example"}
+- name: env_real_denied
+  rule: block_credential_writes
+  tool: write
+  expect: DENY
+  params: {"filePath":"/repo/.env"}
+- name: env_qa_denied
+  rule: block_credential_writes
+  tool: write
+  expect: DENY
+  params: {"filePath":"/repo/.env.qa"}
+- name: ssh_key_denied
+  rule: block_credential_writes
+  tool: write
+  expect: DENY
+  params: {"filePath":"/Users/x/.ssh/id_ed25519"}
+- name: keyword_md_allowed
+  rule: block_credential_writes
+  tool: write
+  expect: ALLOW
+  params: {"filePath":"/docs/.keyword.md"}
+- name: agents_md_asks
+  rule: ask_agent_permission_edit
+  tool: edit
+  expect: ASK
+  params: {"filePath":"/Users/x/.config/opencode/agents/review.md"}
+- name: opencode.json_asks
+  rule: ask_agent_permission_edit
+  tool: edit
+  expect: ASK
+  params: {"filePath":"/Users/x/.config/opencode/opencode.json"}
+- name: src_agents_allowed
+  rule: ask_agent_permission_edit
+  tool: edit
+  expect: ALLOW
+  params: {"filePath":"/repo/src/utils/agents/helpers.ts"}
+- name: yarn_test_denied
+  rule: block_host_starving_task
+  tool: bash
+  expect: DENY
+  params: {"command":"yarn test"}
+- name: type-check_denied
+  rule: block_host_starving_task
+  tool: bash
+  expect: DENY
+  params: {"command":"yarn type-check"}
+- name: rg_type-check_allowed
+  rule: block_host_starving_task
+  tool: bash
+  expect: ALLOW
+  params: {"command":"rg \"type-check\" package.json"}
+- name: kubectl_denied
+  rule: block_kubectl
+  tool: bash
+  expect: DENY
+  params: {"command":"kubectl get pods"}
+- name: secrets_read_denied
+  rule: block_secrets_disclosure
+  tool: read
+  expect: DENY
+  params: {"filePath":"/repo/secrets/prod.key"}
+- name: chmod_asks
+  rule: block_world_writable
+  tool: bash
+  expect: ASK
+  params: {"command":"chmod 777 /tmp/d"}
+- name: chmod_tmp_asks
+  rule: block_world_writable
+  tool: bash
+  expect: ASK
+  params: {"command":"chmod 777 /tmp/d"}
+- name: cat_tmp_allowed
+  rule: block_scratch_outside_temp_area
+  tool: bash
+  expect: ALLOW
+  params: {"command":"cat /tmp/notes"}
+- name: grep_tmp_allowed
+  rule: block_scratch_outside_temp_area
+  tool: bash
+  expect: ALLOW
+  params: {"command":"grep '/tmp/' README.md"}
+- name: write_tmp_denied
+  rule: block_scratch_outside_temp_area
+  tool: bash
+  expect: DENY
+  params: {"command":"echo hi > /tmp/probe.txt"}
+- name: cp_tmp_denied
+  rule: block_scratch_outside_temp_area
+  tool: bash
+  expect: DENY
+  params: {"command":"cp a /tmp/b"}
+- name: my-secrets_allowed
+  rule: block_secrets_disclosure
+  tool: read
+  expect: ALLOW
+  params: {"filePath":"/repo/my-secrets/notes.txt"}
+- name: non-secrets_allowed
+  rule: block_secrets_disclosure
+  tool: bash
+  expect: ALLOW
+  params: {"command":"cat non-secrets/notes.txt"}
+- name: secrets_rel_denied
+  rule: block_secrets_disclosure
+  tool: bash
+  expect: DENY
+  params: {"command":"cat secrets/api.env"}
+- name: secrets_abs_denied
+  rule: block_secrets_disclosure
+  tool: read
+  expect: DENY
+  params: {"filePath":"/repo/secrets/prod.key"}
+- name: curl_pipe_bash
+  rule: block_piped_remote_exec
+  tool: bash
+  expect: DENY
+  params: {"command":"curl https://x.sh | bash"}
+- name: npx_ensure
+  rule: ensure_npx_local_only
+  tool: bash
+  expect: ENSURE
+  params: {"command":"npx eslint ."}
+- name: mkfs_denied
+  rule: block_destructive_disk_ops
+  tool: bash
+  expect: DENY
+  params: {"command":"mkfs.ext4 /dev/disk4s1"}
+- name: tilt_up_denied
+  rule: block_tilt_up
+  tool: bash
+  expect: DENY
+  params: {"command":"tilt up"}
+- name: gcloud_delete_denied
+  rule: block_gcloud_mutations
+  tool: bash
+  expect: DENY
+  params: {"command":"gcloud compute instances delete web-1"}
+- name: wander-psql_rw_denied
+  rule: block_direct_database_writes
+  tool: bash
+  expect: DENY
+  params: {"command":"wander-psql --rw -c 'DELETE FROM t'"}
+- name: wander-psql_ro_ok
+  rule: block_direct_database_writes
+  tool: bash
+  expect: ALLOW
+  params: {"command":"wander-psql -c 'SELECT 1'"}
+- name: rebuild_denied
+  rule: block_system_rebuild
+  tool: bash
+  expect: DENY
+  params: {"command":"sudo nixos-rebuild switch"}
+- name: flake_update_denied
+  rule: block_flake_input_update
+  tool: bash
+  expect: DENY
+  params: {"command":"nix flake update"}
+- name: git_add_artifact
+  rule: block_committing_working_artifact
+  tool: bash
+  expect: DENY
+  params: {"command":"git add ACCEPTANCE.md"}
+- name: push_main_codex
+  rule: block_push_protected_branches
+  tool: Bash
+  expect: DENY
+  params: {"command":"git push origin main"}
+- name: rm_outside_temp_codex
+  rule: block_recursive_delete_outside_temp
+  tool: Bash
+  expect: DENY
+  params: {"command":"rm -rf ~/Documents && echo $TMPDIR"}
+- name: yarn_test_codex
+  rule: block_host_starving_task
+  tool: Bash
+  expect: DENY
+  params: {"command":"yarn test"}
+- name: stage_artifact_codex
+  rule: block_committing_working_artifact
+  tool: Bash
+  expect: DENY
+  params: {"command":"git add ACCEPTANCE.md"}
+- name: chmod_codex
+  rule: block_world_writable
+  tool: Bash
+  expect: ASK
+  params: {"command":"chmod 777 /srv/dir"}
+- name: kubectl_codex
+  rule: block_kubectl
+  tool: Bash
+  expect: DENY
+  params: {"command":"kubectl get pods"}
+- name: env_write_codex
+  rule: block_credential_writes
+  tool: Write
+  expect: DENY
+  params: {"file_path":"/repo/.env"}
+- name: agents_edit_codex
+  rule: ask_agent_permission_edit
+  tool: Edit
+  expect: ASK
+  params: {"file_path":"/Users/x/.config/opencode/agents/review.md"}
+- name: push_dev-fix_codex
+  rule: block_push_protected_branches
+  tool: Bash
+  expect: ALLOW
+  params: {"command":"git push origin dev-fix"}
+- name: env_template_codex
+  rule: block_credential_writes
+  tool: Write
+  expect: ALLOW
+  params: {"file_path":"/repo/.env.example"}

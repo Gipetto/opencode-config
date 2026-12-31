@@ -74,6 +74,18 @@ permissions:
     resource: "git show *"
     effect: allow
   - action: shell
+    resource: "git grep *"
+    effect: allow
+  - action: shell
+    resource: "git grep -O*"
+    effect: deny
+  - action: shell
+    resource: "git grep * -O*"
+    effect: deny
+  - action: shell
+    resource: "git grep *--open*"
+    effect: deny
+  - action: shell
     resource: "git branch --show-current*"
     effect: allow
   - action: shell

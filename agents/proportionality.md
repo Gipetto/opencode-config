@@ -31,6 +31,15 @@ permissions:
     resource: "rg *"
     effect: allow
   - action: shell
+    resource: "jq *"
+    effect: allow
+  - action: shell
+    resource: "nix eval *"
+    effect: allow
+  - action: shell
+    resource: "nix flake show *"
+    effect: allow
+  - action: shell
     resource: "grep *"
     effect: allow
   - action: shell
