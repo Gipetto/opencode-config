@@ -433,7 +433,7 @@ function appliesToLivePolicy(fileName, text) {
     .replace(/\s+/g, " ")
     .toLowerCase()
   if (!/\.signet|\$home\/\.signet/.test(code)) return false
-  return /\b(cp|rsync|install|tee|write|copy|sign|re-sign|resign|mv)\b|>>|mkdir/.test(code)
+  return /\b(cp|rsync|install|tee|copy|sign|re-sign|resign|mv)\b|>\s*~|\.signet[\s\S]*\bwrite\w*|\bwrite\w*[\s\S]*\.signet|>>|mkdir/.test(code)
 }
 
 test("criterion 6: install.sh, uninstall.sh, bin/ and agents/*.md are unmodified", async () => {
@@ -504,6 +504,18 @@ test("criterion 6 discrimination: a documenting header is clean, an installing s
   ].join("\n")
   assert.ok(appliesToLivePolicy("signet/install-draft.sh", script),
     "a script that copies the draft into ~/.signet and signs it must be caught")
+  const redirect = [
+    "#!/bin/sh",
+    "cat signet/rules.yaml > ~/.signet/rules.yaml",
+  ].join("\n")
+  assert.ok(appliesToLivePolicy("signet/install-redirect.sh", redirect),
+    "a script that redirects the draft into ~/.signet must be caught")
+  const writer = [
+    "const fs = require('fs')",
+    'fs.writeFileSync(path.join(home, ".signet", "rules.yaml"), text)',
+  ].join("\n")
+  assert.ok(appliesToLivePolicy("scripts/install-draft.js", writer),
+    "a script that writes the draft into ~/.signet via writeFileSync must be caught")
 })
 
 test("criterion 6: the draft header documents manual copy, sign, validate, and test", async () => {
