@@ -220,6 +220,11 @@
     },
     {
       "action": "external_directory",
+      "resource": "~/.config/opencode.*",
+      "effect": "allow"
+    },
+    {
+      "action": "external_directory",
       "resource": "~/.config/opencode/skills/**/references/*",
       "effect": "allow"
     },
