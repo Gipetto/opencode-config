@@ -134,13 +134,19 @@
     - "not(any_of(parameters, ['--filter', '--only', '--package', '-p ', 'node --test tests/', 'node --test test/']))"
   action: DENY
   reason: >-
-    An unfiltered whole-repo test or type-check run — yarn test, turbo run
-    test or typecheck, make test, make check, nix flake check, or bare node
-    --test — saturates this workstation and can take longer than the agent's
-    own timeout. tsgo and the Yarn and Turbo type-check forms are matched at a
-    command start or shell separator, so searching for the string type-check is
-    not denied. Targeted runs with --filter, --only, --package, -p, or an
-    explicit node --test <path> are exempt.
+    Denied: an unfiltered whole-repo run — yarn test, turbo run test, turbo
+    run typecheck, make test, make check, nix flake check, or bare node
+    --test. tsgo and the Yarn and Turbo type-check forms are matched only at a
+    command start or a shell separator, so searching for the string type-check
+    is not denied. The token list itself is not anchored, so a command that
+    merely mentions yarn test, make test or make check as an argument — for
+    example rg "yarn test" or git log --grep "make test" — is also denied.
+    Exempt only when the command contains one of the literal exemption
+    strings: --filter, --only, --package, "-p " with a trailing space,
+    node --test tests/, or node --test test/. A targeted run such as
+    node --test ./tests/foo.test.js or node --test src/x.test.js is not
+    exempt; use a path under tests/ or test/ without a leading ./, or pass
+    --filter.
   alternative: Run targeted unit tests or typechecks with a package or file filter.
 
 # --- Machine and flake integrity ----------------------------------------------------
@@ -240,9 +246,11 @@
   reason: >-
     .env files, AWS and git credential stores, SSH keys and passphrases, and
     package-registry tokens are live credentials; a write or edit there can
-    leak, overwrite, or plant a secret the agent should never control. Paths
-    are matched at their end, so .env.example templates and .keyword.md docs
-    are not denied. The .env suffix list is an allowlist because the regex
+    leak, overwrite, or plant a secret the agent should never control. Most
+    patterns are anchored to the end of the path so template and documentation
+    files such as .env.example and .keyword.md are not denied, while the
+    .ssh/ directory pattern matches anywhere in the path so every file inside
+    ~/.ssh is covered. The .env suffix list is an allowlist because the regex
     crate has no lookahead.
   alternative: Ask the user to rotate or edit the credential file themselves.
 
