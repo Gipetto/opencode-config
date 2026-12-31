@@ -26,12 +26,14 @@
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
     - "any_of(parameters, ['rm -r', 'rm -rf', 'rm -fr'])"
-    - "not(any_of(parameters, ['$TMPDIR', '/var/folders', '/private/var/folders']))"
+    - "not(matches(parameters, 'rm\\s+-[a-z]*r[a-z]*f?[a-z]*\\s+(\\$TMPDIR|/private/var/folders|/var/folders)'))"
   action: DENY
   reason: >-
     Recursive deletion has no undo, so it is denied everywhere except the
     per-user temp area (/var/folders/.../T/, its /private alias, and $TMPDIR),
-    which is disposable by design. Non-recursive rm stays allowed. This
+    which is disposable by design. The exemption requires the temp path to be
+    the delete target, so appending a temp path to an unrelated recursive
+    delete does not exempt it. Non-recursive rm stays allowed. This
     deliberately replaces the old blanket rm deny.
   alternative: Delete only under $TMPDIR, or ask the user to run the recursive delete themselves.
 
@@ -177,7 +179,7 @@
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
     - "any_of(parameters, ['git push', 'git pbs'])"
-    - "or(matches(parameters, '(^|\\s)(main|master|dev|staging|HEAD)(\\s|$)') || contains(parameters, 'refs/heads/') || contains(parameters, '--force'))"
+    - "or(matches(command, '(^|\\s)(main|master|dev|staging|HEAD)(\\s|$)') || matches(parameters.command, '(^|\\s)(main|master|dev|staging|HEAD)(\\s|$)') || matches(parameters, '(^|\\s)(main|master|dev|staging|HEAD)(\\s|\\\")') || contains(parameters, 'refs/heads/') || contains(parameters, '--force'))"
   action: DENY
   reason: >-
     Pushing a protected ref — main, master, dev, staging, any refs/heads/
@@ -190,13 +192,15 @@
 - name: block_committing_working_artifact
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
-    - "any_of(parameters, ['git add', 'git commit', 'git stage'])"
-    - "contains(parameters, 'ACCEPTANCE.md')"
+    - "any_of(parameters, ['git add', 'git stage'])"
+    - "any_of(parameters, ['ACCEPTANCE.md'])"
   action: DENY
   reason: >-
     ACCEPTANCE.md is a working contract artifact for the current task; the
-    house rule is that it is never staged or committed, so a commit that names
-    it pollutes history with a document that was only ever meant to be local.
+    house rule is that it is never staged or committed. A commit cannot include
+    the file without it having been staged first, so blocking the stage is
+    what is enforceable. A commit message merely mentioning the filename is
+    not denied.
   alternative: Leave ACCEPTANCE.md untracked, or add it to a local ignore file.
 
 - name: block_scratch_outside_temp_area
@@ -228,8 +232,8 @@
 - name: ask_agent_permission_edit
   tool_pattern: "Edit|edit|Write|write|Patch|patch|MultiEdit|multiedit"
   conditions:
+    - "or(matches(file_path, '(^|/)agents/[^/]+\\.md$|(^|/)opencode\\.json$') || matches(filePath, '(^|/)agents/[^/]+\\.md$|(^|/)opencode\\.json$'))"
     - "any_of(parameters, ['agents/', 'opencode.json'])"
-    - "or(param_contains(file_path, 'agents/') || param_contains(file_path, 'opencode.json') || param_contains(filePath, 'agents/') || param_contains(filePath, 'opencode.json'))"
   action: ASK
   reason: >-
     agents/*.md and opencode.json define what this agent and every later
@@ -241,7 +245,7 @@
 - name: block_credential_writes
   tool_pattern: "Edit|edit|Write|write|Patch|patch|MultiEdit|multiedit"
   conditions:
-    - "or(matches(file_path, '(\\.env$|\\.env(\\.(local|production|prod|development|dev|staging|test|qa|stage|ci|uat))?$|\\.envrc$|\\.aws/credentials$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.key$|\\.secret$)') || matches(filePath, '(\\.env$|\\.env(\\.(local|production|prod|development|dev|staging|test|qa|stage|ci|uat))?$|\\.envrc$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.key$|\\.secret$)'))"
+    - "or(matches(file_path, '(\\.env$|\\.env(\\.(local|production|prod|development|dev|staging|test|qa|stage|ci|uat))?$|\\.envrc$|\\.aws/credentials$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.secret$)') || matches(filePath, '(\\.env$|\\.env(\\.(local|production|prod|development|dev|staging|test|qa|stage|ci|uat))?$|\\.envrc$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.secret$)'))"
   action: DENY
   reason: >-
     .env files, AWS and git credential stores, SSH keys and passphrases, and
@@ -251,7 +255,9 @@
     files such as .env.example and .keyword.md are not denied, while the
     .ssh/ directory pattern matches anywhere in the path so every file inside
     ~/.ssh is covered. The .env suffix list is an allowlist because the regex
-    crate has no lookahead.
+    crate has no lookahead. Private-key files with a .key extension are
+    deliberately not matched because on macOS that is the Keynote document
+    extension; keys inside ~/.ssh are covered by the directory pattern.
   alternative: Ask the user to rotate or edit the credential file themselves.
 
 - name: block_world_writable
