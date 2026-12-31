@@ -1,6 +1,6 @@
 ---
 name: ticket-brief
-description: Turn a GitHub issue into a saved, build-ready brief with settled product decisions, claims checked against the code and live systems (Sentry, Supabase, Fly.io), and approved acceptance criteria. Use only when the user explicitly asks to brief, prep, or spec an issue or ticket before building it. Not for implementing, planning file edits, reviewing a PR, or writing a subagent dispatch (that is worker-brief).
+description: Turn a GitHub issue into a saved, build-ready brief with settled product decisions, claims checked against the code and live systems (Sentry plus whatever the project provides), and approved acceptance criteria. Use only when the user explicitly asks to brief, prep, or spec an issue or ticket before building it. Not for implementing, planning file edits, reviewing a PR, or writing a subagent dispatch (that is worker-brief).
 ---
 
 # ticket-brief: settle the ticket before the build
@@ -23,6 +23,12 @@ and customer data out of the brief.
 
 ## 1. Base
 
+- Name the repo this brief is about. The default is the current checkout, and
+  every command below reads that repo. When the ask names a different project,
+  read the ticket with `gh issue view <N> -R <owner>/<repo>` and
+  `gh search ... --repo <owner>/<repo>`, but check code claims only in a
+  checkout of that project. No checkout means no code claims: say so and put
+  them under Unverified. Never read code from one repo to brief another.
 - Find the remote default branch, called `<default>` below:
   `git symbolic-ref --short refs/remotes/origin/HEAD`; if unset,
   `git ls-remote --symref origin HEAD`. It may not be `main`.
@@ -66,21 +72,23 @@ reach these, so query them yourself, for aggregates and small samples only:
 - **Sentry** (load `sentry-mcp-usage`): whether the error is real and current,
   how often, how many users, first and last seen, which release and
   environment, and span timings for performance claims.
-- **Supabase** (load `postgres-schema-first`): actual columns, types,
-  constraints, row counts, null and duplicate rates, RLS policies, triggers,
-  functions, and applied migrations
-  (`supabase_migrations.schema_migrations`). Confirm which environment you are
-  connected to and cite it. `SELECT` only.
-- **Fly.io** (`fly`, always with `-a <app>`; take the app name from
-  `fly.toml`): `fly status`, `fly releases`, `fly logs --no-tail`,
-  `fly config show`, `fly scale show`, and `fly secrets list` (names only).
-  Never run anything that changes an app, and never `fly ssh`, `fly proxy`, or
-  `fly deploy`. Logs cover only a short recent window, so an absence there
-  proves nothing; use Sentry for history.
+- **Every other system the ticket touches at runtime** — database, deploys,
+  queues, flags: the project names these and the tooling that reaches them,
+  not this skill. Check its AGENTS.md, its dev shell or package manifest, and
+  its docs for the CLIs, MCP tools, and connection routes it provides; they
+  usually exist only inside that project's environment. Load
+  `postgres-schema-first` before any SQL. Read what it gives you: schema and
+  constraints, row counts, null and duplicate rates, applied migrations,
+  deployed release and config, secret names, recent logs. Confirm which
+  environment you are connected to and cite it.
 
-If a source is missing or not signed in, say so and use Unverified. Do not
-hunt for credentials or another route in. Report counts and shapes, never
-customer rows, emails, or tokens.
+Read-only: `SELECT` and inspect subcommands only. Never run a command that
+changes state, and never a shell, proxy, or deploy into an environment. A log
+window covers minutes, so absence there proves nothing; use Sentry for history.
+
+If the project gives you no route to a system, or a source is missing or not
+signed in, say so and use Unverified. Do not hunt for credentials or another
+route in. Report counts and shapes, never customer rows, emails, or tokens.
 
 - Each claim ends with a citation (`path:line`, or the query, its environment,
   and the date), or goes under Unverified with what would settle it.
@@ -92,10 +100,12 @@ customer rows, emails, or tokens.
 - **Outside readers.** For each name the change adds, renames, or removes that
   something outside this repo's types and tests could read, name who defines it
   and who reads it:
-  - Supabase tables, columns, functions, and RLS policies. Clients can query
-    exposed schemas directly, so already-shipped apps count as readers. Check
-    views, triggers, functions, and edge functions in the database too.
-  - Environment variables and secrets: `fly.toml`, Fly secrets, CI workflows.
+  - Database objects the app exposes: tables, columns, functions, and
+    row-level security policies. Clients can query exposed schemas directly,
+    so already-shipped apps count as readers. Check views, triggers,
+    functions, and edge functions in the database too.
+  - Environment variables and secrets: the project's deploy config, its secret
+    store, and CI workflows.
   - Endpoints, payload fields, webhooks, health-check paths, and ports.
   - Sentry tags, transaction names, and error titles or fingerprints, which
     alerts, saved searches, and issue grouping rely on. If you cannot list the
@@ -127,10 +137,11 @@ stop: it needs a design doc, not a brief.
 
 ## 5. Write the brief
 
-Save to `~/.local/state/opencode/briefs/<issue-key>.md` with the edit
-tool. If the file exists, read it first, then update it; do not discard
-answers it already records. If saving fails, put the brief in your reply and
-say why.
+Save to `~/.local/state/opencode/briefs/<issue-key>.md`. Create it with
+`write`, which also creates the missing folders; `edit` refuses an empty
+`oldString` and cannot create a file. If the file already exists, read it
+first, then update it with `edit`; do not discard answers it already records.
+If saving fails, put the brief in your reply and say why.
 
 Keep it short. Omit empty sections except Status, Criteria, Keep, and Risk.
 
@@ -138,7 +149,7 @@ Keep it short. Omit empty sections except Status, Criteria, Keep, and Risk.
 # <issue-key>: <one-line goal>
 Status: DRAFT (open: <Q numbers, failed or unverified preconditions>) | READY (approved by user, <date>)
 Repo: <repo>   Base: <default> @ <short sha>   Branch: <name or none yet>
-Sources: <issue URL, PRs, docs, Kindex IDs, Sentry issues, Supabase and Fly queries with environment and date; anything that failed or was partial>
+Sources: <issue URL, PRs, docs, Kindex IDs, Sentry issues, live-system queries with environment and date; anything that failed or was partial>
 
 ## Goal
 <why, and current behavior with path:line and live numbers>

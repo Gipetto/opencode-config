@@ -59,8 +59,8 @@ moves all of them to NemoChonk Nano 95B.
 ## Workflow
 
 Optional first step: ask the orchestrator to brief a GitHub issue. The
-`ticket-brief` skill checks it against the code, Sentry, Supabase, and Fly.io,
-settles product questions, and saves an approved brief under `~/.local/state/opencode/briefs/`. A new session can
+`ticket-brief` skill checks it against the code, Sentry, and the live systems
+the project provides, settles product questions, and saves an approved brief under `~/.local/state/opencode/briefs/`. A new session can
 then implement from it without asking for the same approval again. Only the
 orchestrator and plan may open that folder without a prompt, because a brief
 holds test notes that implement must not see.
