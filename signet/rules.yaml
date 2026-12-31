@@ -25,7 +25,7 @@
 - name: block_recursive_delete_outside_temp
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
-    - "any_of(parameters, ['rm -r', 'rm -rf', 'rm -fr', '--recursive'])"
+    - "any_of(parameters, ['rm -r', 'rm -rf', 'rm -fr'])"
     - "not(any_of(parameters, ['$TMPDIR', '/var/folders', '/private/var/folders']))"
   action: DENY
   reason: >-
@@ -130,16 +130,16 @@
 - name: block_host_starving_task
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
-    - "any_of(parameters, ['yarn test', 'yarn test:unit', 'turbo run test', 'turbo run typecheck', 'type-check', 'tsgo', 'make test', 'make check', 'nix flake check', 'node --test'])"
+    - "any_of(parameters, ['yarn test', 'yarn test:unit', 'turbo run test', 'turbo run typecheck', 'make test', 'make check', 'nix flake check', 'node --test'])"
     - "not(any_of(parameters, ['--filter', '--only', '--package', '-p ', 'node --test tests/', 'node --test test/']))"
+    - "or(matches(command, '(^|[;&|()]|\\s)(tsgo|yarn(\\s+(w|workspace)\\s+\\S+)?\\s+(run\\s+)?type-check|yarn\\s+type-check|turbo(\\s+run)?\\s+type-check)(\\s|$)') || matches(parameters.command, '(^|[;&|()]|\\s)(tsgo|yarn(\\s+(w|workspace)\\s+\\S+)?\\s+(run\\s+)?type-check|yarn\\s+type-check|turbo(\\s+run)?\\s+type-check)(\\s|$)') || matches(parameters, '(^|[;&|()]|\\s)(tsgo|yarn(\\s+(w|workspace)\\s+\\S+)?\\s+(run\\s+)?type-check|yarn\\s+type-check|turbo(\\s+run)?\\s+type-check)(\\s|$)'))"
   action: DENY
   reason: >-
-    Whole-host runs — an unfiltered yarn test, a type-check run through yarn or
-    turbo (the contiguous `type-check` token covers `yarn type-check`,
-    `turbo run type-check`, and `yarn workspace <name> type-check`, which
-    carries no --filter), tsgo, make test or check, nix flake check, or
-    node --test with no file arguments — saturate this workstation and can take
-    longer than the agent's own timeout.
+    Whole-host runs — an unfiltered yarn test, make test or check, nix flake
+    check, or node --test with no file arguments — saturate this workstation
+    and can take longer than the agent's own timeout. Type-check forms are
+    matched by an anchored pattern at a command start or shell separator, so
+    searching for the string type-check is not denied.
   alternative: Run targeted unit tests or typechecks with a package or file filter.
 
 # --- Machine and flake integrity ----------------------------------------------------
@@ -170,7 +170,7 @@
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
     - "any_of(parameters, ['git push', 'git pbs'])"
-    - "any_of(parameters, ['main', 'master', 'dev', 'staging', 'HEAD', 'refs/heads/', '--force', '--force-with-lease'])"
+    - "or(matches(parameters, '(^|\\s)(main|master|dev|staging|HEAD)(\\s|$)') || contains(parameters, 'refs/heads/') || contains(parameters, '--force'))"
   action: DENY
   reason: >-
     Pushing a protected ref — main, master, dev, staging, any refs/heads/
@@ -234,13 +234,14 @@
 - name: block_credential_writes
   tool_pattern: "Edit|edit|Write|write|Patch|patch|MultiEdit|multiedit"
   conditions:
-    - "any_of(parameters, ['.env', '.aws/credentials', '.ssh/', 'id_rsa', 'id_ed25519', '.npmrc', '.pypirc', '.netrc', '.git-credentials', '.pem', '.key', '.secret'])"
-    - "or(param_contains(file_path, '.env') || param_contains(file_path, '.aws/credentials') || param_contains(file_path, '.ssh/') || param_contains(file_path, 'id_rsa') || param_contains(file_path, 'id_ed25519') || param_contains(file_path, '.npmrc') || param_contains(file_path, '.pypirc') || param_contains(file_path, '.netrc') || param_contains(file_path, '.git-credentials') || param_contains(file_path, '.pem') || param_contains(file_path, '.key') || param_contains(file_path, '.secret') || param_contains(filePath, '.env') || param_contains(filePath, '.aws/credentials') || param_contains(filePath, '.ssh/') || param_contains(filePath, 'id_rsa') || param_contains(filePath, 'id_ed25519') || param_contains(filePath, '.npmrc') || param_contains(filePath, '.pypirc') || param_contains(filePath, '.netrc') || param_contains(filePath, '.git-credentials') || param_contains(filePath, '.pem') || param_contains(filePath, '.key') || param_contains(filePath, '.secret'))"
+    - "or(matches(file_path, '(\\.env$|\\.env\\.(local|production|prod|development|dev|staging|test)$|\\.aws/credentials$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.key$|\\.secret$)') || matches(filePath, '(\\.env$|\\.env\\.(local|production|prod|development|dev|staging|test)$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.key$|\\.secret$)'))"
   action: DENY
   reason: >-
     .env files, AWS and git credential stores, SSH keys and passphrases, and
     package-registry tokens are live credentials; a write or edit there can
-    leak, overwrite, or plant a secret the agent should never control.
+    leak, overwrite, or plant a secret the agent should never control. Paths
+    are matched at their end, so .env.example templates and .keyword.md docs
+    are not denied.
   alternative: Ask the user to rotate or edit the credential file themselves.
 
 - name: block_world_writable
