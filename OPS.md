@@ -12,9 +12,14 @@ This repo is a Nix flake that vendors the agent tooling. Layout:
 - `patches/` — patches applied to vendored builds (e.g. the kindex
   provider-default wrapper patch).
 - `bin/` — one launcher script per command. Each launcher resolves its own
-  real path (so it works via a `~/.local/bin` symlink), builds from this
-  repo's flake (`nix build --no-link --print-out-paths "$REPO#<pkg>"`), and
-  execs the binary.
+  real path (so it works via a `~/.local/bin` symlink), reads the store path
+  recorded in `.nix-out/<pkg>`, and execs the binary there. Nothing builds at
+  launch time: builds are manual. `make nix-out` records a pointer for every
+  flake package, and `make init` / `make update` run it. A launcher whose
+  pointer is missing or points at a garbage-collected store path exits and
+  tells the user to run `make nix-out` from the repo, which rebuilds and
+  re-records every pointer (the raw per-package command is in the pin-refresh
+  section below).
 - `install.sh` — symlinks the launchers into `~/.local/bin`.
   Idempotent; safe to re-run.
 - `uninstall.sh` — removes the links in `~/.local/bin` that point into this
@@ -49,7 +54,8 @@ manual runs `bin/splash` defaults to port 8001, because oMLX uses 8000.
 
 `~/.local/bin` must be on `PATH`: `opencode.json` launches `kin-mcp` and
 `gitnexus` as bare commands, so they must resolve through those symlinks.
-`nix` must also be on `PATH` (every launcher calls `nix build`); on this
+`nix` must also be on `PATH` (`make nix-out` builds the pointers the launchers
+read); on this
 machine it lives at `/nix/var/nix/profiles/default/bin`, not
 `~/.nix-profile/bin`.
 
@@ -75,8 +81,9 @@ To refresh a pin:
   upstream tag at `https://github.com/abhigyanpatwari/GitNexus` with
   `git ls-remote https://github.com/abhigyanpatwari/GitNexus refs/tags/<tag>`
   (for annotated tags, use the `refs/tags/<tag>^{}` line), update the
-  `rev` (`flake.nix:25`), then rebuild with `nix build '.#gitnexus'`: the
-  build reports the new source hash to paste into `hash` (`flake.nix:26`),
+  `rev` (`flake.nix:25`), then run `nix build '.#gitnexus'` to discover the
+  hash: the build reports the new source hash to paste into `hash`
+  (`flake.nix:26`),
   or compute it up front with `nix-prefetch-git`. If upstream's dependency
   lockfile changed, refresh `npmDepsHash` (`flake.nix:31`) the same way —
   the `buildNpmPackage` error names the exact command to run
@@ -88,7 +95,10 @@ To refresh a pin:
 - Splash is a prebuilt release archive: update `version` and `hash` together
   the same way, using the `splash-<version>-arm64-macos26.tar.gz` asset.
 
-Then rebuild (`nix build '.#<pkg>'`) and re-run `./install.sh`. All fetches
+Then run `make nix-out` (or `make update`, which runs `nix flake update`
+first) to rebuild and re-record the pointers — a bare `nix build` no longer
+updates the pointer, so the launcher would keep running the old binary.
+Re-run `./install.sh` only if launchers changed. All fetches
 — flake inputs and the in-derivation GitNexus recipe alike — go over public
 HTTPS; none requires SSH access.
 
@@ -138,8 +148,8 @@ embedding:
   strategy: single
 ```
 
-Prerequisite: the flake and experimental Nix CLI must be enabled, since every
-launcher and every step below runs `nix build`; on a stock Nix install these
+Prerequisite: the flake and experimental Nix CLI must be enabled, since
+`make nix-out` and every step below run `nix build`; on a stock Nix install these
 commands fail until `nix-command` and `flakes` are turned on.
 
 Steps, in order:

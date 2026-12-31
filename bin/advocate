@@ -24,5 +24,9 @@ export ADVOCATE_MODEL
 export ADVOCATE_ANTHROPIC_MODEL="${ADVOCATE_ANTHROPIC_MODEL:-$ADVOCATE_MODEL}"
 export ADVOCATE_OPENAI_MODEL="${ADVOCATE_OPENAI_MODEL:-$ADVOCATE_MODEL}"
 
-OUT="$(nix build --no-link --print-out-paths "$REPO#advocate")"
+OUT="$(cat "$REPO/.nix-out/advocate" 2>/dev/null || true)"
+if [ -z "$OUT" ] || [ ! -x "$OUT/bin/advocate" ]; then
+  echo "advocate: no built binary recorded for $REPO#advocate; run 'make nix-out' from $REPO first" >&2
+  exit 1
+fi
 exec "$OUT/bin/advocate" "$@"

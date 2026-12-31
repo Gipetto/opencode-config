@@ -1,15 +1,33 @@
-.PHONY: init install check update personal-skills render test test-embeddings capture-stats
+.PHONY: init install check nix-out update personal-skills render test test-embeddings capture-stats
 
 PROFILE ?= single-h
 
-init: check install        # first run: verify, pre-warm, link
-	nix build .#everything
+# first run: verify, record store paths, link
+init: check nix-out install
 
 install:
 	./install.sh
 
 check:
 	nix flake check
+
+# Records the store path of every flake package in .nix-out/<pkg>; the bin/
+# launchers read those pointers instead of building on every invocation.
+nix-out:
+	mkdir -p .nix-out
+	nix build --no-link --print-out-paths ".#advocate" > ".nix-out/advocate"
+	nix build --no-link --print-out-paths ".#caddy" > ".nix-out/caddy"
+	nix build --no-link --print-out-paths ".#cf" > ".nix-out/cf"
+	nix build --no-link --print-out-paths ".#gitnexus" > ".nix-out/gitnexus"
+	nix build --no-link --print-out-paths ".#kin-embed" > ".nix-out/kin-embed"
+	nix build --no-link --print-out-paths ".#kindex" > ".nix-out/kindex"
+	nix build --no-link --print-out-paths ".#kindex-mcp" > ".nix-out/kindex-mcp"
+	nix build --no-link --print-out-paths ".#meditate" > ".nix-out/meditate"
+	nix build --no-link --print-out-paths ".#opencode" > ".nix-out/opencode"
+	nix build --no-link --print-out-paths ".#pact" > ".nix-out/pact"
+	nix build --no-link --print-out-paths ".#signet-eval" > ".nix-out/signet-eval"
+	nix build --no-link --print-out-paths ".#sim" > ".nix-out/sim"
+	nix build --no-link --print-out-paths ".#splash" > ".nix-out/splash"
 
 test:                      # run the repo's node:test suites
 	# both flags mandatory, not tuning: without --test-force-exit the suite never
@@ -22,9 +40,9 @@ test-embeddings:            # opt in: migration-phase embedding tests on a nix-e
 capture-stats:             # report observed kindex capture durations from the plugin journals
 	bin/capture-stats
 
-update:                    # after any flake/pin change: bump inputs, pre-warm
+update:                    # after any flake/pin change: bump inputs, record store paths
 	nix flake update
-	nix build .#everything
+	$(MAKE) nix-out
 
 personal-skills:           # link private skill dirs listed in personal-skills.local
 	@test -f personal-skills.local || { echo "personal-skills.local not found: list one absolute skill directory per line"; exit 1; }

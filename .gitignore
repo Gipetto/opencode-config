@@ -31,5 +31,8 @@ skills/common-footguns
 result
 result-*/
 
+# Recorded store paths that bin/ launchers read; machine-specific, never committed.
+.nix-out/
+
 # Locally vendored model weights, gitignored and never committed.
 vendor/

@@ -24,7 +24,12 @@ export OPENCODE_SERVER_PASSWORD
 
 export OPENCODE_CONFIG="$REPO/opencode.profile.local.json"
 
-CADDY="$(nix build --no-link --print-out-paths "$REPO#caddy")/bin/caddy"
+OUT="$(cat "$REPO/.nix-out/caddy" 2>/dev/null || true)"
+if [ -z "$OUT" ] || [ ! -x "$OUT/bin/caddy" ]; then
+  echo "opencoded: no built binary recorded for $REPO#caddy; run 'make nix-out' from $REPO first" >&2
+  exit 1
+fi
+CADDY="$OUT/bin/caddy"
 
 OPENCODE_PID=""
 CADDY_PID=""

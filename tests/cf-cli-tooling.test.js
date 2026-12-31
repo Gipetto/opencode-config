@@ -154,11 +154,11 @@ test("criterion 4: cf is a member of perSystemPackages so .#cf and .#everything 
     "packages.everything no longer aggregates builtins.attrValues perSystemPackages")
 })
 
-test("criterion 5: bin/cf exists, is executable, and follows the launcher shape", async () => {
+test("criterion 5: bin/cf exists, is executable, and follows the pointer-file launcher shape", async () => {
   // Falsifier: bin/cf missing (ENOENT), not executable (mode bits), or a
-  // launcher that does not resolve its own real path / build "$REPO#cf" /
-  // exec "$OUT/bin/cf" "$@" — the last two being the flake wiring and the
-  // argument pass-through.
+  // launcher that does not resolve its own real path / read the recorded
+  // .nix-out/cf pointer / exec "$OUT/bin/cf" "$@" / still invoke `nix build`
+  // at runtime — the last being the regression the pointer-file change removes.
   const path = join(repo, "bin", "cf")
   await access(path, constants.X_OK)
   const info = await stat(path)
@@ -170,8 +170,10 @@ test("criterion 5: bin/cf exists, is executable, and follows the launcher shape"
     "bin/cf does not resolve its own real path through symlinks")
   assert.match(text, /\bREPO="\$\(cd "\$\(dirname "\$SELF"\)\/\.\." && pwd\)"/,
     'bin/cf does not set REPO to its parent directory')
-  assert.match(text, /nix build --no-link --print-out-paths "\$REPO#cf"/,
-    'bin/cf does not run nix build --no-link --print-out-paths "$REPO#cf"')
+  assert.match(text, /\.nix-out\/cf/,
+    'bin/cf does not read the recorded store path from .nix-out/cf')
+  assert.doesNotMatch(text, /nix build/,
+    "bin/cf still runs nix build at runtime (launchers must read the .nix-out pointer instead)")
   assert.match(text, /\bexec "\$OUT\/bin\/cf" "\$@"/,
     'bin/cf does not exec "$OUT/bin/cf" "$@"')
 })
@@ -199,10 +201,10 @@ test("criterion 7: OPS.md's vendored-tooling package list names cf", async () =>
     "the vendored-tooling package list does not name `cf`")
 })
 
-test("criterion 8: pre-existing packages, the nixpkgs pin, flake.lock, launchers, uninstall.sh and the default PROFILE are unchanged", async () => {
+test("criterion 8: pre-existing packages, the nixpkgs pin, flake.lock and the default PROFILE are unchanged", async () => {
   // Falsifier: a bump or hash edit to gitnexus/opencode/splash, a moved nixpkgs
-  // rev, a touched flake.lock, a modified existing launcher or uninstall.sh, or
-  // a Makefile PROFILE default that is no longer single-h.
+  // rev, a touched flake.lock, or a Makefile PROFILE default that is no longer
+  // single-h.
   const [flake, makefile] = await Promise.all([
     readFile(join(repo, "flake.nix"), "utf8"),
     readFile(join(repo, "Makefile"), "utf8"),
@@ -221,13 +223,12 @@ test("criterion 8: pre-existing packages, the nixpkgs pin, flake.lock, launchers
   assert.ok(makeDefault, "Makefile has no `PROFILE ?= <name>` declaration")
   assert.equal(makeDefault[1], "single-h", "the Makefile's default PROFILE is no longer single-h")
 
-  // flake.lock, the existing launchers and uninstall.sh must be untouched in the
-  // working tree. `git status --porcelain` reports path state, not contents, so
-  // it is mtime-independent; the machine-readable --porcelain=v1 -z form makes
-  // parsing unambiguous. Untracked paths are skipped: this tree already carries
-  // untracked launcher files (bin/sim, bin/kin, ...), so their absence from the
-  // listing proves nothing and flagging them would be a false positive. An edit
-  // or deletion of a tracked launcher or of flake.lock does show up.
+  // flake.lock must be untouched in the working tree. `git status --porcelain`
+  // reports path state, not contents, so it is mtime-independent; the
+  // machine-readable --porcelain=v1 -z form makes parsing unambiguous. Untracked
+  // paths are skipped: this tree already carries untracked files, so their
+  // absence from the listing proves nothing and flagging them would be a false
+  // positive. An edit or deletion of flake.lock does show up.
   const { stdout } = await run("git", ["status", "--porcelain=v1", "-z"], { cwd: repo })
   const entries = stdout.split("\0").filter(Boolean)
   const touched = new Set()
@@ -243,8 +244,7 @@ test("criterion 8: pre-existing packages, the nixpkgs pin, flake.lock, launchers
     if (status === "??") continue
     touched.add(entry.slice(3))
   }
-  const mustNotChange = ["flake.lock", "uninstall.sh", "Makefile",
-    "bin/gitnexus", "bin/opencode", "bin/render-profile"]
+  const mustNotChange = ["flake.lock"]
   for (const path of mustNotChange) {
     assert.ok(!touched.has(path), `${path} was modified or deleted in the working tree`)
   }

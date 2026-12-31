@@ -552,7 +552,7 @@ test("readonly: OPS.md documents the local embedding block (repo-owned contract)
   // wrong dimension), so the operator copies a config that cannot match the
   // stores. The readonly suite must not read the live configs, so the
   // repo-owned contract is the `embedding:` block parsed out of OPS.md.
-  // RED TODAY: OPS.md does not exist yet (the README split is pending).
+  // Falsifier: the OPS.md block drifts from the ratified target.
   const block = embeddingBlock(await read(OPS))
   assert.ok(block, "OPS.md has no `embedding:` block documenting the local config")
   assert.equal(block.provider, LOCAL_PROVIDER,
@@ -883,7 +883,8 @@ test("readonly: every command OPS.md orders exists as a launcher or flake output
   // Regression this catches (criterion 17, static leg b): the Local embeddings
   // steps in OPS.md order a command (`kin-embed`) that has no bin/ launcher
   // or flake package, so the bare-machine run stops at step 2 with
-  // command-not-found. RED TODAY: OPS.md does not exist yet (split pending).
+  // command-not-found. Falsifier: a stepped-over command with no launcher or
+  // flake package, or the section's absence.
   const ops = await read(OPS)
   const sec = ops.split(/^## /m).find((s) => /^Local embeddings\b/.test(s))
   assert.ok(sec,

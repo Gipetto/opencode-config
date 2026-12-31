@@ -12,5 +12,9 @@ while [ -L "$SELF" ]; do
 done
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 
-OUT="$(nix build --no-link --print-out-paths "$REPO#pact")"
+OUT="$(cat "$REPO/.nix-out/pact" 2>/dev/null || true)"
+if [ -z "$OUT" ] || [ ! -x "$OUT/bin/pact" ]; then
+  echo "pact: no built binary recorded for $REPO#pact; run 'make nix-out' from $REPO first" >&2
+  exit 1
+fi
 exec "$OUT/bin/pact" "$@"
