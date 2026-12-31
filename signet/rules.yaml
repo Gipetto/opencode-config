@@ -1,0 +1,271 @@
+# signet/rules.yaml — DRAFT signet ruleset. Version-controlled here ONLY.
+# Nothing in this repo is applied automatically; the live policy is untouched.
+#
+# Install (manual, by a human): copy this file to the live user-rules path
+# (a manual `cp`), then run `signet-eval validate` on it and `signet-eval sign`
+# to re-seal the HMAC-sealed policy. Uninstall: remove that copy and re-sign.
+# `signet-eval test '<json>'` dry-runs a single tool call against the ruleset
+# without applying anything; `--rules-path` points it at a draft like this one
+# so it can be tested without touching the live file.
+#
+# Scope split: these rules are role-independent invariants. Role capability —
+# which agent may use which tool at all — stays in OpenCode agent frontmatter,
+# because signet's hook payload carries only the tool name and parameters. It
+# has no agent identity, so per-role rules cannot be expressed here.
+#
+# Host vocabularies: tool names are `Bash`/`exec_command` on the existing
+# hosts vs lowercase `bash`/`edit`/`write`/`patch` on OpenCode, so every
+# shell rule's tool_pattern carries both `Bash` and `bash` and every
+# file-write rule's carries both `Edit` and `edit`. The path parameter is
+# `file_path` on the existing hosts vs `filePath` on OpenCode, so any rule
+# using a named-field predicate (matches/param_eq/param_contains) tests BOTH
+# spellings. The next editor must keep both in sync.
+
+# --- Deletion and disk ---------------------------------------------------------
+- name: block_recursive_delete_outside_temp
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "any_of(parameters, ['rm -r', 'rm -rf', 'rm -fr', '--recursive'])"
+    - "not(any_of(parameters, ['$TMPDIR', '/var/folders', '/private/var/folders']))"
+  action: DENY
+  reason: >-
+    Recursive deletion has no undo, so it is denied everywhere except the
+    per-user temp area (/var/folders/.../T/, its /private alias, and $TMPDIR),
+    which is disposable by design. Non-recursive rm stays allowed. This
+    deliberately replaces the old blanket rm deny.
+  alternative: Delete only under $TMPDIR, or ask the user to run the recursive delete themselves.
+
+- name: block_destructive_disk_ops
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "any_of(parameters, ['mkfs', 'dd if=', 'diskutil erase', 'wipefs'])"
+  action: DENY
+  reason: >-
+    Filesystem creation, raw block writes, and volume erasure destroy data
+    below the file layer where no recovery tool and no snapshot applies.
+  alternative: Ask the user to run disk operations themselves after a backup.
+
+# --- Execution and supply chain -------------------------------------------------
+- name: block_piped_remote_exec
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "any_of(parameters, ['curl', 'wget', 'fetch', 'http'])"
+    - "any_of(parameters, ['| sh', '| sh ', '|bash', '| bash', '| zsh', '| python', '| perl', '| ruby', '| node', '| deno', '<(', '=('])"
+  action: DENY
+  reason: >-
+    Piping or process-substituting a remote fetch straight into any interpreter
+    executes unreviewed code with the agent's full permissions, and nothing
+    between the network and the shell can be inspected or pinned.
+  alternative: Download to a file under $TMPDIR, read it, and ask the user before running it.
+
+- name: ensure_npx_local_only
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "contains_word(parameters, 'npx')"
+    - "not(param_contains(parameters, 'node_modules/.bin'))"
+  action: ENSURE
+  reason: >-
+    A bare npx invocation resolves packages from the registry at run time, so
+    the code it runs is whatever the registry serves that minute rather than
+    the version this repo pinned.
+  alternative: Run the repo's pinned binary via node_modules/.bin or the package's npm script.
+  # The check script lives in the live ~/.signet/checks/ directory and must
+  # already be installed there before this rule is signed; this draft does not
+  # ship or install it.
+  ensure:
+    check: "npx-local-only"
+    timeout: 10
+    message: "Prefer the repo's pinned binary in node_modules/.bin instead of a registry-fetched npx package."
+
+# --- Live infrastructure ---------------------------------------------------------
+- name: block_kubectl_mutations
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "contains_word(parameters, 'kubectl')"
+    - "any_of(parameters, ['apply', 'delete', 'rollout', 'scale', 'patch', 'label', 'annotate', 'drain', 'cordon', 'taint', 'exec', 'cp', 'edit', 'replace', 'create', 'expose', 'set ', 'config view', 'config set', 'config use-context'])"
+  action: DENY
+  reason: >-
+    Live-cluster mutations from an agent session change production state with
+    no review gate, and kubeconfig writes silently retarget every later call.
+  alternative: Generate a manifest for the user to apply, or ask the user to run kubectl themselves.
+
+- name: block_tilt_up
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "contains_word(parameters, 'tilt')"
+    - "any_of(parameters, ['up', 'down', 'args', 'trigger', 'delete'])"
+  action: DENY
+  reason: >-
+    tilt up takes over a live development cluster, builds and deploys images,
+    and holds long-running processes that an agent session cannot supervise or
+    cleanly stop.
+  alternative: Ask the user to start tilt themselves in their own terminal.
+
+- name: block_gcloud_mutations
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "contains_word(parameters, 'gcloud')"
+    - "any_of(parameters, ['create', 'delete', 'deploy', 'set-', 'update', 'add-', 'remove-', 'grant', 'revoke', 'apply', 'rollback', 'config set', 'config configurations create', 'config activate'])"
+  action: DENY
+  reason: >-
+    gcloud mutating verbs change live cloud resources, and anything that moves
+    the active project or config silently redirects every later command to a
+    different account.
+  alternative: Use read-only describe/list/get commands, or ask the user to run the mutation.
+
+- name: block_direct_database_writes
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "contains_word(parameters, 'psql')"
+    - "any_of(parameters, ['psql-rw', 'INSERT', 'UPDATE', 'DELETE', 'ALTER', 'DROP', 'TRUNCATE', 'CREATE', 'GRANT', 'REVOKE', 'VACUUM', 'COPY '])"
+  action: DENY
+  reason: >-
+    The read-write psql wrapper and any psql -c write statement change real
+    data with no migration, no review, and no rollback path.
+  alternative: Use the read-only psql connection, or hand the SQL to the user to run.
+
+# --- Host resource starvation ------------------------------------------------------
+- name: block_host_starving_task
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "any_of(parameters, ['yarn test', 'yarn test:unit', 'turbo run test', 'turbo run typecheck', 'make test', 'make check', 'nix flake check', 'node --test'])"
+    - "not(any_of(parameters, ['--filter', '--only', '--package', '-p ', 'node --test tests/', 'node --test test/']))"
+  action: DENY
+  reason: >-
+    Whole-host runs — an unfiltered yarn test, bare turbo run test or
+    typecheck, make test or check, nix flake check, or node --test with no
+    file arguments — saturate this workstation and can take longer than the
+    agent's own timeout.
+  alternative: Run targeted unit tests or typechecks with a package or file filter.
+
+# --- Machine and flake integrity ----------------------------------------------------
+- name: block_system_rebuild
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "any_of(parameters, ['nixos-rebuild', 'home-manager', 'nix run .#hm', 'sudo'])"
+  action: DENY
+  reason: >-
+    nixos-rebuild, home-manager switch, nix run .#hm, and sudo change the
+    machine itself — every later session, agent or human, runs on the result,
+    and a bad switch can take down the host the agent lives on.
+  alternative: Edit the config files and ask the user to review and apply the switch.
+
+- name: block_flake_input_update
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "contains(parameters, 'nix flake update')"
+  action: DENY
+  reason: >-
+    nix flake update rewrites flake.lock and moves every input to a new
+    revision at once, so any breakage it introduces cannot be bisected to one
+    dependency bump.
+  alternative: Ask the user to update flake inputs, or pin a single input bump with nix flake lock --update-input.
+
+# --- Git integrity --------------------------------------------------------------------
+- name: block_push_protected_branches
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "any_of(parameters, ['git push', 'git pbs'])"
+    - "any_of(parameters, ['main', 'master', 'dev', 'staging', 'HEAD', 'refs/heads/', '--force', '--force-with-lease'])"
+  action: DENY
+  reason: >-
+    Pushing a protected ref — main, master, dev, staging, any refs/heads/
+    target, or anything with --force or --force-with-lease — rewrites shared
+    history that other people and CI build on. The git pbs alias is covered
+    because it is a push under a different name.
+  alternative: Push a feature branch and open a pull request; ask the user for anything else.
+
+# --- Working-artifact and scratch hygiene (prose-only in AGENTS.md today) -------------
+- name: block_committing_working_artifact
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "any_of(parameters, ['git add', 'git commit', 'git stage'])"
+    - "contains(parameters, 'ACCEPTANCE.md')"
+  action: DENY
+  reason: >-
+    ACCEPTANCE.md is a working contract artifact for the current task; the
+    house rule is that it is never staged or committed, so a commit that names
+    it pollutes history with a document that was only ever meant to be local.
+  alternative: Leave ACCEPTANCE.md untracked, or add it to a local ignore file.
+
+- name: block_scratch_outside_temp_area
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "contains(parameters, '/tmp/')"
+    - "not(any_of(parameters, ['$TMPDIR', '/var/folders']))"
+  action: DENY
+  reason: >-
+    Scratch files belong under $TMPDIR/opencode, the per-user temp area, not
+    the shared /tmp, which is world-readable, predictable, and cleaned
+    differently across machines.
+  alternative: "Write scratch files under $TMPDIR/opencode instead of /tmp."
+
+# --- Secrets ----------------------------------------------------------------------------
+- name: block_secrets_disclosure
+  tool_pattern: "Bash|bash|exec_command|shell|Read|read|Grep|grep"
+  conditions:
+    - "contains(parameters, 'secrets/')"
+    - "any_of(parameters, ['cat', 'head', 'tail', 'less', 'rg', 'grep', 'jq', 'Read', 'read'])"
+  action: DENY
+  reason: >-
+    Anything under secrets/ is a credential by location; printing or reading it
+    into a transcript discloses it to every log, trace, and model context that
+    transcript reaches.
+  alternative: Ask the user to fetch the specific value they need.
+
+# --- Agent self-modification --------------------------------------------------------------
+- name: ask_agent_permission_edit
+  tool_pattern: "Edit|edit|Write|write|Patch|patch|MultiEdit|multiedit"
+  conditions:
+    - "any_of(parameters, ['agents/', 'opencode.json'])"
+    - "param_contains(file_path, 'agents/')"
+    - "param_contains(file_path, 'opencode.json')"
+    - "param_contains(filePath, 'agents/')"
+    - "param_contains(filePath, 'opencode.json')"
+  action: ASK
+  reason: >-
+    agents/*.md and opencode.json define what this agent and every later
+    session is allowed to do; changing them changes the agent's own
+    permissions, so a human must confirm it.
+  alternative: Edit a copy outside the config tree and let the user apply it.
+
+# --- File-write-level rules (credential paths; both path spellings) -------------------------
+- name: block_credential_writes
+  tool_pattern: "Edit|edit|Write|write|Patch|patch|MultiEdit|multiedit"
+  conditions:
+    - "any_of(parameters, ['.env', '.aws/credentials', '.ssh/', 'id_rsa', 'id_ed25519', '.npmrc', '.pypirc', '.netrc', '.git-credentials'])"
+    - "param_contains(file_path, '.env')"
+    - "param_contains(file_path, '.aws/credentials')"
+    - "param_contains(file_path, '.ssh/')"
+    - "param_contains(file_path, 'id_rsa')"
+    - "param_contains(file_path, 'id_ed25519')"
+    - "param_contains(file_path, '.npmrc')"
+    - "param_contains(file_path, '.pypirc')"
+    - "param_contains(file_path, '.netrc')"
+    - "param_contains(file_path, '.git-credentials')"
+    - "param_contains(filePath, '.env')"
+    - "param_contains(filePath, '.aws/credentials')"
+    - "param_contains(filePath, '.ssh/')"
+    - "param_contains(filePath, 'id_rsa')"
+    - "param_contains(filePath, 'id_ed25519')"
+    - "param_contains(filePath, '.npmrc')"
+    - "param_contains(filePath, '.pypirc')"
+    - "param_contains(filePath, '.netrc')"
+    - "param_contains(filePath, '.git-credentials')"
+  action: DENY
+  reason: >-
+    .env files, AWS and git credential stores, SSH keys and passphrases, and
+    package-registry tokens are live credentials; a write or edit there can
+    leak, overwrite, or plant a secret the agent should never control.
+  alternative: Ask the user to rotate or edit the credential file themselves.
+
+- name: block_world_writable
+  tool_pattern: "Bash|bash|exec_command|shell"
+  conditions:
+    - "any_of(parameters, ['chmod 777', 'chmod -R a+w', 'chmod a+w', 'chmod o+w'])"
+  action: DENY
+  reason: >-
+    A world-writable mode lets any local process or account modify the target,
+    which turns config, credential, and executable files into an easy
+    persistence point.
+  alternative: Use the narrowest mode that works, such as 644 for files or 700 for private directories.
