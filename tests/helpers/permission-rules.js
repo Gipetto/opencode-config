@@ -1,0 +1,58 @@
+import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
+import { join } from "node:path"
+
+// Shared parsers for the agent-frontmatter `permissions:` format, imported by
+// every test file that reads agent rules. A format change must be edited here
+// once, never in per-file copies.
+
+// Extracts the `permissions:` list of {action, resource, effect} rules from an
+// agent's frontmatter as an array of plain objects. Text parsing only: the
+// list is a flat sequence of `- action:` entries, so no YAML dependency.
+export function permissionRules(md, path) {
+  const fm = md.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/)
+  assert.ok(fm, `${path} has no leading --- frontmatter block`)
+  const block = fm[1].match(/^permissions:\r?\n([\s\S]*)$/m)
+  assert.ok(block, `${path} frontmatter has no \`permissions:\` list`)
+  const rules = []
+  let current = null
+  for (const line of block[1].split(/\r?\n/)) {
+    if (!/^\s*\S/.test(line)) continue
+    const item = line.match(/^\s*-\s+(action|resource|effect):\s*(.*?)\s*$/)
+    if (item) {
+      current = {}
+      rules.push(current)
+      current[item[1]] = item[2].replace(/^["']|["']$/g, "")
+      continue
+    }
+    const key = line.match(/^\s+(action|resource|effect):\s*(.*?)\s*$/)
+    if (key && current) {
+      current[key[1]] = key[2].replace(/^["']|["']$/g, "")
+      continue
+    }
+    current = null
+  }
+  assert.ok(rules.length > 0, `${path} \`permissions:\` list parsed to zero rules`)
+  assertRuleShape(rules, path)
+  return rules
+}
+
+// Asserts every rule carries action/resource/effect; `path` names the source
+// in the failure message. Shared by permissionRules and config-rule tests.
+export function assertRuleShape(rules, path) {
+  for (const rule of rules) {
+    for (const key of ["action", "resource", "effect"]) {
+      assert.ok(rule[key] !== undefined,
+        `${path}: a permissions rule is missing \`${key}\`: ${JSON.stringify(rule)}`)
+    }
+  }
+}
+
+export async function agentRules(repo, name) {
+  const path = `agents/${name}.md`
+  return permissionRules(await readFile(join(repo, path), "utf8"), path)
+}
+
+export function findRule(rules, action, resource, effect) {
+  return rules.find((r) => r.action === action && r.resource === resource && r.effect === effect)
+}

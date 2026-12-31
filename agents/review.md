@@ -92,6 +92,15 @@ permissions:
     resource: "git --no-pager diff*"
     effect: allow
   - action: shell
+    resource: "node --test *"
+    effect: allow
+  - action: shell
+    resource: "bash -n *"
+    effect: allow
+  - action: shell
+    resource: "git rev-parse *"
+    effect: allow
+  - action: shell
     resource: "node --version*"
     effect: allow
   - action: shell

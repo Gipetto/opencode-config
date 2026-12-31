@@ -179,6 +179,9 @@ permissions:
     resource: "git ls-files *"
     effect: allow
   - action: shell
+    resource: "git ls-tree *"
+    effect: allow
+  - action: shell
     resource: "head *"
     effect: allow
   - action: shell
