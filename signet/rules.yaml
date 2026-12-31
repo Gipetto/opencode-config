@@ -130,16 +130,17 @@
 - name: block_host_starving_task
   tool_pattern: "Bash|bash|exec_command|shell"
   conditions:
-    - "any_of(parameters, ['yarn test', 'yarn test:unit', 'turbo run test', 'turbo run typecheck', 'make test', 'make check', 'nix flake check', 'node --test'])"
+    - "or(any_of(parameters, ['yarn test', 'yarn test:unit', 'turbo run test', 'turbo run typecheck', 'make test', 'make check', 'nix flake check', 'node --test']) || matches(command, '(^|[;&|()]|\\s)(tsgo|yarn(\\s+(w|workspace)\\s+\\S+)?\\s+(run\\s+)?type-check|yarn\\s+type-check|turbo(\\s+run)?\\s+type-check)(\\s|$)') || matches(parameters.command, '(^|[;&|()]|\\s)(tsgo|yarn(\\s+(w|workspace)\\s+\\S+)?\\s+(run\\s+)?type-check|yarn\\s+type-check|turbo(\\s+run)?\\s+type-check)(\\s|$)') || matches(parameters, '(^|[;&|()]|\\s)(tsgo|yarn(\\s+(w|workspace)\\s+\\S+)?\\s+(run\\s+)?type-check|yarn\\s+type-check|turbo(\\s+run)?\\s+type-check)(\\s|$)'))"
     - "not(any_of(parameters, ['--filter', '--only', '--package', '-p ', 'node --test tests/', 'node --test test/']))"
-    - "or(matches(command, '(^|[;&|()]|\\s)(tsgo|yarn(\\s+(w|workspace)\\s+\\S+)?\\s+(run\\s+)?type-check|yarn\\s+type-check|turbo(\\s+run)?\\s+type-check)(\\s|$)') || matches(parameters.command, '(^|[;&|()]|\\s)(tsgo|yarn(\\s+(w|workspace)\\s+\\S+)?\\s+(run\\s+)?type-check|yarn\\s+type-check|turbo(\\s+run)?\\s+type-check)(\\s|$)') || matches(parameters, '(^|[;&|()]|\\s)(tsgo|yarn(\\s+(w|workspace)\\s+\\S+)?\\s+(run\\s+)?type-check|yarn\\s+type-check|turbo(\\s+run)?\\s+type-check)(\\s|$)'))"
   action: DENY
   reason: >-
-    Whole-host runs — an unfiltered yarn test, make test or check, nix flake
-    check, or node --test with no file arguments — saturate this workstation
-    and can take longer than the agent's own timeout. Type-check forms are
-    matched by an anchored pattern at a command start or shell separator, so
-    searching for the string type-check is not denied.
+    An unfiltered whole-repo test or type-check run — yarn test, turbo run
+    test or typecheck, make test, make check, nix flake check, or bare node
+    --test — saturates this workstation and can take longer than the agent's
+    own timeout. tsgo and the Yarn and Turbo type-check forms are matched at a
+    command start or shell separator, so searching for the string type-check is
+    not denied. Targeted runs with --filter, --only, --package, -p, or an
+    explicit node --test <path> are exempt.
   alternative: Run targeted unit tests or typechecks with a package or file filter.
 
 # --- Machine and flake integrity ----------------------------------------------------
@@ -234,14 +235,15 @@
 - name: block_credential_writes
   tool_pattern: "Edit|edit|Write|write|Patch|patch|MultiEdit|multiedit"
   conditions:
-    - "or(matches(file_path, '(\\.env$|\\.env\\.(local|production|prod|development|dev|staging|test)$|\\.aws/credentials$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.key$|\\.secret$)') || matches(filePath, '(\\.env$|\\.env\\.(local|production|prod|development|dev|staging|test)$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.key$|\\.secret$)'))"
+    - "or(matches(file_path, '(\\.env$|\\.env(\\.(local|production|prod|development|dev|staging|test|qa|stage|ci|uat))?$|\\.envrc$|\\.aws/credentials$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.key$|\\.secret$)') || matches(filePath, '(\\.env$|\\.env(\\.(local|production|prod|development|dev|staging|test|qa|stage|ci|uat))?$|\\.envrc$|\\.ssh/|id_rsa$|id_ed25519$|\\.npmrc$|\\.pypirc$|\\.netrc$|\\.git-credentials$|\\.pem$|\\.key$|\\.secret$)'))"
   action: DENY
   reason: >-
     .env files, AWS and git credential stores, SSH keys and passphrases, and
     package-registry tokens are live credentials; a write or edit there can
     leak, overwrite, or plant a secret the agent should never control. Paths
     are matched at their end, so .env.example templates and .keyword.md docs
-    are not denied.
+    are not denied. The .env suffix list is an allowlist because the regex
+    crate has no lookahead.
   alternative: Ask the user to rotate or edit the credential file themselves.
 
 - name: block_world_writable
