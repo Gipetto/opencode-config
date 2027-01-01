@@ -17,4 +17,8 @@ if [ -z "$OUT" ] || [ ! -x "$OUT/bin/kin-mcp" ]; then
   echo "kin-mcp: no built binary recorded for $REPO#kindex-mcp; run 'make nix-out' from $REPO first" >&2
   exit 1
 fi
+# The MCP server builds the local embedding model on its first semantic request
+# and prints a tqdm "Loading weights" bar to stderr, into the opencoded terminal.
+export HF_HUB_DISABLE_PROGRESS_BARS="${HF_HUB_DISABLE_PROGRESS_BARS:-1}"
+export TRANSFORMERS_VERBOSITY="${TRANSFORMERS_VERBOSITY:-error}"
 exec "$OUT/bin/kin-mcp" "$@"
