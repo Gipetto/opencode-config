@@ -11,7 +11,7 @@ description: Use before any kindex write (add/edit/link/supersede) or when a kin
 | --- | --- | --- |
 | `edit` | `node_id` + at least one explicit field key: `append`, `title`, `content`, `add_tags`, `remove_tags`, `intent`, `expires` | There is no `action` key and no `text` key. |
 | `add` | `text` (not `content`), `tags` as a comma-separated string (not a list), `node_type` | `node_type` selects the kind: concept, decision, question, checkpoint, watch, … |
-| `link` | `node_a` and `node_b` (not source/target) | An unrecognized `relation` is silently coerced to `relates_to`. |
+| `link` | `node_a` and `node_b` (not source/target); the edge type is `relationship`, not `relation` | Passing `relation:` sets nothing — the key is ignored and the edge is saved as the default `relates_to`. |
 | `supersede` | `node_id` and `new_text` (not `node`/`text`) | |
 | `search` | a query | A query, not a lookup. |
 
@@ -34,3 +34,7 @@ description: Use before any kindex write (add/edit/link/supersede) or when a kin
    `expires` to today plus an `append` resolution note. When a kindex tool name
    errors as unknown, use the global tool search to find what this session
    actually exposes rather than retrying variants.
+4. **A wrong parameter name fails silently, not loudly.** An unrecognized key
+   never reaches Kindex: the call reports success and the documented default is
+   used. `link` with `relation:` instead of `relationship:` saves a `relates_to`
+   edge and says it linked. Check the key names above before trusting a write.
