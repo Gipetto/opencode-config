@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/0dd31db7e6dbf9ce05697c4545f6fe01accec994";
     flake-utils.url = "github:numtide/flake-utils";
 
-    kindex.url = "github:wandercom/kindex/cab3d9e216cd979c8c9c295d6ad141a724240d16"; # tag v0.54.3
+    kindex.url = "github:wandercom/kindex/c48cba2b2bf79dff3b8b092f6ac328775bc3e650"; # tag v0.57.0
     kindex.flake = false;
   };
 
@@ -90,7 +90,7 @@
         # The provider-default patch sources kindex's config provider default from LOCAL_LLM_PROVIDER.
         kindex-pkg = pkgs.python3Packages.buildPythonApplication rec {
           pname = "kindex";
-          version = "0.54.3";
+          version = "0.57.0";
           pyproject = true;
 
           src = kindex;

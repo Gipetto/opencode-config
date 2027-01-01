@@ -151,7 +151,7 @@ which chunk was in flight.
 - On any later load, leftover `inflight` chunks become `staged`: ambiguous
   sends are never retried.
 
-kin 0.54.3's `compact-hook` stages capture candidates for human review and
+kin 0.57.0's `compact-hook` stages capture candidates for human review and
 prints the staged-count line only when N>0, so a clean run that staged nothing
 leaves no line to parse and lands in `unparseable`, not a zero-staged success.
 
