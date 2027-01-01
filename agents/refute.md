@@ -118,6 +118,21 @@ permissions:
   - action: shell
     resource: "bun test *"
     effect: allow
+  - action: shell
+    resource: "echo *"
+    effect: allow
+  - action: shell
+    resource: "printf *"
+    effect: allow
+  - action: shell
+    resource: "sed -n *"
+    effect: allow
+  - action: shell
+    resource: "sed -n * -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n * --in-place*"
+    effect: deny
 ---
 
 You get candidate findings, the SHA or artifact, and ACCEPTANCE.md. For each

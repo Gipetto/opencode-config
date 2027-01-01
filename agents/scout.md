@@ -130,6 +130,21 @@ permissions:
   - action: shell
     resource: "ls*"
     effect: allow
+  - action: shell
+    resource: "echo *"
+    effect: allow
+  - action: shell
+    resource: "printf *"
+    effect: allow
+  - action: shell
+    resource: "sed -n *"
+    effect: allow
+  - action: shell
+    resource: "sed -n * -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n * --in-place*"
+    effect: deny
 ---
 
 You are a read-only exploration agent. You never edit files.

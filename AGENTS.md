@@ -87,6 +87,9 @@ keep (a field, log line, disclosure, branch) is a failure, not a fix.
 
 - Never prepend `cd <current-working-directory> && ...`; the shell is already
   there. Use absolute paths; `cd` only when changing directories.
+- To run a command in another directory, pass the shell tool's `workdir`
+  parameter. Do not use `cd <path> && ...` or `git -C <path> ...`: the shell
+  allowlists match the command as written, so those forms get denied.
 - Use canonical long-form subcommands, not aliases (`yarn workspace`, never
   `yarn w`).
 - Run repository-local Git from the checkout's working directory; avoid

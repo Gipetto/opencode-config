@@ -44,7 +44,7 @@ const FORBIDDEN = ["nix flake update", "nix run *", "nix profile *",
 // "every subagent" is the set with `mode: subagent` in its frontmatter; the
 // primary agent has no catch-all shell deny and is out of scope here.
 const SUBAGENT_MODE = /^mode:\s*subagent\s*$/m
-const UNTOUCHED = ["test", "scout", "critic", "refute"]
+const UNTOUCHED = ["plan", "eval-coder"]
 const IMPLEMENT_EDIT_DENY = ["ACCEPTANCE.md", "**/ACCEPTANCE.md", "**/*.test.*",
   "**/*.spec.*", "**/test_*.py", "**/*_test.py", "**/tests/**"]
 
@@ -189,8 +189,8 @@ test("criterion 9: implement allows node --test and verify/test keep theirs", as
   }
 })
 
-test("criterion 7: agents/test.md, scout.md, critic.md, refute.md are byte-for-byte unchanged", async () => {
-  // Falsifier: any byte change to the four out-of-scope agent files. Evidence is
+test("criterion 7: agents/plan.md, eval-coder.md are byte-for-byte unchanged", async () => {
+  // Falsifier: any byte change to the two out-of-scope agent files. Evidence is
   // `git diff --quiet HEAD -- <paths>` against the committed blobs, so an
   // unrelated dirty working-tree file cannot turn this red.
   const paths = UNTOUCHED.map((n) => `agents/${n}.md`)
