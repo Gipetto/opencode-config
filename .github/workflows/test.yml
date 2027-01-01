@@ -16,7 +16,14 @@ jobs:
   node-test:
     runs-on: ubuntu-latest
     steps:
+      # Default depth 1 fetches no parent objects, so HEAD^1 cannot resolve.
+      # tests/worker-shell-allowlists.test.js resolves the PR's base branch as
+      # HEAD^1 — the first parent of GitHub's refs/pull/N/merge checkout, which
+      # is the base branch tip — and two keep-property tests skip instead of
+      # running without it.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: 22

@@ -68,9 +68,13 @@ export const SUBAGENT_MODE = /^mode:\s*subagent\s*$/m
 // the directory no longer holds them.
 // Ordered base-ref candidates for "pre-change state" comparisons. A GitHub
 // Actions `pull_request` checkout sits on refs/pull/N/merge with fetch-depth 1:
-// no local `main` and no `origin/main`, but HEAD^2 — the merge ref's second
-// parent — is the base branch tip, i.e. the real pre-change commit.
-export const BASE_REF_CANDIDATES = ["$BASE_REF", "main", "origin/main", "HEAD^2"]
+// no local `main` and no `origin/main`, but HEAD^1 — the merge ref's FIRST
+// parent — is the base branch tip, i.e. the real pre-change commit. The merge
+// ref's second parent is the PR head, so it names the change itself, not the
+// base.
+// Verified against refs/pull/35/merge: first parent = refs/heads/main, second
+// parent = refs/heads/worker-shell-allowlists.
+export const BASE_REF_CANDIDATES = ["$BASE_REF", "main", "origin/main", "HEAD^1"]
 
 // Resolves the base ref for keep-property git comparisons. Pure: `candidates`
 // (an ordered list of candidate tokens) and `verify` (synchronous, true when a

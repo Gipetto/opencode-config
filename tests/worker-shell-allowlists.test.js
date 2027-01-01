@@ -321,7 +321,7 @@ test("criterion 8: AGENTS.md Shell commands tells agents to use workdir", async 
 // --- Criterion 9: keep-properties ---------------------------------------------
 // `git diff --quiet <base> HEAD` needs a base ref that exists where the suite
 // runs. CI checks out refs/pull/N/merge with fetch-depth 1: no `main`, no
-// `origin/main`, but HEAD^2 is the base branch tip. The shared resolver picks
+// `origin/main`, but HEAD^1 is the base branch tip. The shared resolver picks
 // the first candidate that resolves; `git rev-parse --verify` is the check, and
 // a non-zero exit means the candidate is not a ref here.
 function refExists(ref) {
@@ -512,7 +512,7 @@ test("resolver: all-unresolvable yields null, every candidate tried in order", (
       return false
     })
     assert.equal(base, null)
-    assert.deepEqual(seen, ["main", "origin/main", "HEAD^2"])
+    assert.deepEqual(seen, ["main", "origin/main", "HEAD^1"])
   } finally {
     if (prev !== undefined) process.env.BASE_REF = prev
   }
