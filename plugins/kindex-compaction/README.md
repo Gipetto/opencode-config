@@ -102,6 +102,21 @@ State root is `$XDG_STATE_HOME`, else `~/.local/state`. The directory is mode
 [{ key, id, topic, source, chunks: [{ body, state, attempts, nextAttemptAt,
 kinExit, kinDurationMs, kinStaged, lastAttemptAt, lastError, ... }] }] }`.
 
+### Retention
+
+A journal whose every chunk is terminal (`staged`, `unparseable`, `abandoned`
+— nothing `pending` or `inflight`) and whose file is older than
+`terminalJournalRetentionMs` (default 14 days) is moved to
+`<state root>/opencode/kindex-compaction-archive/<sha256(project dir)>/`,
+beside the live journal dir so the move is a same-filesystem rename. Files in
+the archive older than `archiveRetentionMs` (default 90 days) are deleted.
+Either window set to 0 disables that step. The pass runs after the startup
+sweep's capture loop and after the idle flush's journal drain; failures are
+logged and never abort the sweep. Caveat: the dedup store does not know a
+journal was archived — resuming a session whose journal was archived
+re-captures its old turns as near-duplicates, since the journal's dedup keys
+left with the file.
+
 Per-chunk fields written after every `kin` attempt: `kinExit` (process exit
 code, null if the process could not start), `kinDurationMs` (wall time of the
 attempt), `kinStaged` (nodes reported by the `# Kindex: staged N` stdout line,
@@ -161,7 +176,9 @@ cap for the idle journal drain) ·
 `idleCooldownMs` 0 ·
 `captureOnCompact` true · `maxFlushChunks` 3 · `contextLevel` "summarized" ·
 `contextTokens` 800 · `contextTimeoutMs` 8000 · `trustedOnly` false ·
-`prime` true · `primeTokens` 500 · `primeTimeoutMs` 5000 · `debug` false
+`prime` true · `primeTokens` 500 · `primeTimeoutMs` 5000 · `debug` false ·
+`terminalJournalRetentionMs` 1209600000 (14d, 0 disables) · `archiveRetentionMs`
+7776000000 (90d, 0 disables)
 
 ## Extraction output budget (required kindex config)
 

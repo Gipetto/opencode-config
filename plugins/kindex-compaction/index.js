@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { dirname, join, resolve as resolvePath } from "node:path"
+import { basename, dirname, join, resolve as resolvePath } from "node:path"
 
 import { Plugin } from "@opencode/plugin"
 
@@ -16,6 +16,7 @@ const DEFAULTS = {
   abandonAfterMs: 604800000, abandonAfterChunks: 256,
   contextTokens: 800, contextTimeoutMs: 8000, trustedOnly: false,
   prime: true, primeTokens: 500, primeTimeoutMs: 5000, debug: false,
+  terminalJournalRetentionMs: 1209600000, archiveRetentionMs: 7776000000,
 }
 
 const projectRoot = new URL("../../", import.meta.url)
@@ -171,6 +172,78 @@ const withKinFileLock = async (lockDir, task, { staleMs = KIN_LOCK_STALE_MS, wai
 const allChunksTerminal = (journal) => journal.messages.length > 0 && journal.messages.every((item) =>
   item.chunks.every((chunk) => chunk.state !== "pending" && chunk.state !== "inflight"))
 
+// A journal store's archive lives beside its dir under the same state root, so
+// renaming a journal into it never crosses a filesystem boundary.
+const ARCHIVE_DIR_NAME = "kindex-compaction-archive"
+const archiveDirFor = (store) =>
+  join(dirname(store.dir), ARCHIVE_DIR_NAME, basename(store.dir))
+// The archive root is <state root>/opencode/kindex-compaction-archive; the
+// per-project archive above is a subdir of it named after the live journal dir.
+const archiveRootFor = (options) => join(
+  options?.stateRoot || process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
+  "opencode", ARCHIVE_DIR_NAME,
+)
+
+export const archiveTerminalJournals = async ({ store, options, now = Date.now() }) => {
+  const retention = options?.terminalJournalRetentionMs ?? DEFAULTS.terminalJournalRetentionMs
+  if (!(retention > 0)) return 0
+  const cutoff = now - retention
+  const archiveDir = archiveDirFor(store)
+  let archived = 0
+  for (const { sessionID, mtimeMs } of await store.list()) {
+    if (mtimeMs >= cutoff) continue
+    let journal
+    try {
+      journal = await store.read(sessionID)
+    } catch (error) {
+      // Unreadable or corrupt: leave it in place for a later pass or a human.
+      console.warn(`${stamp()} journal ${sessionID} archive skipped: ${error.message}`)
+      continue
+    }
+    if (!allChunksTerminal(journal)) continue
+    try {
+      await mkdir(archiveDir, { recursive: true, mode: 0o700 })
+      const from = store.fileFor(sessionID)
+      await rename(from, join(archiveDir, basename(from)))
+      archived++
+    } catch (error) {
+      console.warn(`${stamp()} journal ${sessionID} archive failed: ${error.message}`)
+    }
+  }
+  if (archived) console.warn(`${stamp()} archived ${archived} terminal journal(s) to ${archiveDir}`)
+  return archived
+}
+
+export const pruneArchive = async ({ options, now = Date.now() }) => {
+  const retention = options?.archiveRetentionMs ?? DEFAULTS.archiveRetentionMs
+  if (!(retention > 0)) return 0
+  // Default to this process's state root; tests and alternate roots pass
+  // archiveRoot explicitly.
+  const root = options?.archiveRoot || archiveRootFor(options)
+  const cutoff = now - retention
+  let entries
+  try {
+    entries = await readdir(root, { recursive: true, withFileTypes: true })
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn(`${stamp()} archive prune skipped: ${error.message}`)
+    return 0
+  }
+  let removed = 0
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue
+    const file = join(entry.parentPath ?? root, entry.name)
+    try {
+      if ((await stat(file)).mtimeMs >= cutoff) continue
+      await rm(file, { force: true })
+      removed++
+    } catch (error) {
+      console.warn(`${stamp()} archive prune failed for ${file}: ${error.message}`)
+    }
+  }
+  if (removed) console.warn(`${stamp()} pruned ${removed} archive file(s) from ${root}`)
+  return removed
+}
+
 export const sweepOnce = async ({ ctx, store }) => {
   const locationKey = ctx.location?.directory ?? ""
   if (sweptLocations.has(locationKey)) return { swept: false }
@@ -186,6 +259,14 @@ export const sweepOnce = async ({ ctx, store }) => {
       await ctx.capture(sessionID, mtimeMs < staleBefore, undefined, "startup sweep")
     }
     catch (error) { console.error(stamp(), "sweep skipped", sessionID, error.message) }
+  }
+  if (opt.terminalJournalRetentionMs > 0) {
+    try { await archiveTerminalJournals({ store, options: opt }) }
+    catch (error) { console.error(stamp(), "journal archive failed", error.message) }
+  }
+  if (opt.archiveRetentionMs > 0) {
+    try { await pruneArchive({ options: opt }) }
+    catch (error) { console.error(stamp(), "archive prune failed", error.message) }
   }
   return { swept: true }
 }
@@ -205,6 +286,7 @@ export const createJournalStore = (root, projectKey) => {
   const fileFor = (sessionID) => join(dir, `${hash(sessionID)}.json`)
   return {
     dir,
+    fileFor,
     async read(sessionID) {
       if (removedSessions.has(`${hash(projectKey)}:${sessionID}`)) return emptyJournal()
       try {
@@ -810,6 +892,10 @@ export default Plugin.define({
         drainIncomplete = Boolean(drain && drain.incomplete)
       } catch (error) {
         console.error(stamp(), "journal drain failed", error)
+      }
+      if (opt.terminalJournalRetentionMs > 0) {
+        try { await archiveTerminalJournals({ store, options: opt }) }
+        catch (error) { console.error(stamp(), "journal archive failed", error.message) }
       }
       // The idle timer is armed only by idle events, so a pass that leaves work
       // behind must re-arm it: a machine that goes quiet afterwards would never

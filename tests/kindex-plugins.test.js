@@ -3,7 +3,7 @@ import { access, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/pr
 import { mkdtemp } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { tmpdir } from "node:os"
-import { join, dirname } from "node:path"
+import { join, dirname, basename } from "node:path"
 import { test } from "node:test"
 
 import "./plugin-loader.js"
@@ -6831,4 +6831,304 @@ test("persist-on-compaction criterion 6: true mode still captures inline", async
     resetKinLockForTests()
     delete globalThis.Bun
   }
+})
+
+// ---------------------------------------------------------------------------
+// Terminal-journal retention (ACCEPTANCE.md: kindex-compaction terminal-journal
+// retention). Neither archiveTerminalJournals nor pruneArchive exists yet, so
+// every test below fails at its premise assert rather than at a TypeError deep
+// in the implementation — same harness pattern as drainStoredJournals above.
+//
+// Stores are built on private mkdtemp state roots: a store on sharedStateHome is
+// visible to every other test's sweep, and these tests leave stale journals
+// behind on purpose.
+// ---------------------------------------------------------------------------
+
+const archiveTerminalJournals = compactionPlugin.archiveTerminalJournals ?? null
+const requireArchive = () => {
+  assert.ok(archiveTerminalJournals,
+    'criteria 2/5/6/7/8/9: plugins/kindex-compaction/index.js must export archiveTerminalJournals({ store, options, now }) — without it a terminal journal sits in the live journal dir forever, and the startup sweep re-reads it on every restart')
+  return archiveTerminalJournals
+}
+
+const pruneArchive = compactionPlugin.pruneArchive ?? null
+const requirePrune = () => {
+  assert.ok(pruneArchive,
+    'criteria 3/10: plugins/kindex-compaction/index.js must export pruneArchive({ options, now }) — without it the archive dir grows without bound')
+  return pruneArchive
+}
+
+// The archive dir is a sibling of the store dir under the same project-hash
+// subdirectory (createJournalStore, index.js:204: join(root, "opencode",
+// "kindex-compaction", hash(projectKey))). Derive it from store.dir — the last
+// component IS hash(projectKey) — so the tests cannot drift from the store's
+// own project-key derivation.
+const archiveDirFor = (store) => join(dirname(store.dir), "kindex-compaction-archive", basename(store.dir))
+const archivedFileFor = (store, sessionID) =>
+  join(archiveDirFor(store), `${createHash("sha256").update(sessionID).digest("hex")}.json`)
+
+// Backdate a file's mtime, the same way the stale-sweep tests do (utimes pair).
+const backdate = async (file, ageMs) => {
+  const mtime = new Date(Date.now() - ageMs)
+  await utimes(file, mtime, mtime)
+}
+
+// One terminal chunk (state "staged") — allChunksTerminal (index.js:171) is true
+// only for a non-empty journal with no pending/inflight chunk.
+const terminalMessages = (tag) => [{
+  key: `${tag}-key`, id: `${tag}-msg`, source: `${tag} terminal capture`, topic: tag, captured: true,
+  chunks: [{ body: `${tag} terminal chunk`, state: "staged", attempts: 1, nextAttemptAt: 0, firstSeenAt: 0 }],
+}]
+
+test("retention 1: an old terminal journal moves to the archive dir and leaves store.list", async () => {
+  // Falsifier: archiveTerminalJournals never renames the file (or renames it outside
+  // <stateRoot>/opencode/kindex-compaction-archive/<sha256(projectKey)>/), so either the
+  // return count, the archive path, the gone-from-live-dir check, or store.list fails.
+  const archiveTerminal = requireArchive()
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-retention-1-state-"))
+  const projectDirectory = join(root, "retention-1-proj")
+  const store = createJournalStore(stateRoot, projectDirectory)
+  const sessionID = "retention-1-session"
+  const file = await seedJournal(store, sessionID, terminalMessages("retention-1"))
+  await backdate(file, 15 * DAY_MS)
+  const now = Date.now()
+  const archived = await archiveTerminal({
+    store, options: { terminalJournalRetentionMs: 14 * DAY_MS }, now,
+  })
+  assert.equal(archived, 1,
+    `criterion 2: one 15-day-old terminal journal must archive exactly one file (archived=${archived})`)
+  assert.equal(await existsOnDisk(archivedFileFor(store, sessionID)), true,
+    `criterion 2: the journal must land at ${archivedFileFor(store, sessionID)}`)
+  assert.equal(await existsOnDisk(file), false,
+    "criterion 2: after archiving, the journal must be gone from the live journal dir")
+  const listed = await store.list()
+  assert.equal(listed.some((entry) => entry.sessionID === sessionID), false,
+    `criterion 2: store.list must no longer report the archived session (listed=${JSON.stringify(listed)})`)
+})
+
+test("retention 2: a journal with a pending chunk is never archived, however old", async () => {
+  // Falsifier: the pass drops the allChunksTerminal check (or inverts it) and moves any
+  // old file — the count, the untouched file, or the still-listed session goes red.
+  const archiveTerminal = requireArchive()
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-retention-2-state-"))
+  const projectDirectory = join(root, "retention-2-proj")
+  const store = createJournalStore(stateRoot, projectDirectory)
+  const sessionID = "retention-2-session"
+  const messages = terminalMessages("retention-2")
+  messages.push({
+    key: "retention-2-pending", id: "retention-2-pmsg", source: "retention-2 still pending",
+    topic: "retention-2", captured: false,
+    chunks: [{ body: "retention-2 pending chunk", state: "pending", attempts: 0, nextAttemptAt: 0, firstSeenAt: 0 }],
+  })
+  const file = await seedJournal(store, sessionID, messages)
+  await backdate(file, 15 * DAY_MS)
+  const archived = await archiveTerminal({
+    store, options: { terminalJournalRetentionMs: 14 * DAY_MS }, now: Date.now(),
+  })
+  assert.equal(archived, 0,
+    `criterion 8: a journal with a pending chunk must never archive (archived=${archived})`)
+  assert.equal(await existsOnDisk(file), true,
+    "criterion 8: the pending-chunk journal must stay in the live journal dir")
+  assert.equal(await existsOnDisk(archivedFileFor(store, sessionID)), false,
+    "criterion 8: no archive copy may be created for a pending-chunk journal")
+  const listed = await store.list()
+  assert.equal(listed.some((entry) => entry.sessionID === sessionID), true,
+    "criterion 8: the pending-chunk journal must still be visible to store.list")
+})
+
+test("retention 3: a journal with an inflight chunk is never archived, however old", async () => {
+  // Falsifier: the terminal predicate checks only state === "pending", so an inflight
+  // chunk counts as terminal and the file moves mid-flush.
+  const archiveTerminal = requireArchive()
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-retention-3-state-"))
+  const projectDirectory = join(root, "retention-3-proj")
+  const store = createJournalStore(stateRoot, projectDirectory)
+  const sessionID = "retention-3-session"
+  const messages = terminalMessages("retention-3")
+  messages.push({
+    key: "retention-3-inflight", id: "retention-3-imsg", source: "retention-3 in flight",
+    topic: "retention-3", captured: false,
+    chunks: [{ body: "retention-3 inflight chunk", state: "inflight", attempts: 1, nextAttemptAt: 0, firstSeenAt: 0 }],
+  })
+  const file = await seedJournal(store, sessionID, messages)
+  await backdate(file, 15 * DAY_MS)
+  const archived = await archiveTerminal({
+    store, options: { terminalJournalRetentionMs: 14 * DAY_MS }, now: Date.now(),
+  })
+  assert.equal(archived, 0,
+    `criterion 8: a journal with an inflight chunk must never archive (archived=${archived})`)
+  assert.equal(await existsOnDisk(file), true,
+    "criterion 8: the inflight-chunk journal must stay in the live journal dir")
+  assert.equal(await existsOnDisk(archivedFileFor(store, sessionID)), false,
+    "criterion 8: no archive copy may be created for an inflight-chunk journal")
+})
+
+test("retention 4: a terminal journal inside the retention window stays put", async () => {
+  // Falsifier: an off-by-one or inverted mtime comparison (mtimeMs >= instead of <)
+  // archives the 13-day-old file.
+  const archiveTerminal = requireArchive()
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-retention-4-state-"))
+  const projectDirectory = join(root, "retention-4-proj")
+  const store = createJournalStore(stateRoot, projectDirectory)
+  const sessionID = "retention-4-session"
+  const file = await seedJournal(store, sessionID, terminalMessages("retention-4"))
+  await backdate(file, 13 * DAY_MS)
+  const archived = await archiveTerminal({
+    store, options: { terminalJournalRetentionMs: 14 * DAY_MS }, now: Date.now(),
+  })
+  assert.equal(archived, 0,
+    `criterion 9: a 13-day-old terminal journal is inside the 14-day window (archived=${archived})`)
+  assert.equal(await existsOnDisk(file), true,
+    "criterion 9: a young terminal journal must stay in the live journal dir")
+  assert.equal(await existsOnDisk(archivedFileFor(store, sessionID)), false,
+    "criterion 9: no archive copy may be created for a young terminal journal")
+})
+
+test("retention 5: terminalJournalRetentionMs 0 disables archiving entirely", async () => {
+  // Falsifier: a `retention || DEFAULT` fallback — 0 is falsy, so the default 14 days
+  // silently re-enables archiving and the 15-day-old file moves.
+  const archiveTerminal = requireArchive()
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-retention-5-state-"))
+  const projectDirectory = join(root, "retention-5-proj")
+  const store = createJournalStore(stateRoot, projectDirectory)
+  const sessionID = "retention-5-session"
+  const file = await seedJournal(store, sessionID, terminalMessages("retention-5"))
+  await backdate(file, 15 * DAY_MS)
+  const archived = await archiveTerminal({
+    store, options: { terminalJournalRetentionMs: 0 }, now: Date.now(),
+  })
+  assert.equal(archived, 0,
+    `criterion 6: retention 0 must disable archiving (archived=${archived})`)
+  assert.equal(await existsOnDisk(file), true,
+    "criterion 6: with archiving disabled the old terminal journal must stay in place")
+  assert.equal(await existsOnDisk(archivedFileFor(store, sessionID)), false,
+    "criterion 6: with archiving disabled no archive dir entry may appear")
+})
+
+test("retention 6: a corrupt old journal is left in place and does not abort the pass", async () => {
+  // Falsifier: the pass lets store.read's "invalid journal" throw out of the loop (the
+  // whole pass rejects), or treats an unparseable file as terminal and moves it.
+  const archiveTerminal = requireArchive()
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-retention-6-state-"))
+  const projectDirectory = join(root, "retention-6-proj")
+  const store = createJournalStore(stateRoot, projectDirectory)
+  const corruptID = "retention-6-corrupt"
+  const terminalID = "retention-6-terminal"
+  const corruptFile = join(store.dir, `${createHash("sha256").update(corruptID).digest("hex")}.json`)
+  await mkdir(store.dir, { recursive: true, mode: 0o700 })
+  await writeFile(corruptFile, "{ not json")
+  await backdate(corruptFile, 15 * DAY_MS)
+  const terminalFile = await seedJournal(store, terminalID, terminalMessages("retention-6"))
+  await backdate(terminalFile, 15 * DAY_MS)
+  const archived = await archiveTerminal({
+    store, options: { terminalJournalRetentionMs: 14 * DAY_MS }, now: Date.now(),
+  })
+  assert.ok(archived >= 1,
+    `criterion 7: a corrupt file must not abort the pass; the old terminal journal must still archive (archived=${archived})`)
+  assert.equal(await existsOnDisk(corruptFile), true,
+    "criterion 7: an unparseable journal file must be left in place")
+  assert.equal(await existsOnDisk(terminalFile), false,
+    "criterion 7: the old terminal journal must have been moved out of the live dir")
+  assert.equal(await existsOnDisk(archivedFileFor(store, terminalID)), true,
+    "criterion 7: the old terminal journal must have been moved into the archive dir")
+})
+
+test("retention 7: pruneArchive removes only archive files past archiveRetentionMs", async () => {
+  // Falsifier: pruneArchive walks the LIVE journal dir instead of the archive dir,
+  // removes files by mtime >= instead of <, or treats archiveRetentionMs 0 as
+  // "prune everything" (the 0-disables falsifier is the second half of this test).
+  // options.archiveRoot is the test seam for the private state root: without it,
+  // prune resolves the real state root and never sees the seeded archive dir.
+  const prune = requirePrune()
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-retention-7-state-"))
+  const projectDirectory = join(root, "retention-7-proj")
+  const store = createJournalStore(stateRoot, projectDirectory)
+  const archiveDir = archiveDirFor(store)
+  await mkdir(archiveDir, { recursive: true, mode: 0o700 })
+  const oldID = "retention-7-old"
+  const youngID = "retention-7-young"
+  const oldFile = join(archiveDir, `${createHash("sha256").update(oldID).digest("hex")}.json`)
+  const youngFile = join(archiveDir, `${createHash("sha256").update(youngID).digest("hex")}.json`)
+  await writeFile(oldFile, JSON.stringify({ version: 1, messages: terminalMessages("retention-7-old"), session: oldID }))
+  await writeFile(youngFile, JSON.stringify({ version: 1, messages: terminalMessages("retention-7-young"), session: youngID }))
+  await backdate(oldFile, 91 * DAY_MS)
+  const pruned = await prune({
+    options: { archiveRetentionMs: 90 * DAY_MS, archiveRoot: archiveDir }, now: Date.now(),
+  })
+  assert.equal(await existsOnDisk(oldFile), false,
+    `criterion 3: a 91-day-old archive file must be pruned with a 90-day window (pruned=${pruned})`)
+  assert.equal(await existsOnDisk(youngFile), true,
+    "criterion 3: an archive file inside the retention window must survive pruning")
+  await prune({ options: { archiveRetentionMs: 0, archiveRoot: archiveDir }, now: Date.now() })
+  assert.equal(await existsOnDisk(youngFile), true,
+    "criterion 10: archiveRetentionMs 0 must disable pruning")
+})
+
+test("retention 8: sweepOnce and the idle flush both call archiveTerminalJournals, gated on retention > 0", async () => {
+  // Source inspection (criterion 4): the wiring is asserted structurally because
+  // executing it needs a full plugin setup. Falsifiers this catches: the archive call
+  // missing from either path, placed before sweepOnce's capture loop (so a journal the
+  // sweep is about to capture gets moved first), placed before drainStoredJournals in
+  // flushPendingIdle, or called without the terminalJournalRetentionMs > 0 gate (which
+  // makes retention 0 archive anyway).
+  const source = await readFile(new URL("../plugins/kindex-compaction/index.js", import.meta.url), "utf8")
+  const sweepBody = source.slice(
+    source.indexOf("export const sweepOnce"),
+    source.indexOf("const STAGED_LINE"))
+  assert.ok(sweepBody.length > 0 && sweepBody !== source,
+    "criterion 4: could not locate the sweepOnce function body in index.js")
+  const captureLoop = sweepBody.indexOf("for (const { sessionID, mtimeMs } of journals)")
+  const sweepArchive = sweepBody.search(/archiveTerminalJournals\s*\(/)
+  assert.ok(captureLoop >= 0,
+    "criterion 4: could not locate sweepOnce's capture loop in index.js")
+  assert.ok(sweepArchive >= 0,
+    "criterion 4: sweepOnce must call archiveTerminalJournals")
+  assert.ok(sweepArchive > captureLoop,
+    "criterion 4: sweepOnce must archive only after its capture loop, never before it")
+  assert.ok(/terminalJournalRetentionMs\s*>\s*0/.test(sweepBody.slice(captureLoop, sweepArchive)),
+    "criterion 4: sweepOnce's archive call must be gated on terminalJournalRetentionMs > 0")
+  const flushBody = source.slice(
+    source.indexOf("const flushPendingIdle = async () => {"),
+    source.indexOf("const idleQuietThenFlush"))
+  assert.ok(flushBody.length > 0 && flushBody !== source,
+    "criterion 4: could not locate the flushPendingIdle function body in index.js")
+  const drainCall = flushBody.indexOf("drainStoredJournals(")
+  const flushArchive = flushBody.search(/archiveTerminalJournals\s*\(/)
+  assert.ok(drainCall >= 0,
+    "criterion 4: could not locate the drainStoredJournals call in flushPendingIdle")
+  assert.ok(flushArchive >= 0,
+    "criterion 4: the idle flush path must call archiveTerminalJournals")
+  assert.ok(flushArchive > drainCall,
+    "criterion 4: the idle flush must archive only after drainStoredJournals, never before it")
+  assert.ok(/terminalJournalRetentionMs\s*>\s*0/.test(flushBody.slice(drainCall, flushArchive)),
+    "criterion 4: the idle flush's archive call must be gated on terminalJournalRetentionMs > 0")
+})
+
+test("retention 9: the default window is 14 days at the second", async () => {
+  // Falsifier: a default other than 1209600000 ms, or a boundary comparison that
+  // includes the equality edge — the +1s journal must move and the -1s journal must not.
+  const archiveTerminal = requireArchive()
+  const stateRoot = await mkdtemp(join(tempRoot, "kindex-retention-9-state-"))
+  const projectDirectory = join(root, "retention-9-proj")
+  const store = createJournalStore(stateRoot, projectDirectory)
+  const now = Date.now()
+  const oldID = "retention-9-old"
+  const youngID = "retention-9-young"
+  const oldFile = await seedJournal(store, oldID, terminalMessages("retention-9-old"))
+  const youngFile = await seedJournal(store, youngID, terminalMessages("retention-9-young"))
+  const mtimeOld = new Date(now - (14 * DAY_MS + 1000))
+  const mtimeYoung = new Date(now - (14 * DAY_MS - 1000))
+  await utimes(oldFile, mtimeOld, mtimeOld)
+  await utimes(youngFile, mtimeYoung, mtimeYoung)
+  const archived = await archiveTerminal({ store, options: {}, now })
+  assert.equal(archived, 1,
+    `criterion 5: with default options, exactly the 14d+1s journal must archive (archived=${archived})`)
+  assert.equal(await existsOnDisk(oldFile), false,
+    "criterion 5: a journal at now-(14d+1s) must be archived by the default window")
+  assert.equal(await existsOnDisk(archivedFileFor(store, oldID)), true,
+    "criterion 5: the default-window archive must land in the archive dir")
+  assert.equal(await existsOnDisk(youngFile), true,
+    "criterion 5: a journal at now-(14d-1s) must be kept by the default window")
+  assert.equal(await existsOnDisk(archivedFileFor(store, youngID)), false,
+    "criterion 5: the default window must create no archive copy for the young journal")
 })
