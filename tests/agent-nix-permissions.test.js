@@ -5,7 +5,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
 import { promisify } from "node:util"
-import { agentRules, findRule, permissionRules } from "./helpers/permission-rules.js"
+import { agentRules, findRule, permissionRules, subagentNames as helperSubagentNames } from "./helpers/permission-rules.js"
 
 // Contract tests for the read-only `nix` allowance on four worker agents
 // (ACCEPTANCE.md criteria 5-7). Expected values are literal contract strings
@@ -43,7 +43,6 @@ const FORBIDDEN = ["nix flake update", "nix run *", "nix profile *",
 // --- Criterion 7: keep-properties ---------------------------------------------
 // "every subagent" is the set with `mode: subagent` in its frontmatter; the
 // primary agent has no catch-all shell deny and is out of scope here.
-const SUBAGENT_MODE = /^mode:\s*subagent\s*$/m
 const UNTOUCHED = ["plan", "eval-coder"]
 const IMPLEMENT_EDIT_DENY = ["ACCEPTANCE.md", "**/ACCEPTANCE.md", "**/*.test.*",
   "**/*.spec.*", "**/test_*.py", "**/*_test.py", "**/tests/**"]
@@ -58,16 +57,8 @@ async function agentFile(name) {
 }
 
 async function subagentNames() {
-  const dir = join(repo, "agents")
-  const files = (await readdir(dir)).filter((f) => f.endsWith(".md")).sort()
-  const names = []
-  for (const file of files) {
-    const text = await readFile(join(dir, file), "utf8")
-    if (SUBAGENT_MODE.test(text)) names.push(file.replace(/\.md$/, ""))
-  }
-  assert.ok(names.length >= IN_SCOPE.length + UNTOUCHED.length,
+  return helperSubagentNames(repo, IN_SCOPE.length + UNTOUCHED.length,
     "agents/ no longer contains the expected subagent files")
-  return names
 }
 
 // --- Criterion 5: exact per-agent nix/jq/rg shell allowlist -------------------

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
 import { promisify } from "node:util"
-import { agentRules, findRule, permissionRules } from "./helpers/permission-rules.js"
+import { agentRules, findRule, subagentNames as helperSubagentNames } from "./helpers/permission-rules.js"
 
 // Contract tests for the worker-agent shell allowlist widening (ACCEPTANCE.md
 // criteria 1-6, 8, 9). Expected values are literal contract strings
@@ -79,7 +79,6 @@ const DANGEROUS_SHELL_ALLOW = [
 const NON_SHELL_ACTIONS = ["edit", "write", "patch", "read", "external_directory",
   "subagent", "skill"]
 const FORBIDDEN_SHELL_ALLOW = ["*", "git push *"]
-const SUBAGENT_MODE = /^mode:\s*subagent\s*$/m
 
 // Every resource criteria 1-4 add, grouped by the file that must carry it.
 // Criterion 5 checks placement of exactly this set.
@@ -95,23 +94,9 @@ function addedResources() {
   return perFile
 }
 
-async function agentFile(name) {
-  const path = `agents/${name}.md`
-  const text = await readFile(join(repo, path), "utf8")
-  return { path, text, rules: permissionRules(text, path) }
-}
-
 async function subagentNames() {
-  const dir = join(repo, "agents")
-  const files = (await readdir(dir)).filter((f) => f.endsWith(".md")).sort()
-  const names = []
-  for (const file of files) {
-    const text = await readFile(join(dir, file), "utf8")
-    if (SUBAGENT_MODE.test(text)) names.push(file.replace(/\.md$/, ""))
-  }
-  assert.ok(names.length >= WORKERS.length,
+  return helperSubagentNames(repo, WORKERS.length,
     "agents/ no longer contains the expected subagent files")
-  return names
 }
 
 // Index of the first rule matching action/effect and optionally resource.

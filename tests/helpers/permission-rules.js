@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
+import { readdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 
 // Shared parsers for the agent-frontmatter `permissions:` format, imported by
@@ -55,4 +55,25 @@ export async function agentRules(repo, name) {
 
 export function findRule(rules, action, resource, effect) {
   return rules.find((r) => r.action === action && r.resource === resource && r.effect === effect)
+}
+
+// Matches an agent file whose frontmatter declares `mode: subagent`. Shared by
+// every test that scopes a check to subagents, so the mode declaration is
+// recognised the same way everywhere.
+export const SUBAGENT_MODE = /^mode:\s*subagent\s*$/m
+
+// Names every `agents/*.md` file whose frontmatter declares `mode: subagent`,
+// sorted. `minCount` is the caller's own floor — each suite derives it from the
+// agents its criteria actually name — so the assertion fails with `message` when
+// the directory no longer holds them.
+export async function subagentNames(repo, minCount, message) {
+  const dir = join(repo, "agents")
+  const files = (await readdir(dir)).filter((f) => f.endsWith(".md")).sort()
+  const names = []
+  for (const file of files) {
+    const text = await readFile(join(dir, file), "utf8")
+    if (SUBAGENT_MODE.test(text)) names.push(file.replace(/\.md$/, ""))
+  }
+  assert.ok(names.length >= minCount, message)
+  return names
 }
