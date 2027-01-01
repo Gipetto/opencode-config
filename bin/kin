@@ -17,4 +17,8 @@ if [ -z "$OUT" ] || [ ! -x "$OUT/bin/kin" ]; then
   echo "kin: no built binary recorded for $REPO#kindex; run 'make nix-out' from $REPO first" >&2
   exit 1
 fi
+# The local embedder prints a tqdm "Loading weights" bar to stderr on every
+# semantic command; it is noise in plugin journals and the nightly log.
+export HF_HUB_DISABLE_PROGRESS_BARS="${HF_HUB_DISABLE_PROGRESS_BARS:-1}"
+export TRANSFORMERS_VERBOSITY="${TRANSFORMERS_VERBOSITY:-error}"
 exec "$OUT/bin/kin" "$@"
