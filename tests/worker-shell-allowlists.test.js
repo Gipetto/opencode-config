@@ -268,24 +268,38 @@ test("criterion 8: AGENTS.md Shell commands tells agents to use workdir", async 
   const text = await readFile(join(repo, "AGENTS.md"), "utf8")
   const section = text.match(/^## Shell commands\r?\n([\s\S]*?)(?=^## |$(?![\s\S]))/m)
   assert.ok(section, 'AGENTS.md has no "## Shell commands" section')
-  const bullets = section[1].split(/\r?\n/).filter((line) => /^\s*-\s/.test(line))
-  const withWorkdir = bullets.filter((line) => line.includes("workdir"))
+  // AGENTS.md wraps at ~80 columns, so a bullet's mentions legitimately land on
+  // different physical lines. Evaluate each bullet as a unit: its `- ` line plus
+  // the indented continuation lines up to the next blank line or next `- `.
+  const lines = section[1].split(/\r?\n/)
+  const bullets = []
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*-\s/.test(lines[i])) continue
+    const parts = [lines[i]]
+    while (i + 1 < lines.length && /^[ \t]+\S/.test(lines[i + 1])) parts.push(lines[++i])
+    bullets.push(parts.join(" ").replace(/\s+/g, " "))
+  }
+  const withWorkdir = bullets.filter((bullet) => bullet.includes("workdir"))
   assert.ok(withWorkdir.length > 0,
     'criterion 8: no "## Shell commands" bullet mentions `workdir`')
-  const guidance = withWorkdir.find((line) => line.includes("cd <path> &&") && line.includes("git -C <path>"))
+  const guidance = withWorkdir.find((bullet) =>
+    bullet.includes("cd <path> &&") && bullet.includes("git -C <path>"))
   assert.ok(guidance,
     'criterion 8: no "## Shell commands" bullet mentions both `cd <path> &&` and `git -C <path>` alongside `workdir`')
 })
 
 // --- Criterion 9: keep-properties ---------------------------------------------
 test("criterion 9: opencode.json is byte-identical to its pre-change state", async () => {
-  // Falsifier: any diff in opencode.json — the widening is agent-frontmatter
-  // only, so a change here means the global config was edited instead.
-  const { code } = await run("git", ["diff", "--quiet", "HEAD", "--", "opencode.json"], { cwd: repo })
+  // Falsifier: any commit on this branch touching opencode.json — the widening
+  // is agent-frontmatter only, so a change here means the global config was
+  // edited instead. Baseline is the integration branch `main`, not HEAD: a
+  // working-tree-versus-HEAD probe is trivially clean once the work is
+  // committed, so it cannot catch the regression it exists to catch.
+  const { code } = await run("git", ["diff", "--quiet", "main", "HEAD", "--", "opencode.json"], { cwd: repo })
     .then(() => ({ code: 0 }))
     .catch((err) => ({ code: err.code }))
   assert.equal(code, 0,
-    "criterion 9: opencode.json differs from its committed blob (git diff --quiet HEAD -- opencode.json)")
+    "criterion 9: opencode.json differs from main (git diff --quiet main HEAD -- opencode.json)")
 })
 
 // Frozen snapshot of every non-shell rule per subagent file, transcribed from
@@ -391,12 +405,13 @@ test("criterion 9: agents/review.md keeps its edit \"*\" deny", async () => {
 })
 
 test("criterion 9: tests/worker-shell-permissions.test.js is unchanged", async () => {
-  // Falsifier: that test file edited (weakening a keep-property there) rather
-  // than left passing on its own. Evidence is `git diff --quiet HEAD`.
+  // Falsifier: that test file edited by a commit on this branch (weakening a
+  // keep-property there) rather than left passing on its own. Evidence is
+  // `git diff --quiet main HEAD`; HEAD alone is trivially clean post-commit.
   const path = "tests/worker-shell-permissions.test.js"
-  const { code } = await run("git", ["diff", "--quiet", "HEAD", "--", path], { cwd: repo })
+  const { code } = await run("git", ["diff", "--quiet", "main", "HEAD", "--", path], { cwd: repo })
     .then(() => ({ code: 0 }))
     .catch((err) => ({ code: err.code }))
   assert.equal(code, 0,
-    `criterion 9: ${path} differs from its committed blob (git diff --quiet HEAD -- ${path})`)
+    `criterion 9: ${path} differs from main (git diff --quiet main HEAD -- ${path})`)
 })
