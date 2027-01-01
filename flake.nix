@@ -428,11 +428,11 @@
         # Silicon only; needs macOS 26.4 or later). Ships its own Python.
         splash = pkgs.stdenvNoCC.mkDerivation rec {
           pname = "splash";
-          version = "1.9.2";
+          version = "1.9.3";
 
           src = pkgs.fetchurl {
             url = "https://github.com/incoai/splash/releases/download/${version}/splash-${version}-arm64-macos26.tar.gz";
-            hash = "sha256-H9lvXk1bITk1VE9+Qq7+Mr0kvlfAzBp4ApJjjlMrQZw=";
+            hash = "sha256-1q8h7bJpKQsobCcLHl+ehmVh9JxW62X34V4+1tGxl1Y=";
           };
 
           nativeBuildInputs = [ pkgs.makeWrapper ];

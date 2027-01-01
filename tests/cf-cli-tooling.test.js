@@ -28,7 +28,7 @@ const CF_SOURCE_ROOT = "package"
 const PRESERVED = [
   ["gitnexus", "1.6.12", "sha256-iYixHnkHlisEsQp72dIR2p4BHEXkG6EuLhyhvarf0Gw=", "sha256-hDx5o0x9x3wPqSGcw+ciA6ScAjMSqonJfyNT0ZYXgng="],
   ["opencode", "2.5.1", "sha256-/sa675IrN84Ob5uLwB+hWnRQkaxMp4DS7d4ZFzBw6kc="],
-  ["splash", "1.9.2", "sha256-H9lvXk1bITk1VE9+Qq7+Mr0kvlfAzBp4ApJjjlMrQZw="],
+  ["splash", "1.9.3", "sha256-1q8h7bJpKQsobCcLHl+ehmVh9JxW62X34V4+1tGxl1Y="],
 ]
 const NOPKGS_REV = "0dd31db7e6dbf9ce05697c4545f6fe01accec994"
 
