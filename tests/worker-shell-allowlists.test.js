@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
-import { execFile } from "node:child_process"
+import { execFile, execFileSync } from "node:child_process"
 import { readdir, readFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
 import { promisify } from "node:util"
-import { agentRules, findRule, subagentNames as helperSubagentNames } from "./helpers/permission-rules.js"
+import { agentRules, findRule, subagentNames as helperSubagentNames, resolveBaseRef, BASE_REF_CANDIDATES } from "./helpers/permission-rules.js"
 
 // Contract tests for the worker-agent shell allowlist widening (ACCEPTANCE.md
 // criteria 1-6, 8, 9). Expected values are literal contract strings
@@ -319,17 +319,46 @@ test("criterion 8: AGENTS.md Shell commands tells agents to use workdir", async 
 })
 
 // --- Criterion 9: keep-properties ---------------------------------------------
-test("criterion 9: opencode.json is byte-identical to its pre-change state", async () => {
+// `git diff --quiet <base> HEAD` needs a base ref that exists where the suite
+// runs. CI checks out refs/pull/N/merge with fetch-depth 1: no `main`, no
+// `origin/main`, but HEAD^2 is the base branch tip. The shared resolver picks
+// the first candidate that resolves; `git rev-parse --verify` is the check, and
+// a non-zero exit means the candidate is not a ref here.
+function refExists(ref) {
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+      { cwd: repo, stdio: "ignore" })
+    return true
+  } catch {
+    return false
+  }
+}
+
+// Returns the resolved base ref, or null when no candidate resolves. Callers
+// must SKIP with `baseRefSkipReason()` — an unresolvable base means the
+// comparison never ran, which is neither a pass nor an error.
+function baseRefOrNull() {
+  return resolveBaseRef(BASE_REF_CANDIDATES, refExists)
+}
+
+function baseRefSkipReason() {
+  return "criterion 9: skipped — no base ref resolves among "
+    + BASE_REF_CANDIDATES.join(", ") + "; the pre-change comparison did not run"
+}
+
+test("criterion 9: opencode.json is byte-identical to its pre-change state", async (t) => {
   // Falsifier: any commit on this branch touching opencode.json — the widening
   // is agent-frontmatter only, so a change here means the global config was
-  // edited instead. Baseline is the integration branch `main`, not HEAD: a
+  // edited instead. Baseline is the resolved base ref, not HEAD: a
   // working-tree-versus-HEAD probe is trivially clean once the work is
   // committed, so it cannot catch the regression it exists to catch.
-  const { code } = await run("git", ["diff", "--quiet", "main", "HEAD", "--", "opencode.json"], { cwd: repo })
+  const base = baseRefOrNull()
+  if (!base) return t.skip(baseRefSkipReason())
+  const { code } = await run("git", ["diff", "--quiet", base, "HEAD", "--", "opencode.json"], { cwd: repo })
     .then(() => ({ code: 0 }))
     .catch((err) => ({ code: err.code }))
   assert.equal(code, 0,
-    "criterion 9: opencode.json differs from main (git diff --quiet main HEAD -- opencode.json)")
+    `criterion 9: opencode.json differs from ${base} (git diff --quiet ${base} HEAD -- opencode.json)`)
 })
 
 // Frozen snapshot of every non-shell rule per subagent file, transcribed from
@@ -434,14 +463,57 @@ test("criterion 9: agents/review.md keeps its edit \"*\" deny", async () => {
     'criterion 9: agents/review.md no longer denies action: edit resource: "*"')
 })
 
-test("criterion 9: tests/worker-shell-permissions.test.js is unchanged", async () => {
+test("criterion 9: tests/worker-shell-permissions.test.js is unchanged", async (t) => {
   // Falsifier: that test file edited by a commit on this branch (weakening a
   // keep-property there) rather than left passing on its own. Evidence is
-  // `git diff --quiet main HEAD`; HEAD alone is trivially clean post-commit.
+  // `git diff --quiet <base> HEAD`; HEAD alone is trivially clean post-commit.
   const path = "tests/worker-shell-permissions.test.js"
-  const { code } = await run("git", ["diff", "--quiet", "main", "HEAD", "--", path], { cwd: repo })
+  const base = baseRefOrNull()
+  if (!base) return t.skip(baseRefSkipReason())
+  const { code } = await run("git", ["diff", "--quiet", base, "HEAD", "--", path], { cwd: repo })
     .then(() => ({ code: 0 }))
     .catch((err) => ({ code: err.code }))
   assert.equal(code, 0,
-    `criterion 9: ${path} differs from main (git diff --quiet main HEAD -- ${path})`)
+    `criterion 9: ${path} differs from ${base} (git diff --quiet ${base} HEAD -- ${path})`)
+})
+
+// --- Resolver unit coverage: pure function, injected candidate list -----------
+// Falsifier for all three: a resolver that returns a candidate `verify`
+// rejected, ignores BASE_REF, or invents a fallback ref instead of null.
+test("resolver: first resolvable candidate wins", () => {
+  const seen = []
+  const base = resolveBaseRef(["nope", "second", "third"], (ref) => {
+    seen.push(ref)
+    return ref === "second"
+  })
+  assert.equal(base, "second")
+  assert.deepEqual(seen, ["nope", "second"])
+})
+
+test("resolver: BASE_REF beats main when set and resolvable", () => {
+  const prev = process.env.BASE_REF
+  process.env.BASE_REF = "some-base"
+  try {
+    const base = resolveBaseRef(BASE_REF_CANDIDATES, (ref) => ref === "some-base" || ref === "main")
+    assert.equal(base, "some-base")
+  } finally {
+    if (prev === undefined) delete process.env.BASE_REF
+    else process.env.BASE_REF = prev
+  }
+})
+
+test("resolver: all-unresolvable yields null, every candidate tried in order", () => {
+  const prev = process.env.BASE_REF
+  delete process.env.BASE_REF
+  try {
+    const seen = []
+    const base = resolveBaseRef(BASE_REF_CANDIDATES, (ref) => {
+      seen.push(ref)
+      return false
+    })
+    assert.equal(base, null)
+    assert.deepEqual(seen, ["main", "origin/main", "HEAD^2"])
+  } finally {
+    if (prev !== undefined) process.env.BASE_REF = prev
+  }
 })
