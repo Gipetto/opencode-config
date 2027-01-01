@@ -277,6 +277,11 @@
       "action": "websearch",
       "resource": "*",
       "effect": "allow"
+    },
+    {
+      "action": "opencode_api",
+      "resource": "*",
+      "effect": "deny"
     }
   ],
   "plugin": [
