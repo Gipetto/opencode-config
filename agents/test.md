@@ -83,6 +83,12 @@ permissions:
     resource: "yq *"
     effect: allow
   - action: shell
+    resource: "yq -i*"
+    effect: deny
+  - action: shell
+    resource: "yq --in-place*"
+    effect: deny
+  - action: shell
     resource: "gh *"
     effect: deny
   - action: shell
@@ -144,6 +150,45 @@ permissions:
     effect: allow
   - action: shell
     resource: "ls*"
+    effect: allow
+  - action: shell
+    resource: "echo *"
+    effect: allow
+  - action: shell
+    resource: "printf *"
+    effect: allow
+  - action: shell
+    resource: "sed -n *"
+    effect: allow
+  - action: shell
+    resource: "sed -n -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n --in-place*"
+    effect: deny
+  - action: shell
+    resource: "sed -n * -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n * --in-place*"
+    effect: deny
+  - action: shell
+    resource: "npm run typecheck*"
+    effect: allow
+  - action: shell
+    resource: "npm run check*"
+    effect: allow
+  - action: shell
+    resource: "npx tsc *"
+    effect: allow
+  - action: shell
+    resource: "npx svelte-check *"
+    effect: allow
+  - action: shell
+    resource: "jq *"
+    effect: allow
+  - action: shell
+    resource: "sqlite3 -readonly *"
     effect: allow
 ---
 

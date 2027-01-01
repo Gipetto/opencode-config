@@ -178,6 +178,42 @@ permissions:
   - action: shell
     resource: "ls*"
     effect: allow
+  - action: shell
+    resource: "echo *"
+    effect: allow
+  - action: shell
+    resource: "printf *"
+    effect: allow
+  - action: shell
+    resource: "sed -n *"
+    effect: allow
+  - action: shell
+    resource: "sed -n -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n --in-place*"
+    effect: deny
+  - action: shell
+    resource: "sed -n * -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n * --in-place*"
+    effect: deny
+  - action: shell
+    resource: "npx vitest *"
+    effect: allow
+  - action: shell
+    resource: "node .gitnexus/* *"
+    effect: allow
+  - action: shell
+    resource: "yq *"
+    effect: allow
+  - action: shell
+    resource: "yq -i*"
+    effect: deny
+  - action: shell
+    resource: "yq --in-place*"
+    effect: deny
 ---
 
 You are an implementation agent. You apply a change that has already been

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
+import { readdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 
 // Shared parsers for the agent-frontmatter `permissions:` format, imported by
@@ -55,4 +55,51 @@ export async function agentRules(repo, name) {
 
 export function findRule(rules, action, resource, effect) {
   return rules.find((r) => r.action === action && r.resource === resource && r.effect === effect)
+}
+
+// Matches an agent file whose frontmatter declares `mode: subagent`. Shared by
+// every test that scopes a check to subagents, so the mode declaration is
+// recognised the same way everywhere.
+export const SUBAGENT_MODE = /^mode:\s*subagent\s*$/m
+
+// Names every `agents/*.md` file whose frontmatter declares `mode: subagent`,
+// sorted. `minCount` is the caller's own floor — each suite derives it from the
+// agents its criteria actually name — so the assertion fails with `message` when
+// the directory no longer holds them.
+// Ordered base-ref candidates for "pre-change state" comparisons. A GitHub
+// Actions `pull_request` checkout sits on refs/pull/N/merge with fetch-depth 1:
+// no local `main` and no `origin/main`, but HEAD^1 — the merge ref's FIRST
+// parent — is the base branch tip, i.e. the real pre-change commit. The merge
+// ref's second parent is the PR head, so it names the change itself, not the
+// base.
+// Verified against refs/pull/35/merge: first parent = refs/heads/main, second
+// parent = refs/heads/worker-shell-allowlists.
+export const BASE_REF_CANDIDATES = ["$BASE_REF", "main", "origin/main", "HEAD^1"]
+
+// Resolves the base ref for keep-property git comparisons. Pure: `candidates`
+// (an ordered list of candidate tokens) and `verify` (synchronous, true when a
+// ref resolves to a commit) are injected, so unit tests need no git. A
+// `$BASE_REF` token expands to process.env.BASE_REF only when that variable is
+// set; unset or empty candidates are skipped. Returns the first candidate that
+// `verify` accepts, or null when none does — callers must SKIP, never pass.
+export function resolveBaseRef(candidates, verify) {
+  for (const candidate of candidates) {
+    let ref = candidate
+    if (ref === "$BASE_REF") ref = process.env.BASE_REF
+    if (!ref) continue
+    if (verify(ref)) return ref
+  }
+  return null
+}
+
+export async function subagentNames(repo, minCount, message) {
+  const dir = join(repo, "agents")
+  const files = (await readdir(dir)).filter((f) => f.endsWith(".md")).sort()
+  const names = []
+  for (const file of files) {
+    const text = await readFile(join(dir, file), "utf8")
+    if (SUBAGENT_MODE.test(text)) names.push(file.replace(/\.md$/, ""))
+  }
+  assert.ok(names.length >= minCount, message)
+  return names
 }

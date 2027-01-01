@@ -85,6 +85,30 @@ permissions:
   - action: shell
     resource: "ls*"
     effect: allow
+  - action: shell
+    resource: "echo *"
+    effect: allow
+  - action: shell
+    resource: "printf *"
+    effect: allow
+  - action: shell
+    resource: "sed -n *"
+    effect: allow
+  - action: shell
+    resource: "sed -n -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n --in-place*"
+    effect: deny
+  - action: shell
+    resource: "sed -n * -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n * --in-place*"
+    effect: deny
+  - action: shell
+    resource: "git blame *"
+    effect: allow
 ---
 
 You try to break an artifact (plan, design, or commit SHA) you did not write,
