@@ -83,6 +83,12 @@ permissions:
     resource: "yq *"
     effect: allow
   - action: shell
+    resource: "yq -i*"
+    effect: deny
+  - action: shell
+    resource: "yq --in-place*"
+    effect: deny
+  - action: shell
     resource: "gh *"
     effect: deny
   - action: shell
@@ -154,6 +160,12 @@ permissions:
   - action: shell
     resource: "sed -n *"
     effect: allow
+  - action: shell
+    resource: "sed -n -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n --in-place*"
+    effect: deny
   - action: shell
     resource: "sed -n * -i*"
     effect: deny

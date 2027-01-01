@@ -140,6 +140,12 @@ permissions:
     resource: "sed -n *"
     effect: allow
   - action: shell
+    resource: "sed -n -i*"
+    effect: deny
+  - action: shell
+    resource: "sed -n --in-place*"
+    effect: deny
+  - action: shell
     resource: "sed -n * -i*"
     effect: deny
   - action: shell

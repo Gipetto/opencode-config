@@ -22,7 +22,16 @@ const run = promisify(execFile)
 // --- Criteria 1/2/5: the eight workers in scope -------------------------------
 const WORKERS = ["test", "implement", "verify", "review", "critic", "refute", "scout", "proportionality"]
 const COMMON_ALLOW = ["echo *", "printf *", "sed -n *"]
-const INPLACE_DENY = ["sed -n * -i*", "sed -n * --in-place*"]
+// opencode matches a shell resource against the whole sub-command, `*` matches
+// any characters, and the LAST matching rule wins. `sed -n * -i*` cannot cover
+// `sed -n -i 's/a/b/' f`: the first `*` needs something to absorb before the
+// literal ` -i`, and with `-i` immediately after `-n ` there is nothing. So the
+// adjacent-flag forms need their own denies.
+const INPLACE_DENY = ["sed -n -i*", "sed -n --in-place*", "sed -n * -i*", "sed -n * --in-place*"]
+
+// --- Criterion 2: every `yq *` grant needs its in-place denies -----------------
+const YQ_ALLOW = "yq *"
+const YQ_INPLACE_DENY = ["yq -i*", "yq --in-place*"]
 
 // --- Criterion 3: test.md's verification commands -----------------------------
 const TEST_SHELL_ALLOW = ["npm run typecheck*", "npm run check*", "npx tsc *",
@@ -122,10 +131,11 @@ test("criterion 1: the eight worker agents allow echo, printf, and sed -n", asyn
 
 // --- Criterion 2: in-place write guard ----------------------------------------
 test("criterion 2: each worker denies sed in-place writes after its sed -n allow", async () => {
-  // Falsifier: `sed -n * -i*` or `sed -n * --in-place*` missing as an
-  // `action: shell` / `effect: deny` rule in one of the eight files, or that
-  // deny placed at an array index before the file's `sed -n *` allow, so the
-  // allow wins under last-match-wins and in-place edits become reachable.
+  // Falsifier: any of `sed -n -i*`, `sed -n --in-place*`, `sed -n * -i*`,
+  // `sed -n * --in-place*` missing as an `action: shell` / `effect: deny` rule
+  // in one of the eight files, or that deny placed at an array index at or
+  // before the file's `sed -n *` allow, so the allow wins under
+  // last-match-wins and in-place edits become reachable.
   const offenders = []
   for (const name of WORKERS) {
     const rules = await agentRules(repo, name)
@@ -148,17 +158,52 @@ test("criterion 2: each worker denies sed in-place writes after its sed -n allow
   assert.deepEqual(offenders, [], `criterion 2:\n${offenders.join("\n")}`)
 })
 
-test("criterion 2: no agents/*.md allows a sed -i in-place command", async () => {
+test("criterion 2: every agents/*.md that allows yq denies its in-place forms", async () => {
+  // Falsifier: an agent file that has an `action: shell` / `effect: allow` rule
+  // for `yq *` but no `action: shell` / `effect: deny` rule for `yq -i*` or
+  // `yq --in-place*`, or one of those denies placed at an array index at or
+  // before the allow, so `yq -i '.x=1' f.yml` wins under last-match-wins and
+  // writes files in place from inside a sandbox whose `edit` rule is denied.
+  // The file list is derived from the tree, so a future `yq *` grant is covered
+  // without editing this test.
+  const dir = join(repo, "agents")
+  const files = (await readdir(dir)).filter((f) => f.endsWith(".md")).sort()
+  const offenders = []
+  const granted = []
+  for (const file of files) {
+    const name = file.replace(/\.md$/, "")
+    const rules = await agentRules(repo, name)
+    const allowIndex = ruleIndex(rules,
+      (r) => r.action === "shell" && r.resource === YQ_ALLOW && r.effect === "allow")
+    if (allowIndex < 0) continue
+    granted.push(file)
+    for (const resource of YQ_INPLACE_DENY) {
+      const denyIndex = ruleIndex(rules,
+        (r) => r.action === "shell" && r.resource === resource && r.effect === "deny")
+      if (denyIndex < 0) {
+        offenders.push(`agents/${file} has no action: shell / resource: "${resource}" / effect: deny rule`)
+      } else if (denyIndex <= allowIndex) {
+        offenders.push(`agents/${file} denies "${resource}" at index ${denyIndex}, at or before the "${YQ_ALLOW}" allow at index ${allowIndex}`)
+      }
+    }
+  }
+  assert.ok(granted.length > 0,
+    `criterion 2: no agents/*.md allows action: shell resource: "${YQ_ALLOW}"; the enumeration is not guarding anything`)
+  assert.deepEqual(offenders, [], `criterion 2:\n${offenders.join("\n")}`)
+})
+
+test("criterion 2: no agents/*.md allows a sed -i or yq -i in-place command", async () => {
   // Falsifier: an `action: shell` / `effect: allow` rule whose resource begins
-  // `sed -i` in any agent file, which hands in-place file rewriting to agents
-  // that are meant to be read-only or narrowly scoped.
+  // `sed -i` or `yq -i` in any agent file, which hands in-place file rewriting
+  // to agents that are meant to be read-only or narrowly scoped.
   const dir = join(repo, "agents")
   const files = (await readdir(dir)).filter((f) => f.endsWith(".md")).sort()
   const offenders = []
   for (const file of files) {
     const rules = await agentRules(repo, file.replace(/\.md$/, ""))
     for (const rule of rules) {
-      if (rule.action === "shell" && rule.effect === "allow" && rule.resource.startsWith("sed -i"))
+      if (rule.action !== "shell" || rule.effect !== "allow") continue
+      if (rule.resource.startsWith("sed -i") || rule.resource.startsWith("yq -i"))
         offenders.push(`agents/${file} allows action: shell resource: "${rule.resource}"`)
     }
   }
