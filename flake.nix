@@ -394,13 +394,13 @@
         # re-sign at install time. ripgrep is not bundled upstream.
         opencode = pkgs.stdenvNoCC.mkDerivation rec {
           pname = "opencode";
-          # Held at 2.5.1, the last release before the 2.6.0 web UI rewrite: on 2.6.7
-          # the web UI never finishes loading on mobile. Test on a phone before bumping.
-          version = "2.5.1";
+          # Test the web UI on a phone before bumping: 2.6.7 never finished loading
+          # on an iPhone. 2.7.0 loads.
+          version = "2.7.0";
 
           src = pkgs.fetchurl {
             url = "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-${version}.tgz";
-            hash = "sha256-/sa675IrN84Ob5uLwB+hWnRQkaxMp4DS7d4ZFzBw6kc=";
+            hash = "sha256-joNAeIIgBDBihllfFOkdKI6MzxFCJEoQX+X9xkG0g+I=";
           };
 
           sourceRoot = "package";
