@@ -82,6 +82,34 @@ test("Makefile: a nix-out target writes a pointer for every flake package", asyn
     + `missing pointer(s): ${missing.join(", ")}`)
 })
 
+test("Makefile: the nix-out target registers a GC root for every flake package's store path", async () => {
+  // Regression this catches: a recipe that lets nix discard the reference it
+  // just built (`nix build --no-link`, or printing the out-path without
+  // `--out-link`) records a store path that is not a garbage-collection root,
+  // so a store GC run under disk pressure silently collects a path the bin/
+  // launchers still point at — the launcher prints to stderr, an empty stdout
+  // reads as "no data", and nothing ever says the store path was collected.
+  const makefile = await readFile(join(repo, "Makefile"), "utf8")
+  const start = makefile.search(/^nix-out\s*:/m)
+  assert.notEqual(start, -1, "the Makefile defines no `nix-out:` target")
+  const rest = makefile.slice(start)
+  const end = rest.search(/\n\S/)
+  const recipe = end === -1 ? rest : rest.slice(0, end)
+  assert.doesNotMatch(recipe, /--no-link/,
+    "the nix-out recipe builds with --no-link, which creates no GC root, so "
+    + "a disk-pressure store GC can collect a path a launcher points at")
+  // The build that writes each .nix-out/<pkg> pointer must itself register
+  // the root (`--out-link`), so the recorded path is the rooted path; rooting
+  // some other build while the pointer build stays unrooted stays red.
+  const unrooted = FLAKE_PACKAGES.filter((pkg) => {
+    const line = recipe.split("\n").find((l) => l.includes(`".#${pkg}"`))
+    return !line || !line.includes("--out-link") || !line.includes(`.nix-out/${pkg}`)
+  })
+  assert.deepEqual(unrooted, [],
+    "the pointer build for these flake packages registers no GC root, so a "
+    + "store GC can collect their recorded paths: " + unrooted.join(", "))
+})
+
 test("Makefile: init and update invoke nix-out so pointers are refreshed", async () => {
   // Regression this catches: red if `init` or `update` stops referencing
   // nix-out — after `nix flake update` or a fresh clone the recorded store

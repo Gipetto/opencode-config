@@ -13,21 +13,24 @@ check:
 
 # Records the store path of every flake package in .nix-out/<pkg>; the bin/
 # launchers read those pointers instead of building on every invocation.
+# The --out-link registers each store path as a GC root under .nix-out/roots/:
+# a bare pointer is just a string, and a store GC can collect the path it
+# names while launchers still point at it.
 nix-out:
-	mkdir -p .nix-out
-	nix build --no-link --print-out-paths ".#advocate" > ".nix-out/advocate"
-	nix build --no-link --print-out-paths ".#caddy" > ".nix-out/caddy"
-	nix build --no-link --print-out-paths ".#cf" > ".nix-out/cf"
-	nix build --no-link --print-out-paths ".#gitnexus" > ".nix-out/gitnexus"
-	nix build --no-link --print-out-paths ".#kin-embed" > ".nix-out/kin-embed"
-	nix build --no-link --print-out-paths ".#kindex" > ".nix-out/kindex"
-	nix build --no-link --print-out-paths ".#kindex-mcp" > ".nix-out/kindex-mcp"
-	nix build --no-link --print-out-paths ".#meditate" > ".nix-out/meditate"
-	nix build --no-link --print-out-paths ".#opencode" > ".nix-out/opencode"
-	nix build --no-link --print-out-paths ".#pact" > ".nix-out/pact"
-	nix build --no-link --print-out-paths ".#signet-eval" > ".nix-out/signet-eval"
-	nix build --no-link --print-out-paths ".#sim" > ".nix-out/sim"
-	nix build --no-link --print-out-paths ".#splash" > ".nix-out/splash"
+	mkdir -p .nix-out/roots
+	nix build --out-link ".nix-out/roots/advocate" --print-out-paths ".#advocate" > ".nix-out/advocate"
+	nix build --out-link ".nix-out/roots/caddy" --print-out-paths ".#caddy" > ".nix-out/caddy"
+	nix build --out-link ".nix-out/roots/cf" --print-out-paths ".#cf" > ".nix-out/cf"
+	nix build --out-link ".nix-out/roots/gitnexus" --print-out-paths ".#gitnexus" > ".nix-out/gitnexus"
+	nix build --out-link ".nix-out/roots/kin-embed" --print-out-paths ".#kin-embed" > ".nix-out/kin-embed"
+	nix build --out-link ".nix-out/roots/kindex" --print-out-paths ".#kindex" > ".nix-out/kindex"
+	nix build --out-link ".nix-out/roots/kindex-mcp" --print-out-paths ".#kindex-mcp" > ".nix-out/kindex-mcp"
+	nix build --out-link ".nix-out/roots/meditate" --print-out-paths ".#meditate" > ".nix-out/meditate"
+	nix build --out-link ".nix-out/roots/opencode" --print-out-paths ".#opencode" > ".nix-out/opencode"
+	nix build --out-link ".nix-out/roots/pact" --print-out-paths ".#pact" > ".nix-out/pact"
+	nix build --out-link ".nix-out/roots/signet-eval" --print-out-paths ".#signet-eval" > ".nix-out/signet-eval"
+	nix build --out-link ".nix-out/roots/sim" --print-out-paths ".#sim" > ".nix-out/sim"
+	nix build --out-link ".nix-out/roots/splash" --print-out-paths ".#splash" > ".nix-out/splash"
 
 test:                      # run the repo's node:test suites
 	# both flags mandatory, not tuning: without --test-force-exit the suite never
