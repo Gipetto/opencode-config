@@ -396,11 +396,15 @@
           pname = "opencode";
           # Test the web UI on a phone before bumping: 2.6.7 never finished loading
           # on an iPhone. 2.7.0 loads.
-          version = "2.7.0";
+          # Dev build: pins the unreleased upstream fix for the iOS Safari
+          # IndexedDB save failure (anomalyco/opencode#77166, fixed by #77169
+          # on dev, 2026-12-29). v2.7.0 predates it. Move back to a stable
+          # release as soon as one ships containing that fix.
+          version = "0.0.0-dev-1651";
 
           src = pkgs.fetchurl {
             url = "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-${version}.tgz";
-            hash = "sha256-joNAeIIgBDBihllfFOkdKI6MzxFCJEoQX+X9xkG0g+I=";
+            hash = "sha256-fbwZgEURMlHUc2l1bJ8p3PdLi2fAbzJurAueU1O6QcA=";
           };
 
           sourceRoot = "package";
