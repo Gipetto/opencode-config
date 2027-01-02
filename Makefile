@@ -1,36 +1,23 @@
-.PHONY: init install check nix-out update personal-skills render test test-embeddings capture-stats
+.PHONY: init install check update personal-skills render test test-embeddings capture-stats
 
 PROFILE ?= single-h
 
-# first run: verify, record store paths, link
-init: check nix-out install
+# first run: verify, install the profile bundle, link
+init: check install
 
+# `nix profile add .#env` installs every program the bin/ launchers exec from
+# ~/.nix-profile/bin. Re-running it for an already-added flake element only
+# warns "already added" and keeps the old store path, so the upgrade is what
+# refreshes an existing entry after a flake or pin change; it is a no-op
+# otherwise. The regex targets this flake's env element identifier
+# (git+file:<repo>#env) so no other profile package is touched.
 install:
+	nix profile add .#env
+	nix profile upgrade --regex '.*#env'
 	./install.sh
 
 check:
 	nix flake check
-
-# Records the store path of every flake package in .nix-out/<pkg>; the bin/
-# launchers read those pointers instead of building on every invocation.
-# The --out-link registers each store path as a GC root under .nix-out/roots/:
-# a bare pointer is just a string, and a store GC can collect the path it
-# names while launchers still point at it.
-nix-out:
-	mkdir -p .nix-out/roots
-	nix build --out-link ".nix-out/roots/advocate" --print-out-paths ".#advocate" > ".nix-out/advocate"
-	nix build --out-link ".nix-out/roots/caddy" --print-out-paths ".#caddy" > ".nix-out/caddy"
-	nix build --out-link ".nix-out/roots/cf" --print-out-paths ".#cf" > ".nix-out/cf"
-	nix build --out-link ".nix-out/roots/gitnexus" --print-out-paths ".#gitnexus" > ".nix-out/gitnexus"
-	nix build --out-link ".nix-out/roots/kin-embed" --print-out-paths ".#kin-embed" > ".nix-out/kin-embed"
-	nix build --out-link ".nix-out/roots/kindex" --print-out-paths ".#kindex" > ".nix-out/kindex"
-	nix build --out-link ".nix-out/roots/kindex-mcp" --print-out-paths ".#kindex-mcp" > ".nix-out/kindex-mcp"
-	nix build --out-link ".nix-out/roots/meditate" --print-out-paths ".#meditate" > ".nix-out/meditate"
-	nix build --out-link ".nix-out/roots/opencode" --print-out-paths ".#opencode" > ".nix-out/opencode"
-	nix build --out-link ".nix-out/roots/pact" --print-out-paths ".#pact" > ".nix-out/pact"
-	nix build --out-link ".nix-out/roots/signet-eval" --print-out-paths ".#signet-eval" > ".nix-out/signet-eval"
-	nix build --out-link ".nix-out/roots/sim" --print-out-paths ".#sim" > ".nix-out/sim"
-	nix build --out-link ".nix-out/roots/splash" --print-out-paths ".#splash" > ".nix-out/splash"
 
 test:                      # run the repo's node:test suites
 	# both flags mandatory, not tuning: without --test-force-exit the suite never
@@ -43,9 +30,9 @@ test-embeddings:            # opt in: migration-phase embedding tests on a nix-e
 capture-stats:             # report observed kindex capture durations from the plugin journals
 	bin/capture-stats
 
-update:                    # after any flake/pin change: bump inputs, record store paths
+update:                    # after any flake/pin change: bump inputs, reinstall the profile
 	nix flake update
-	$(MAKE) nix-out
+	$(MAKE) install
 
 personal-skills:           # link private skill dirs listed in personal-skills.local
 	@test -f personal-skills.local || { echo "personal-skills.local not found: list one absolute skill directory per line"; exit 1; }

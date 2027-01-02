@@ -12,9 +12,8 @@ while [ -L "$SELF" ]; do
 done
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 
-OUT="$(cat "$REPO/.nix-out/signet-eval" 2>/dev/null || true)"
-if [ -z "$OUT" ] || [ ! -x "$OUT/bin/signet-eval" ]; then
-  echo "signet-eval: no built binary recorded for $REPO#signet-eval; run 'make nix-out' from $REPO first" >&2
+if [ ! -x "$HOME/.nix-profile/bin/signet-eval" ]; then
+  echo "signet-eval: no profile-installed binary at $HOME/.nix-profile/bin/signet-eval; run 'nix profile add .#env' from $REPO first" >&2
   exit 1
 fi
-exec "$OUT/bin/signet-eval" "$@"
+exec "$HOME/.nix-profile/bin/signet-eval" "$@"

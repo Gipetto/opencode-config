@@ -12,8 +12,16 @@ while [ -L "$SELF" ]; do
 done
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 
+# Both programs come from the profile bundle (install hint below).
+CADDY="$HOME/.nix-profile/bin/caddy"
+OPENCODE="$HOME/.nix-profile/bin/opencode"
+if [ ! -x "$CADDY" ] || [ ! -x "$OPENCODE" ]; then
+  echo "opencoded: no profile-installed binary at $HOME/.nix-profile/bin/caddy or $HOME/.nix-profile/bin/opencode; run 'nix profile add .#env' from $REPO first" >&2
+  exit 1
+fi
+
 # retire any auto-spawned managed service so this server is the only one
-"$REPO/bin/opencode" service stop 2>/dev/null || true
+"$OPENCODE" service stop 2>/dev/null || true
 
 OPENCODE_SERVER_PASSWORD="$(cat "$REPO/secrets/opencode-server-password")"
 if [ -z "${OPENCODE_SERVER_PASSWORD}" ]; then
@@ -23,13 +31,6 @@ fi
 export OPENCODE_SERVER_PASSWORD
 
 export OPENCODE_CONFIG="$REPO/opencode.profile.local.json"
-
-OUT="$(cat "$REPO/.nix-out/caddy" 2>/dev/null || true)"
-if [ -z "$OUT" ] || [ ! -x "$OUT/bin/caddy" ]; then
-  echo "opencoded: no built binary recorded for $REPO#caddy; run 'make nix-out' from $REPO first" >&2
-  exit 1
-fi
-CADDY="$OUT/bin/caddy"
 
 OPENCODE_PID=""
 CADDY_PID=""
@@ -44,7 +45,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 # Loopback only: the proxy is the way in from other devices.
-"$REPO/bin/opencode" serve --hostname 127.0.0.1 --port 4096 &
+"$OPENCODE" serve --hostname 127.0.0.1 --port 4096 &
 OPENCODE_PID=$!
 
 OPENCODE_PROXY_HOSTNAME="$(hostname -s)" \

@@ -12,9 +12,8 @@ while [ -L "$SELF" ]; do
 done
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 
-OUT="$(cat "$REPO/.nix-out/meditate" 2>/dev/null || true)"
-if [ -z "$OUT" ] || [ ! -x "$OUT/bin/meditate" ]; then
-  echo "meditate: no built binary recorded for $REPO#meditate; run 'make nix-out' from $REPO first" >&2
+if [ ! -x "$HOME/.nix-profile/bin/meditate" ]; then
+  echo "meditate: no profile-installed binary at $HOME/.nix-profile/bin/meditate; run 'nix profile add .#env' from $REPO first" >&2
   exit 1
 fi
-exec "$OUT/bin/meditate" "$@"
+exec "$HOME/.nix-profile/bin/meditate" "$@"

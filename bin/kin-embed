@@ -12,9 +12,8 @@ while [ -L "$SELF" ]; do
 done
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 
-OUT="$(cat "$REPO/.nix-out/kin-embed" 2>/dev/null || true)"
-if [ -z "$OUT" ] || [ ! -x "$OUT/bin/kin-embed" ]; then
-  echo "kin-embed: no built binary recorded for $REPO#kin-embed; run 'make nix-out' from $REPO first" >&2
+if [ ! -x "$HOME/.nix-profile/bin/kin-embed" ]; then
+  echo "kin-embed: no profile-installed binary at $HOME/.nix-profile/bin/kin-embed; run 'nix profile add .#env' from $REPO first" >&2
   exit 1
 fi
-exec "$OUT/bin/kin-embed" "$@"
+exec "$HOME/.nix-profile/bin/kin-embed" "$@"

@@ -519,6 +519,32 @@
         } // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
           inherit opencode splash;
         };
+
+        # One install bundle for `nix profile add .#env`: the bin/ launchers
+        # exec these programs from ~/.nix-profile/bin, so the profile owns
+        # installation. Deliberately excludes the kindex-mcp attribute: it is
+        # the same derivation as kindex and would collide on its four programs.
+        # Includes opencode and splash, which are Apple Silicon only, so the
+        # bundle is exposed only there.
+        env = pkgs.symlinkJoin {
+          name = "opencode-config-env";
+          # Explicit references: a bare `kindex` under a `with` silently
+          # resolves to the flake input source tree instead of the package.
+          paths = [
+            perSystemPackages.advocate
+            perSystemPackages.caddy
+            perSystemPackages.cf
+            perSystemPackages.gitnexus
+            perSystemPackages.kin-embed
+            perSystemPackages.kindex
+            perSystemPackages.meditate
+            perSystemPackages.opencode
+            perSystemPackages.pact
+            perSystemPackages.signet-eval
+            perSystemPackages.sim
+            perSystemPackages.splash
+          ];
+        };
       in
       {
         packages = perSystemPackages // {
@@ -526,6 +552,8 @@
             name = "agent-tooling";
             constituents = builtins.attrValues perSystemPackages;
           };
+        } // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+          inherit env;
         };
       });
 }

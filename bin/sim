@@ -24,9 +24,8 @@ export SIMULACRUM_MODEL
 # GENERALIST_MODEL stays unset: setting it adds a routing call that only picks
 # biography recall, which a critique never needs, on the same resident model.
 
-OUT="$(cat "$REPO/.nix-out/sim" 2>/dev/null || true)"
-if [ -z "$OUT" ] || [ ! -x "$OUT/bin/sim" ]; then
-  echo "sim: no built binary recorded for $REPO#sim; run 'make nix-out' from $REPO first" >&2
+if [ ! -x "$HOME/.nix-profile/bin/sim" ]; then
+  echo "sim: no profile-installed binary at $HOME/.nix-profile/bin/sim; run 'nix profile add .#env' from $REPO first" >&2
   exit 1
 fi
-exec "$OUT/bin/sim" "$@"
+exec "$HOME/.nix-profile/bin/sim" "$@"

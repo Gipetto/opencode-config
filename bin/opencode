@@ -12,9 +12,8 @@ while [ -L "$SELF" ]; do
 done
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 
-OUT="$(cat "$REPO/.nix-out/opencode" 2>/dev/null || true)"
-if [ -z "$OUT" ] || [ ! -x "$OUT/bin/opencode" ]; then
-  echo "opencode: no built binary recorded for $REPO#opencode; run 'make nix-out' from $REPO first" >&2
+if [ ! -x "$HOME/.nix-profile/bin/opencode" ]; then
+  echo "opencode: no profile-installed binary at $HOME/.nix-profile/bin/opencode; run 'nix profile add .#env' from $REPO first" >&2
   exit 1
 fi
-exec "$OUT/bin/opencode" "$@"
+exec "$HOME/.nix-profile/bin/opencode" "$@"

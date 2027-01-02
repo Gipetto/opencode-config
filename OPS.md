@@ -7,19 +7,20 @@ This repo is a Nix flake that vendors the agent tooling. Layout:
 - `flake.nix` — pins and builds the packages: `kindex` (bin `kin`),
   `kindex-mcp` (same derivation, bin `kin-mcp`), `kin-embed`, `gitnexus`,
   `sim`, `advocate`, `meditate`, `pact`, `signet-eval`, `caddy`, `cf`,
-  `opencode` and `splash` (both Apple Silicon only). The
-  `opencoded` and `oc` launchers wrap `bin/opencode` and are not flake packages.
+  `opencode` and `splash` (both Apple Silicon only), plus `env`
+  (Apple Silicon only) — a bundle of every launcher-facing program,
+  installed with `nix profile add .#env`. The
+  `opencoded` and `oc` launchers drive `opencode` and are not flake packages.
 - `patches/` — patches applied to vendored builds (e.g. the kindex
   provider-default wrapper patch).
 - `bin/` — one launcher script per command. Each launcher resolves its own
-  real path (so it works via a `~/.local/bin` symlink), reads the store path
-  recorded in `.nix-out/<pkg>`, and execs the binary there. Nothing builds at
-  launch time: builds are manual. `make nix-out` records a pointer for every
-  flake package, and `make init` / `make update` run it. A launcher whose
-  pointer is missing or points at a garbage-collected store path exits and
-  tells the user to run `make nix-out` from the repo, which rebuilds and
-  re-records every pointer (the raw per-package command is in the pin-refresh
-  section below).
+  real path (so it works via a `~/.local/bin` symlink) and execs the binary
+  installed at `$HOME/.nix-profile/bin/<program>`. Nothing builds at launch
+  time: installation is manual. `nix profile add .#env` installs every
+  program the launchers need into `~/.nix-profile`, and `make init` /
+  `make update` run it. A launcher whose binary is not installed exits and
+  tells the user to run `nix profile add .#env` from the repo (the
+  pin-refresh section below covers refreshing an already-installed bundle).
 - `install.sh` — symlinks the launchers into `~/.local/bin`.
   Idempotent; safe to re-run.
 - `uninstall.sh` — removes the links in `~/.local/bin` that point into this
@@ -54,8 +55,8 @@ manual runs `bin/splash` defaults to port 8001, because oMLX uses 8000.
 
 `~/.local/bin` must be on `PATH`: `opencode.json` launches `kin-mcp` and
 `gitnexus` as bare commands, so they must resolve through those symlinks.
-`nix` must also be on `PATH` (`make nix-out` builds the pointers the launchers
-read); on this
+`nix` must also be on `PATH` (`make init` and `make update` install the
+profile bundle with it); on this
 machine it lives at `/nix/var/nix/profiles/default/bin`, not
 `~/.nix-profile/bin`.
 
@@ -63,7 +64,9 @@ On a fresh machine:
 
 ```sh
 git clone <this repo> ~/.config/opencode
-~/.config/opencode/install.sh
+cd ~/.config/opencode
+nix profile add .#env
+./install.sh
 ```
 
 Make sure `~/.local/bin` is on `PATH` in your shell profile, then verify
@@ -95,10 +98,13 @@ To refresh a pin:
 - Splash is a prebuilt release archive: update `version` and `hash` together
   the same way, using the `splash-<version>-arm64-macos26.tar.gz` asset.
 
-Then run `make nix-out` (or `make update`, which runs `nix flake update`
-first) to rebuild and re-record the pointers — a bare `nix build` no longer
-updates the pointer, so the launcher would keep running the old binary.
-Re-run `./install.sh` only if launchers changed. All fetches
+Then run `make install` (or `make update`, which runs `nix flake update`
+first) to reinstall the profile bundle — a bare `nix build` does not touch
+the profile, so the launchers would keep running the old binary.
+`make install` runs `nix profile add .#env`, which on an already-added
+element only warns and keeps the old store path, followed by
+`nix profile upgrade --regex '.*#env'`, which does the actual refresh, then
+`./install.sh`. All fetches
 — flake inputs and the in-derivation GitNexus recipe alike — go over public
 HTTPS; none requires SSH access.
 
@@ -122,9 +128,10 @@ another name, set `OPENCODE_PROXY_HOSTS` when starting `opencoded`.
 ## Makefile
 
 `Makefile` is a thin convenience layer over the flake with no package list of
-its own — it derives the package names from the flake at parse time. On a
-fresh machine, `make init` checks, pre-warms, and links (`install.sh`). After
-any flake or pin change, `make update` bumps inputs and pre-warms builds.
+its own — the `env` bundle in `flake.nix` is the single list of programs. On a
+fresh machine, `make init` checks, installs the profile bundle
+(`nix profile add .#env`), and links (`install.sh`). After any flake or pin
+change, `make update` bumps inputs and reinstalls the profile.
 
 ## Local embeddings
 
@@ -149,8 +156,8 @@ embedding:
 ```
 
 Prerequisite: the flake and experimental Nix CLI must be enabled, since
-`make nix-out` and every step below run `nix build`; on a stock Nix install these
-commands fail until `nix-command` and `flakes` are turned on.
+the `nix profile add .#env` install step needs them; on a stock Nix install this
+command fails until `nix-command` and `flakes` are turned on.
 
 Steps, in order:
 

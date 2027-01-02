@@ -18,9 +18,8 @@ export PATH="$PATH:/nix/var/nix/profiles/default/bin"
 # default for manual runs, since oMLX owns 8000; oMLX passes its own --port
 export SPLASH_PORT=8001
 
-OUT="$(cat "$REPO/.nix-out/splash" 2>/dev/null || true)"
-if [ -z "$OUT" ] || [ ! -x "$OUT/bin/splash" ]; then
-  echo "splash: no built binary recorded for $REPO#splash; run 'make nix-out' from $REPO first" >&2
+if [ ! -x "$HOME/.nix-profile/bin/splash" ]; then
+  echo "splash: no profile-installed binary at $HOME/.nix-profile/bin/splash; run 'nix profile add .#env' from $REPO first" >&2
   exit 1
 fi
-exec "$OUT/bin/splash" "$@"
+exec "$HOME/.nix-profile/bin/splash" "$@"

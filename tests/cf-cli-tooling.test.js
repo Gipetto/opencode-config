@@ -154,11 +154,12 @@ test("criterion 4: cf is a member of perSystemPackages so .#cf and .#everything 
     "packages.everything no longer aggregates builtins.attrValues perSystemPackages")
 })
 
-test("criterion 5: bin/cf exists, is executable, and follows the pointer-file launcher shape", async () => {
+test("criterion 5: bin/cf exists, is executable, and execs the profile-installed cf", async () => {
   // Falsifier: bin/cf missing (ENOENT), not executable (mode bits), or a
-  // launcher that does not resolve its own real path / read the recorded
-  // .nix-out/cf pointer / exec "$OUT/bin/cf" "$@" / still invoke `nix build`
-  // at runtime — the last being the regression the pointer-file change removes.
+  // launcher that does not resolve its own real path / execs
+  // $HOME/.nix-profile/bin/cf / reads a .nix-out pointer / still invokes
+  // `nix build` at runtime — the last two being the pointer layer the
+  // nix-profile change deletes.
   const path = join(repo, "bin", "cf")
   await access(path, constants.X_OK)
   const info = await stat(path)
@@ -170,12 +171,16 @@ test("criterion 5: bin/cf exists, is executable, and follows the pointer-file la
     "bin/cf does not resolve its own real path through symlinks")
   assert.match(text, /\bREPO="\$\(cd "\$\(dirname "\$SELF"\)\/\.\." && pwd\)"/,
     'bin/cf does not set REPO to its parent directory')
-  assert.match(text, /\.nix-out\/cf/,
-    'bin/cf does not read the recorded store path from .nix-out/cf')
+  assert.match(text, /\$\{?HOME\}?\/\.nix-profile\/bin\/cf(?![\w-])/,
+    'bin/cf does not exec the profile-installed binary at '
+    + '$HOME/.nix-profile/bin/cf')
+  assert.doesNotMatch(text, /\.nix-out/,
+    'bin/cf still reads the deleted .nix-out pointer layer')
   assert.doesNotMatch(text, /nix build/,
-    "bin/cf still runs nix build at runtime (launchers must read the .nix-out pointer instead)")
-  assert.match(text, /\bexec "\$OUT\/bin\/cf" "\$@"/,
-    'bin/cf does not exec "$OUT/bin/cf" "$@"')
+    "bin/cf still runs nix build at runtime (launchers must exec the "
+    + "profile-installed binary instead)")
+  assert.match(text, /\bexec\b[^\n]*\.nix-profile\/bin\/cf[^\n]*"\$@"/,
+    'bin/cf does not exec "$@" through the profile-installed binary')
 })
 
 test("criterion 6: install.sh's CMDS array includes cf", async () => {
