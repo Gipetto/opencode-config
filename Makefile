@@ -6,14 +6,13 @@ PROFILE ?= single-h
 init: check install
 
 # `nix profile add .#env` installs every program the bin/ launchers exec from
-# ~/.nix-profile/bin. Re-running it for an already-added flake element only
-# warns "already added" and keeps the old store path, so the upgrade is what
-# refreshes an existing entry after a flake or pin change; it is a no-op
-# otherwise. The regex targets this flake's env element identifier
-# (git+file:<repo>#env) so no other profile package is touched.
+# ~/.nix-profile/bin. Once the flake is already in the profile, `add` is a
+# no-op with a warning, so `upgrade env` is what refreshes an existing entry
+# after a pin change; it is a no-op otherwise. `env` is the profile entry name
+# shown by `nix profile list`; `--regex '.*#env'` matches nothing.
 install:
 	nix profile add .#env
-	nix profile upgrade --regex '.*#env'
+	nix profile upgrade env
 	./install.sh
 
 check:
